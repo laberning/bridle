@@ -1,0 +1,41 @@
+name: Pages
+
+# The site follows main: the specification, the message diagrams and the decisions. Pages on a private
+# repository needs a paid plan, so the jobs are skipped until the repository is public.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: java -version
+      - run: sudo apt-get update && sudo apt-get install -y graphviz yamllint
+      - run: make site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: build/site
+
+  deploy:
+    if: ${{ !github.event.repository.private }}
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-26.04
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

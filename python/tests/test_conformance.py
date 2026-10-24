@@ -1,0 +1,688 @@
+"""The conformance runner: its check registry, its link layer, its report and its scenario matching.
+
+The co-processor on the other end is bridle/testing/stub_coproc.py, a scripted stand-in over a pipe. It
+proves the runner, not a firmware: a run against it must pass, and each of its injected bugs must
+make the check that looks for it fail. In its lockstep form (`--sim`) it is also a small simulator
+with an 802.15.4 air, which the air-side checks and every scenario run against.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from bridle import air
+from bridle import bridle
+from bridle import conformance
+from bridle.testing import stub_coproc
+
+STUB = [sys.executable, "-m", "bridle.testing.stub_coproc"]
+FAST_SCENARIOS = ["liveness_stats_reply"]  # boot_handshake alone runs 6 s of real time
+
+
+def _run(*bug: str, checks=None) -> dict[str, conformance.Result]:
+    link = conformance.ProcessLink(STUB + (["--bug", *bug] if bug else []))
+    try:
+        results = conformance.run(conformance.Peer(link), checks, FAST_SCENARIOS)
+    finally:
+        link.close()
+    return {r.name: r for r in results}
+
+
+def _sim(*bug: str, checks=None, scenarios=None) -> dict[str, conformance.Result]:
+    """A run against the stub as a lockstep simulator: every air-side check and scenario."""
+    session = air.SimSession(STUB + (["--bug", *bug] if bug else []))
+    try:
+        results = conformance.run(conformance.Peer(conformance.SimLink(session, 0)), checks, scenarios, 0.0,
+                                  air.SimAirDriver(session), conformance.Peer(conformance.SimLink(session, 1)))
+    finally:
+        session.close()
+    return {r.name: r for r in results}
+
+
+class Registry(unittest.TestCase):
+    def test_every_listed_check_is_run_or_skipped_for_a_reason(self):
+        listed = set(conformance.listed_checks())
+        tables = [conformance.LINK_CHECKS, conformance.AIR_CHECKS, conformance.OFFLINE_CHECKS,
+                  conformance.SCENARIO_CHECKS]
+        known = set().union(*tables)
+        self.assertEqual(known, listed)
+        self.assertEqual(sum(len(t) for t in tables), len(known), "a check is in two tables")
+
+    def test_every_scenario_check_is_covered_by_a_scenario(self):
+        covered = {c for sc in conformance.yaml.safe_load(conformance.data_path("scenarios.yaml").read_text())["scenarios"]
+                   for c in sc["covers"]}
+        self.assertLessEqual(conformance.SCENARIO_CHECKS, covered)
+
+    def test_offline_runs_the_codec_check_only(self):
+        results = {r.name: r for r in conformance.run(None)}
+        self.assertEqual(results["C12"].status, "PASS")
+        self.assertEqual({r.status for n, r in results.items() if n != "C12"}, {"SKIP"})
+
+
+class AgainstTheStub(unittest.TestCase):
+    def test_a_conforming_stub_passes(self):
+        results = _run()
+        for check in ("C1", "C9", "C11", "C12", "C17", "F1", "scenario liveness_stats_reply"):
+            self.assertEqual(results[check].status, "PASS", str(results[check]))
+        self.assertNotIn("FAIL", {r.status for r in results.values()})
+
+    def test_each_bug_fails_its_check(self):
+        cases = {"no-link-err": "C9", "set-params-partial": "C11",
+                 "extra-log": "scenario liveness_stats_reply", "lax-errors": "C17", "ignore-magic": "C17",
+                 "no-ack-for-idle": "C17"}
+        for bug, check in cases.items():
+            with self.subTest(bug):
+                results = _run(bug, checks=["C9", "C11", "C17"])
+                self.assertEqual({n for n, r in results.items() if r.status == "FAIL"}, {check})
+
+
+class Lockstep(unittest.TestCase):
+    """The air-side checks and every scenario against the stub as a lockstep simulator."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.good = _sim()
+
+    def test_a_conforming_simulator_passes_everything_that_applies(self):
+        air_side = set(conformance.AIR_CHECKS) | conformance.SCENARIO_CHECKS
+        for check in sorted(air_side | {"C1", "C9", "C11", "C12", "C17"}):
+            self.assertEqual(self.good[check].status, "PASS", str(self.good[check]))
+        scenarios = [r for n, r in self.good.items() if n.startswith("scenario ")]
+        for result in scenarios:
+            self.assertIn(result.status, ("PASS", "SKIP"), str(result))
+        self.assertEqual({r.name for r in scenarios if r.status == "SKIP"}, set())
+
+    def test_nothing_is_skipped_on_a_dual_band_simulator(self):
+        self.assertEqual({n for n, r in self.good.items() if r.status == "SKIP"}, set())
+
+    def test_each_air_bug_fails_the_check_that_looks_for_it(self):
+        cases = {"sfd-ignored": "C2", "crc-always-ok": "C3", "tx-bad-fcs": "C4", "strobe-drift": "C5",
+                 "slow-turnaround": "C6", "retune-cuts-frame": "C7", "late-rx": "C8", "overflow-silent": "C10",
+                 "scan-no-hold": "C13", "both-links": "C14", "cca-ignored": "C15", "logs-first": "C16",
+                 "param-during-tx": "C17", "late-strobe-accepted": "C17",
+                 "gfsk-sync-wrong": "F2", "gfsk-short-preamble": "F3", "gfsk-rx-len": "F4", "gfsk-no-timeout": "F5",
+                 "gfsk-retune-cuts-frame": "F6", "gfsk-scan-hops-in-preamble": "F7", "gfsk-cca-ignored": "F8",
+                 "both-radios-active": "C18", "ack-after-retune": "C7", "gfsk-slow-turnaround": "F9",
+                 "no-ack-for-idle": "C17", "retune-keeps-first": "C7", "cancel-ignored": "C7", "tx-defers-ack": "C7",
+                 "tx-drops-commands": "C7", "slow-listen": "C7", "gfsk-slow-listen": "F6"}
+        for bug, check in cases.items():
+            with self.subTest(bug):
+                results = _sim(bug, checks=[check])
+                self.assertEqual(results[check].status, "FAIL", str(results[check]))
+
+    def test_a_refused_scan_that_idles_the_radio_fails_its_scenario(self):
+        name = "scenario rx_scan_refused_keeps_receive_state"
+        self.assertEqual(self.good[name].status, "PASS")
+        results = _sim("refused-scan-idles", scenarios=["rx_scan_refused_keeps_receive_state"], checks=[])
+        self.assertEqual(results[name].status, "FAIL", str(results[name]))
+
+    def test_a_frame_dropped_by_idle_is_neither_aborted_nor_delivered(self):
+        name = "scenario idle_drops_a_frame_in_progress"
+        self.assertEqual(self.good[name].status, "PASS")
+        for bug in ("idle-aborts-frame", "idle-delivers-frame"):
+            with self.subTest(bug):
+                results = _sim(bug, scenarios=["idle_drops_a_frame_in_progress"], checks=[])
+                self.assertEqual(results[name].status, "FAIL", str(results[name]))
+
+    def test_a_gfsk_bug_leaves_the_other_gfsk_checks_alone(self):
+        for bug, check in (("gfsk-cca-ignored", "F8"), ("gfsk-rx-len", "F4"), ("gfsk-sync-wrong", "F2")):
+            with self.subTest(bug):
+                results = _sim(bug, checks=["F2", "F3", "F4", "F5", "F7", "F8"], scenarios=[])
+                self.assertEqual({n for n, r in results.items() if r.status == "FAIL"}, {check})
+
+    def test_a_gfsk_failure_names_what_was_wrong(self):
+        details = {bug: _sim(bug, checks=[check], scenarios=[])[check].detail
+                   for bug, check in (("gfsk-sync-wrong", "F2"), ("gfsk-short-preamble", "F3"), ("gfsk-rx-len", "F4"),
+                                      ("gfsk-no-timeout", "F5"), ("gfsk-scan-hops-in-preamble", "F7"),
+                                      ("gfsk-cca-ignored", "F8"))}
+        self.assertIn("sync word", details["gfsk-sync-wrong"])
+        self.assertIn("preamble", details["gfsk-short-preamble"])
+        self.assertIn("rx_len", details["gfsk-rx-len"])
+        self.assertIn("frame_start", details["gfsk-no-timeout"])
+        self.assertIn("not received", details["gfsk-scan-hops-in-preamble"])
+        self.assertIn("channel_busy", details["gfsk-cca-ignored"])
+
+    def test_a_bug_leaves_the_other_checks_alone(self):
+        results = _sim("cca-ignored", checks=["C2", "C3", "C4", "C5", "C6", "C13", "C14", "C15"])
+        self.assertEqual({n for n, r in results.items() if n.startswith("C") and r.status == "FAIL"}, {"C15"})
+
+    def test_a_scenario_fails_on_a_transmission_that_is_missing_or_wrong(self):
+        results = _sim("tx-bad-fcs", scenarios=["tx_cca_busy_then_clear", "short_strobe_slot_times"], checks=[])
+        for name in ("scenario tx_cca_busy_then_clear", "scenario short_strobe_slot_times"):
+            self.assertEqual(results[name].status, "FAIL")
+            self.assertIn("no transmission matches", results[name].detail)
+
+    def test_a_scenario_fails_on_an_event_that_comes_late(self):
+        results = _sim("late-rx", scenarios=["retune_deferred_during_frame"], checks=[])
+        self.assertRegex(results["scenario retune_deferred_during_frame"].detail, "after its deadline")
+
+    def test_c7_is_the_retune_scenarios(self):
+        results = _sim("retune-cuts-frame", checks=["C7"], scenarios=["retune_deferred_during_frame",
+                                                                      "retune_forced_during_frame"])
+        self.assertEqual(results["C7"].status, "FAIL")
+        self.assertIn("retune_deferred_during_frame", results["C7"].detail)
+        self.assertEqual(results["scenario retune_forced_during_frame"].status, "PASS")
+
+    def test_c7_is_skipped_when_its_scenarios_are_not_selected(self):
+        results = _sim(checks=["C7"], scenarios=["liveness_stats_reply"])
+        self.assertEqual(results["C7"].status, "SKIP")
+
+    def test_the_run_ends_with_the_link_bound_as_later_checks_expect(self):
+        # C14 moves the host binding to the second link and back; C15 after it must still work.
+        results = _sim(checks=["C14", "C15"], scenarios=[])
+        self.assertEqual({r.status for r in results.values()}, {"PASS"})
+
+    def test_without_a_second_link_c14_is_skipped(self):
+        session = air.SimSession(STUB)
+        try:
+            results = conformance.run(conformance.Peer(conformance.SimLink(session, 0)), ["C14"], [], 0.0,
+                                      air.SimAirDriver(session))
+        finally:
+            session.close()
+        self.assertEqual(results[0].status, "SKIP")
+        self.assertIn("second link", results[0].detail)
+
+    def test_a_release_build_may_send_no_info_or_debug_logs(self):
+        session = air.SimSession(STUB)
+        try:
+            results = conformance.run(conformance.Peer(conformance.SimLink(session, 0)), ["C16"], [], 0.0,
+                                      air.SimAirDriver(session), release_build=True)
+        finally:
+            session.close()
+        self.assertEqual(results[0].status, "FAIL")  # the stub logs at `info` whatever the build
+        self.assertIn("info", results[0].detail)
+
+    def test_without_air_the_air_checks_are_skipped_with_the_reason(self):
+        results = _run(checks=["C2", "C13"])
+        self.assertEqual({(n, r.status) for n, r in results.items() if n in ("C2", "C13")},
+                         {("C2", "SKIP"), ("C13", "SKIP")})
+        self.assertIn("reference radio", results["C2"].detail)
+
+
+class AirHelpers(unittest.TestCase):
+    def test_frame_times_follow_the_802154_layout(self):
+        # scenarios.yaml: a 14-byte PSDU starting at 1500 µs has its SFD end at 1660 and ends at 2204.
+        self.assertEqual(air.frame_times(1500, 14), (1500, 1660, 2204))
+        self.assertEqual(air.frame_times(4200, 3), (4200, 4360, 4552))
+
+    def test_the_fcs_helpers_agree_with_the_spec_example(self):
+        psdu = bytes.fromhex(bridle.EXAMPLE_PSDU)
+        self.assertEqual(air.with_fcs(psdu)[-2:].hex(), bridle.crc16_kermit(psdu).to_bytes(2, "little").hex())
+        frame = air.AirFrame(2450000000, 0, 160, 704, 0x56, air.with_fcs(psdu))
+        self.assertTrue(frame.fcs_ok)
+        self.assertEqual((frame.phr, frame.payload), (len(psdu) + 2, psdu))
+        self.assertFalse(air.AirFrame(0, 0, 0, 0, 0x56, air.with_fcs(psdu, bad=True)).fcs_ok)
+
+    def test_a_device_time_maps_to_the_nearest_instant_on_the_wrapping_clock(self):
+        driver = air.SimAirDriver(None)
+        for now, device_t, want in ((100, 100, 100), (5_000_000, 5_000_000, 5_000_000),
+                                    ((1 << 32) + 50, 40, (1 << 32) + 40), ((1 << 32) - 20, 30, (1 << 32) + 30)):
+            driver.session = type("S", (), {"now_us": lambda self, now=now: now})()
+            self.assertEqual(driver.to_air_us(device_t), want)
+
+
+class GfskAirHelpers(unittest.TestCase):
+    def test_gfsk_frame_times_follow_the_bit_rate(self):
+        # scenarios.yaml: a 1024-byte preamble, a 3-byte sync word and 48 bytes at 38.4 kb/s.
+        start, sync, end = air.gfsk_frame_times(0, 1024, 3, 48, 38400)
+        self.assertEqual((start, round(sync), round(end)), (0, 213958, 223958))
+        self.assertEqual(air.gfsk_frame_times(100, 480, 0, 0, 38400), (100, 100100.0, 100100.0))
+
+    def test_an_air_log_reads_both_kinds_of_lines(self):
+        session = air.SimSession.__new__(air.SimSession)
+        session.request = lambda line: [
+            "tx 2450000000 10 170 400 86 aabbcc",
+            "txg 868950000 100 3000 3500 38400 8 57fd99 a0f0",
+            "txg 868950000 4000 4500 4500 38400 100 - -"]
+        self.assertEqual([f.freq_hz for f in session.air_log()], [2450000000])
+        first, carrier = session.gfsk_air_log()
+        self.assertEqual((first.preamble_bytes, first.sync, first.payload), (8, bytes.fromhex("57fd99"), b"\xa0\xf0"))
+        self.assertEqual((carrier.sync, carrier.payload), (b"", b""))
+
+    def test_the_sim_driver_sends_a_preamble_only_frame_without_sync_or_payload(self):
+        sent = []
+        driver = air.SimAirDriver(type("S", (), {"air": lambda self, frame: sent.append(frame),
+                                                  "now_us": lambda self: 50})())
+        times = driver.send_gfsk(868250000, preamble_bytes=480, sync=b"", payload=b"", bitrate_bps=38400)
+        self.assertEqual(sent, [{"freq_hz": 868250000, "t_us": 50, "preamble_bytes": 480, "bitrate_bps": 38400,
+                                 "level_dbm": air.DEFAULT_LEVEL_DBM}])
+        self.assertEqual(times, (50, 100050.0, 100050.0))
+
+    def test_a_reference_radio_with_an_802154_radio_cannot_send_or_hear_gfsk_raw(self):
+        driver = conformance.RefRadioAirDriver.__new__(conformance.RefRadioAirDriver)
+        with self.assertRaises(conformance.AirLimit):
+            driver.send_gfsk(868950000, preamble_bytes=8, sync=b"", payload=b"", bitrate_bps=38400)
+        with self.assertRaises(conformance.AirLimit):
+            driver.gfsk_transmissions()
+
+    def test_a_driver_without_gfsk_support_refuses(self):
+        with self.assertRaises(NotImplementedError):
+            air.AirDriver().send_gfsk(868250000, preamble_bytes=8, sync=b"", payload=b"", bitrate_bps=38400)
+        with self.assertRaises(NotImplementedError):
+            air.AirDriver().gfsk_transmissions()
+
+
+class GfskScenarioPlayer(unittest.TestCase):
+    """What the scenario player does with `gfsk_raw` air steps and transmissions."""
+    SYNC = bytes.fromhex("57fd99")
+
+    def _frame(self, preamble=1024, **changes) -> air.GfskAirFrame:
+        sync_us = round(air.gfsk_frame_times(0, preamble, 3, 0, 38400)[1])
+        fields = dict(freq_hz=868950000, start_us=0, sync_us=sync_us, end_us=sync_us + 833, bitrate_bps=38400,
+                      preamble_bytes=preamble, sync=self.SYNC, payload=b"\xa0\xf0")
+        return air.GfskAirFrame(**{**fields, **changes})
+
+    def test_a_frame_is_measured_from_its_own_times(self):
+        self.assertAlmostEqual(self._frame().measured_preamble_bytes, 1024, delta=0.01)
+        self.assertAlmostEqual(self._frame(preamble=8).measured_preamble_bytes, 8, delta=0.01)
+
+    def test_a_transmission_matches_its_expectation_within_one_preamble_byte(self):
+        expect = {"freq_hz": 868950000, "preamble_bytes": 1024, "sync_hex": "57fd99", "payload_hex": "a0f0"}
+        self.assertTrue(conformance._air_matches(self._frame(), expect))
+        self.assertTrue(conformance._air_matches(self._frame(preamble=1025), expect))
+        self.assertFalse(conformance._air_matches(self._frame(preamble=1026), expect))
+
+    def test_a_transmission_with_another_frequency_sync_or_payload_does_not_match(self):
+        expect = {"freq_hz": 868950000, "preamble_bytes": 1024, "sync_hex": "57fd99", "payload_hex": "a0f0"}
+        for change in ({"freq_hz": 868250000}, {"sync": b"\x57\xfd\x98"}, {"payload": b"\xa0"}):
+            self.assertFalse(conformance._air_matches(self._frame(**change), expect), change)
+
+    def test_a_gfsk_frame_never_matches_an_802154_expectation_nor_the_other_way_round(self):
+        self.assertFalse(conformance._air_matches(self._frame(), {"freq_hz": 868950000, "psdu_hex": "00"}))
+        wifi = air.AirFrame(2450000000, 0, 160, 704, 0x56, air.with_fcs(b"\x01"))
+        self.assertFalse(conformance._air_matches(wifi, {"freq_hz": 2450000000, "preamble_bytes": 8}))
+        self.assertTrue(conformance._air_matches(wifi, {"freq_hz": 2450000000, "psdu_hex": "01"}))
+
+    def test_the_match_takes_each_frame_once_and_names_a_missing_one(self):
+        steps = [{"t_us": 2000, "expect_air": {"freq_hz": 868950000, "preamble_bytes": 1024, "sync_hex": "57fd99"}}]
+        conformance._match_air(steps, [self._frame()], 0)
+        with self.assertRaisesRegex(conformance.CheckFailed, "no transmission matches"):
+            conformance._match_air(steps * 2, [self._frame()], 0)
+
+    def _driver(self):
+        sent = []
+        session = type("S", (), {"air": lambda self, frame: sent.append(frame), "now_us": lambda self: 0})()
+        return air.SimAirDriver(session), sent
+
+    def test_an_air_step_is_sent_with_the_scenarios_bit_rate_and_checked_against_its_times(self):
+        scenario = {"setup": [{"msg_type": "set_params", "fields": {"params": [{"id": "bitrate_bps", "value": 38400}]}}]}
+        step = {"t_us": 1000, "air": {"freq_hz": 868950000, "preamble_bytes": 8, "sync_hex": "57fd99",
+                                      "payload_hex": "a0f0", "sync_us": 3292, "end_us": 3708}}
+        driver, sent = self._driver()
+        conformance._put_on_air(driver, scenario, step, 0)
+        self.assertEqual(sent[0]["bitrate_bps"], 38400)
+        self.assertEqual(sent[0]["t_us"], 1000)
+        step["air"]["end_us"] = 3800
+        with self.assertRaisesRegex(conformance.CheckFailed, "not as gfsk_raw"):
+            conformance._put_on_air(driver, scenario, step, 0)
+
+
+class RequirementSkips(unittest.TestCase):
+    """Why a scenario that needs two radios is not played."""
+    SCENARIO = {"profile": "any", "requires_profiles": ["ieee802154_oqpsk_250k", "gfsk_raw"]}
+
+    def test_it_runs_on_a_dual_band_device(self):
+        offer = conformance.Offer({0: {"ieee802154_oqpsk_250k"}, 1: {"gfsk_raw"}})
+        self.assertIsNone(conformance._requirement_skip(self.SCENARIO, offer))
+
+    def test_it_is_skipped_on_one_radio_and_on_swapped_indices(self):
+        one = conformance.Offer({0: {"ieee802154_oqpsk_250k"}})
+        self.assertEqual(conformance._requirement_skip(self.SCENARIO, one), "radio 1 does not offer gfsk_raw")
+        swapped = conformance.Offer({0: {"gfsk_raw"}, 1: {"ieee802154_oqpsk_250k"}})
+        self.assertEqual(conformance._requirement_skip(self.SCENARIO, swapped),
+                         "radio 0 does not offer ieee802154_oqpsk_250k")
+
+    def test_it_is_skipped_when_the_radios_may_run_together(self):
+        offer = conformance.Offer({0: {"ieee802154_oqpsk_250k"}, 1: {"gfsk_raw"}}, {"concurrent_radios": True})
+        self.assertIn("concurrent_radios", conformance._requirement_skip(self.SCENARIO, offer))
+
+
+class SerialReconnect(unittest.TestCase):
+    """A serial link whose port drops off the bus and comes back (a USB co-processor that resets)."""
+
+    def _link(self, *, opens_failing: int = 0, reads_fail: int = 0):
+        import serial
+
+        class Port:
+            def __init__(self, fail_reads):
+                self.fail_reads, self.written = fail_reads, b""
+
+            def read(self, n):
+                if self.fail_reads:
+                    self.fail_reads -= 1
+                    raise serial.SerialException("device reports readiness to read but returned no data")
+                return b"hello"
+
+            def write(self, data):
+                self.written += data
+
+            def close(self):
+                pass
+
+        opened = []
+
+        def fake_serial(name, baud, timeout):
+            if len(opened) >= 1 and opens_failing > len(opened) - 1:  # the first open works, reopening fails a while
+                opened.append(None)
+                raise serial.SerialException("no such port")
+            port = Port(reads_fail if not opened else 0)
+            opened.append(port)
+            return port
+
+        original = serial.Serial
+        serial.Serial = fake_serial
+        self.addCleanup(setattr, serial, "Serial", original)
+        return conformance.SerialLink("/dev/x", 1_000_000, reconnect_s=5.0), opened
+
+    def test_a_read_that_finds_the_port_gone_reopens_it_and_goes_on(self):
+        link, opened = self._link(reads_fail=1)
+        self.assertEqual(link.read(0.1), b"")  # the reconnect ate the time; the next read has data
+        self.assertEqual(link.read(0.1), b"hello")
+        self.assertEqual(len([p for p in opened if p is not None]), 3)  # the first open, and two for the reconnect
+
+    def test_the_port_may_be_missing_for_a_while(self):
+        link, opened = self._link(opens_failing=3, reads_fail=1)
+        link.read(0.1)
+        self.assertEqual(link.read(0.1), b"hello")
+        self.assertEqual(opened.count(None), 3)
+
+    def test_a_port_that_never_comes_back_is_an_error_after_the_deadline(self):
+        import serial
+        link, _ = self._link(opens_failing=10**6, reads_fail=1)
+        link.reconnect_s = 0.3
+        with self.assertRaises(serial.SerialException):
+            link.read(0.1)
+
+
+class BootReady(unittest.TestCase):
+    """wait_boot_ready() reopens a serial port that stays silent after a reset."""
+
+    class Deaf(conformance.Link):
+        """A co-processor behind a port that is silent and deaf until it is reopened `needed` times: then it
+        sends its boot `ready` once and answers every command with a `ready`."""
+
+        settle_s = 0.0
+        can_reopen = True
+
+        def __init__(self, needed: int = 1, hears_from_start: bool = False):
+            self.time, self.opens, self.needed, self.out = 0.0, 0, needed, []
+            self.ready = stub_coproc.sim_ready("soft")
+            self.hears_from_start = hears_from_start
+            if hears_from_start:  # the boot ready is heard at once, though commands are not
+                self._send(0, 0)
+
+        def _send(self, seq, cmd_seq):
+            self.out.append(bridle.frame(bridle.MSG_TYPE["ready"], seq, bridle.encode_body("ready", {**self.ready, "cmd_seq": cmd_seq}))[1])
+
+        def now(self):
+            return self.time
+
+        def write(self, data):
+            if self.opens >= self.needed:
+                self._send(1, bridle.cobs_decode(data.rstrip(b"\x00"))[1])  # the command's seq
+
+        def read(self, timeout_s):
+            if self.out:
+                return self.out.pop(0)
+            self.time += timeout_s
+            return b""
+
+        def reopen(self):
+            self.opens += 1
+            if self.opens >= self.needed or self.hears_from_start:
+                self._send(0, 0)  # a co-processor whose host has not spoken sends its boot ready again when the port opens
+
+    def test_a_reset_scenario_that_loses_the_port_is_skipped_not_failed(self):
+        scenario = {"setup": [], "steps": [{"t_us": 0, "reset": {}}, {"t_us": 2_000_000, "expect": {
+            "msg_type": "ready", "seq": 0, "fields": {}}}]}
+        link = self.Deaf()
+        original = link.write
+
+        def write(data):  # the soft_reset takes the port away
+            link.port_losses += 1
+            original(data)
+        link.write = write
+        with self.assertRaises(conformance.Skip):
+            conformance.play(conformance.Peer(link), scenario, 0.02)
+
+    def test_c1_says_how_long_it_waited(self):
+        was, conformance.BOOT_TIMEOUT_S = conformance.BOOT_TIMEOUT_S, 20.0
+        try:
+            with self.assertRaises(conformance.CheckFailed) as raised:
+                conformance.check_c1(conformance.Peer(self.Deaf(needed=99)))
+        finally:
+            conformance.BOOT_TIMEOUT_S = was
+        self.assertIn("within 20 s", str(raised.exception))
+
+    def test_a_silent_port_is_reopened_and_the_ready_then_arrives(self):
+        link = self.Deaf()
+        got = conformance.wait_boot_ready(conformance.Peer(link), 20.0)
+        self.assertIsNotNone(got)
+        self.assertEqual(link.opens, 1)
+        self.assertLessEqual(link.time, 4.5)  # reopened after about REOPEN_AFTER_S, not at the end of the timeout
+
+    def test_a_port_that_hears_but_is_not_heard_is_reopened_until_a_hello_is_answered(self):
+        link = self.Deaf(needed=3, hears_from_start=True)
+        got = conformance.wait_boot_ready(conformance.Peer(link), 30.0)
+        self.assertIsNotNone(got)
+        self.assertEqual(got.seq, 0)  # the boot ready, not the hello's answer
+        self.assertEqual(link.opens, 3)
+
+    class StaleReady(conformance.Link):
+        """A USB co-processor whose boot `ready` (cause `pin`) waited in the port's buffer while the first
+        `lose` `soft_reset` commands were lost. It answers `hello` and, once a `soft_reset` arrives, sends
+        a `ready` with `cause_after`."""
+
+        settle_s = 0.0
+        can_reopen = True
+
+        def __init__(self, lose: int = 1, cause_after: str = "soft"):
+            self.time, self.out, self.lose, self.cause_after, self.resets, self.seq = 0.0, [], lose, cause_after, 0, 0
+            self._send("pin", 0)
+
+        def _send(self, cause, cmd_seq):
+            body = bridle.encode_body("ready", stub_coproc.sim_ready(cause, cmd_seq))
+            self.out.append(bridle.frame(bridle.MSG_TYPE["ready"], self.seq, body)[1])
+            self.seq = (self.seq + 1) % 256
+
+        def now(self):
+            return self.time
+
+        def write(self, data):
+            msg_type, seq = bridle.cobs_decode(data.rstrip(b"\x00"))[:2]
+            if msg_type != bridle.MSG_TYPE["soft_reset"]:
+                self._send("soft", seq)  # `hello`: answered, whatever the cause says
+            elif self.resets >= self.lose:
+                self._send(self.cause_after, 0)
+            self.resets += msg_type == bridle.MSG_TYPE["soft_reset"]
+
+        def read(self, timeout_s):
+            if self.out:
+                return self.out.pop(0)
+            self.time += timeout_s
+            return b""
+
+        def reopen(self):
+            pass
+
+    def test_a_ready_that_is_not_the_resets_makes_the_reset_be_sent_again(self):
+        link = self.StaleReady()
+        link.write(bridle.frame(bridle.MSG_TYPE["soft_reset"], 1, b"")[1])  # the caller's soft_reset: lost
+        got = conformance.wait_boot_ready(conformance.Peer(link), 20.0)
+        self.assertEqual(conformance._reset_cause(got), "soft")
+        self.assertEqual(link.resets, 2, "the caller's soft_reset and one more")
+
+    def test_a_second_ready_that_is_not_soft_either_fails_naming_the_cause(self):
+        link = self.StaleReady(cause_after="watchdog")
+        link.write(bridle.frame(bridle.MSG_TYPE["soft_reset"], 1, b"")[1])
+        with self.assertRaisesRegex(conformance.CheckFailed, "reset_cause watchdog, not soft"):
+            conformance.wait_boot_ready(conformance.Peer(link), 20.0)
+        self.assertEqual(link.resets, 2, "it is sent once more, not again and again")
+
+    def test_a_reset_line_gives_cause_pin_and_a_caller_that_pulses_it_says_so(self):
+        link = self.StaleReady()  # its ready says pin
+        got = conformance.wait_boot_ready(conformance.Peer(link), 20.0, accepted_causes=("pin",))
+        self.assertEqual(conformance._reset_cause(got), "pin")
+        self.assertEqual(link.resets, 0, "nothing is sent again")
+
+    def test_a_link_that_cannot_reopen_just_waits_out_the_timeout(self):
+        class Quiet(conformance.Link):
+            settle_s = 0.0
+            time = 0.0
+
+            def now(self):
+                return self.time
+
+            def write(self, data):
+                pass
+
+            def read(self, timeout_s):
+                self.time += timeout_s
+                return b""
+        link = Quiet()
+        self.assertIsNone(conformance.wait_boot_ready(conformance.Peer(link), 5.0))
+        self.assertGreaterEqual(link.time, 5.0)
+
+
+class ClockAndLinks(unittest.TestCase):
+    """The peer follows its link's clock, not the wall's."""
+
+    class Scripted(conformance.Link):
+        """A link whose clock only moves when it is read, and which delivers one frame per read."""
+
+        def __init__(self, frames: list[bytes]):
+            self.frames, self.time = frames, 0.0
+
+        def write(self, data: bytes) -> None:
+            self.written = data
+
+        def now(self) -> float:
+            return self.time
+
+        def read_timed(self, timeout_s: float):
+            self.time += 10.0  # far more than any wall-clock deadline would allow in a test
+            return [(self.time, self.frames.pop(0))] if self.frames else []
+
+    def _ready_wire(self) -> bytes:
+        decoded, _ = bridle.frame(bridle.MSG_TYPE["rx_overflow"], 0, bridle.encode_body("rx_overflow", {"dropped": 3}))
+        return bridle.cobs_encode(decoded) + b"\x00"
+
+    def test_messages_are_stamped_and_deadlines_run_on_the_links_clock(self):
+        peer = conformance.Peer(self.Scripted([self._ready_wire()]))
+        message = peer.receive(60.0)  # a minute of the link's time
+        self.assertEqual((message.name, message.at), ("rx_overflow", 10.0))
+        self.assertIsNone(peer.receive(1.0))  # nothing left; one more read moves the clock past the deadline
+
+    def test_the_recording_keeps_commands_and_events_for_the_session_linter(self):
+        link = self.Scripted([self._ready_wire()])
+        peer = conformance.Peer(link)
+        peer.send("hello", {})
+        peer.receive(1.0)
+        self.assertEqual([(m["dir"], m["msg_type"]) for m in peer.recording],
+                         [("host_to_coproc", "hello"), ("coproc_to_host", "rx_overflow")])
+
+    def test_a_held_link_reads_nothing_until_released(self):
+        class Wire(conformance.Link):
+            reads = 0
+
+            def read(self, timeout_s):
+                Wire.reads += 1
+                return b"\x01\x00"
+
+        link = Wire()
+        link.hold(True)
+        self.assertEqual(link.read_timed(0.0), [])
+        self.assertEqual(Wire.reads, 0)
+        link.hold(False)
+        self.assertEqual(len(link.read_timed(0.0)), 1)
+
+
+class ExpectedResults(unittest.TestCase):
+    RESULTS = [conformance.Result("C1", "PASS", "fine"),
+               conformance.Result("F2", "SKIP", "no radio offers gfsk_raw"),
+               conformance.Result("scenario x", "PASS", "1 event")]
+    EXPECTED = "# comment\nC1 PASS\nF2 SKIP no radio offers\nscenario x PASS\n"
+
+    def _diff(self, results, expected=EXPECTED):
+        return conformance.expected_differences(results, expected)
+
+    def test_identical_results_do_not_differ(self):
+        self.assertEqual(self._diff(self.RESULTS), [])
+
+    def test_a_pass_that_turns_into_a_skip_differs(self):
+        changed = [conformance.Result("C1", "SKIP", "needs a reference radio"), *self.RESULTS[1:]]
+        self.assertRegex(self._diff(changed)[0], "C1: expected PASS, got SKIP")
+
+    def test_a_skip_for_another_reason_differs(self):
+        changed = [self.RESULTS[0], conformance.Result("F2", "SKIP", "not implemented by this runner"),
+                   self.RESULTS[2]]
+        self.assertRegex(self._diff(changed)[0], "F2: SKIP for")
+
+    def test_a_missing_and_an_unlisted_name_differ(self):
+        self.assertRegex(self._diff(self.RESULTS[:2])[0], "scenario x: expected but not run")
+        extra = [*self.RESULTS, conformance.Result("C99", "PASS", "new")]
+        self.assertRegex(self._diff(extra)[0], "C99: PASS .* is not in the expected results")
+
+    def test_a_fail_differs_from_a_pass(self):
+        changed = [conformance.Result("C1", "FAIL", "broken"), *self.RESULTS[1:]]
+        self.assertRegex(self._diff(changed)[0], "expected PASS, got FAIL")
+
+    def test_the_command_line_exits_non_zero_on_a_difference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            expected = Path(tmp) / "expected.txt"
+            expected.write_text("C12 PASS 52 vectors\n")  # a PASS the offline run does produce...
+            argv = ["conformance.py", "--offline", "--expect", str(expected)]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(conformance.main(argv), 1)  # ...but every other name is unlisted
+                self.assertIn("is not in the expected results", err.getvalue())
+                results = conformance.run(None)
+                expected.write_text("".join(f"{r.name} {r.status}{' ' + r.detail if r.status == 'SKIP' else ''}\n"
+                                            for r in results))
+                self.assertEqual(conformance.main(argv), 0)
+
+
+class RequiredInfo(unittest.TestCase):
+    def test_missing_info_follows_the_ksy(self):
+        ready = next(v for v in conformance._vectors() if v["name"] == "ready_dual_band")["fields"]
+        self.assertEqual(conformance.missing_info(ready), [])
+        stripped = {**ready, "info": [i for i in ready["info"] if i["id"] != "reset_cause"]}
+        self.assertEqual(conformance.missing_info(stripped), ["reset_cause"])
+
+
+class Matching(unittest.TestCase):
+    """_match() against hand-made event lists: counts, order, deadlines, extra events."""
+
+    START = 100.0
+
+    def _msg(self, name: str, at_us: float, **fields) -> conformance.Message:
+        return conformance.Message(name, 0, fields, self.START + at_us / 1e6)
+
+    def _expect(self, name: str, t_us: int, count=None, **fields) -> dict:
+        expect = {"msg_type": name, "fields": fields}
+        if count:
+            expect["count"] = {"min": count[0], "max": count[1]}
+        return {"t_us": t_us, "expect": expect}
+
+    def _match(self, expects, received):
+        return conformance._match(expects, received, self.START, 0.0)
+
+    def test_runs_and_order(self):
+        received = [self._msg("rx", 10, radio=0) for _ in range(3)] + [self._msg("tx_done", 20, cmd_seq=4)]
+        self._match([self._expect("rx", 50, (1, 8), radio=0), self._expect("tx_done", 50, cmd_seq=4)], received)
+        with self.assertRaisesRegex(conformance.CheckFailed, "expected tx_done"):
+            self._match([self._expect("tx_done", 50), self._expect("rx", 50, (1, 8))], received)
+
+    def test_deadline_and_extra_events(self):
+        with self.assertRaisesRegex(conformance.CheckFailed, "after its deadline"):
+            self._match([self._expect("stats", 50)], [self._msg("stats", 60)])
+        with self.assertRaisesRegex(conformance.CheckFailed, "unexpected rx"):
+            self._match([self._expect("stats", 50)], [self._msg("stats", 10), self._msg("rx", 20)])
+
+
+if __name__ == "__main__":
+    unittest.main()

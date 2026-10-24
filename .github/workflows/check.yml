@@ -1,0 +1,25 @@
+name: Check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    steps:
+      # The wire guard compares the tree with the nearest release tag, so the tags have to be there.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # The Kaitai compiler in tools/spec-tools.sh is a Java application; the runner image ships a JRE,
+      # and `java -version` first makes a missing one fail at this line, not inside the script.
+      - run: java -version
+      - run: sudo apt-get update && sudo apt-get install -y graphviz yamllint
+      - run: make check
+      - run: make site
+      # The release files build; they are compared with release/SHA256SUMS only when a release is cut.
+      - run: make release

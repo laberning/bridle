@@ -1,0 +1,11 @@
+# Decisions
+
+Each page records one decision about the Bridle protocol or its repository: the context, the options
+considered, the decision and what follows from it. They describe the decision as it stands at the
+latest release.
+
+- [0001: One protocol for every band, with radios offering PHY profiles](0001-one-protocol-for-every-band-radios-offer-phy-profiles.md)
+- [0002: Every command gets exactly one reply](0002-every-command-gets-exactly-one-reply.md)
+- [0003: A profile states what every radio of it does](0003-a-profile-states-what-every-radio-of-it-does.md)
+- [0004: The .ksy is the single source](0004-the-ksy-is-the-single-source.md)
+- [0005: The specification is released from its own repository](0005-the-specification-is-released-from-its-own-repository.md)

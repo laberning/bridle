@@ -1,0 +1,1144 @@
+#!/usr/bin/env python3
+"""A scripted stand-in for a co-processor, speaking Bridle on stdin/stdout, for conformance.py's tests.
+
+It exists to prove the runner's link layer, its checks and its report, not to model a
+co-processor: it answers each command at once with the reply the spec names, built from the
+vectors' reference values, checks commands in the order of spec §2.2, and has no radio behaviour
+beyond remembering whether its radio is configured and receiving. Its one radio is the `gfsk_raw` radio
+of vector `ready_dual_band`, renumbered 0, so every scenario that needs 802.15.4 is skipped.
+
+    python -m bridle.testing.stub_coproc [--bug NAME]
+    python -m bridle.testing.stub_coproc --control-fd-in N --control-fd-out M [--link2-fd-in K] [--bug NAME]
+
+The second form is a small simulated co-processor in lockstep (README.md §11.1), for the runner's
+air-side checks and its `--sim` mode: an 802.15.4 radio 0 and a `gfsk_raw` radio 1 on a simulated air,
+the control channel of the README, two links with host-link selection, and an event queue that fills
+while the host does not read. It models only what the checks look at, and is not a simulator of a real chip.
+
+A `--bug` breaks one rule, so the tests can show the runner reports it:
+
+- `no-link-err`: invalid frames are not counted in `stats.link_err` (check C9)
+- `set-params-partial`: a `set_params` with an unknown TLV applies the others and answers both an error and
+  a `params_ack`, not one error alone (check C11)
+- `no-ack-for-idle`: `idle` is not answered (check C17)
+- `late-stats`: `stats` arrives 300 ms late (scenario `liveness_stats_reply`)
+- `extra-log`: every reply is followed by an unrequested `log` (every scenario)
+- `lax-errors`: a command with a bad body is dropped instead of answered `bad_length` (check C17)
+- `ignore-magic`: `enter_bootloader` reboots whatever its magic (check C17)
+
+The lockstep form has one bug per air-side check:
+
+- `sfd-ignored` (C2): a frame is received whatever its SFD
+- `crc-always-ok` (C3): a corrupted FCS is reported as crc `ok`
+- `tx-bad-fcs` (C4): transmitted frames carry a wrong FCS
+- `strobe-drift` (C5): every strobe period comes out 1 µs long (a timer reloaded one tick late), so the train drifts
+- `slow-turnaround` (C6): the receiver is ready 600 µs after a main frame, not 40
+- `retune-cuts-frame` (C7): an `rx_on` on another frequency without `force` retunes at once, in the middle of a frame
+- `ack-after-retune` (C7): the `ack` of a deferred retune comes only when the retune is applied, after the frame
+- `retune-keeps-first` (C7): a newer `rx_on` does not replace a pending retune
+- `cancel-ignored` (C7): an `rx_on` to the current frequency does not cancel a pending retune
+- `tx-defers-ack` (C7): an `rx_on`, `idle` or `rx_scan` during a transmission is acked only when it ends
+- `idle-aborts-frame` (scenario `idle_drops_a_frame_in_progress`): `idle` during a frame reports `rx_abort`
+- `idle-delivers-frame` (scenario `idle_drops_a_frame_in_progress`): the frame an `idle` interrupted is still delivered at its end
+- `tx-drops-commands` (C7): an `rx_on`, `idle` or `rx_scan` during a transmission is acked but never applied
+- `slow-listen` (C7): `rx_on` starts the 802.15.4 receiver 1.2 ms after the command, not 40 µs
+- `gfsk-slow-listen` (F6): `rx_on` starts the `gfsk_raw` receiver 5 ms after the command, not 0.1
+- `late-rx` (C8): every `rx` is written 2 ms after its frame ended
+- `overflow-silent` (C10): dropped frames are not counted
+- `scan-no-hold` (C13): the scan hops on after a frame instead of holding
+- `both-links` (C14): both links are accepted as host link
+- `cca-ignored` (C15): the clear-channel check never finds the channel busy
+- `logs-first` (C16): logs keep their queue slots and `rx` events are dropped instead
+- `param-during-tx` (C17): a radio param is applied while the radio transmits, not answered `busy`
+- `late-strobe-accepted` (C17): an `at_time` strobe whose first frame lies before the command is sent
+- `gfsk-sync-wrong` (F2): transmitted frames carry a sync word with its last byte flipped
+- `gfsk-short-preamble` (F3): a transmitted preamble is four bytes short of what was asked
+- `gfsk-rx-len` (F4): an `rx` carries the frame's own bytes, not exactly `rx_len`
+- `gfsk-no-timeout` (F5): a preamble without a sync word never gives `rx_abort`
+- `gfsk-retune-cuts-frame` (F6): an `rx_on` on another frequency without `force` retunes at once, in the middle of a preamble
+- `gfsk-slow-turnaround` (F9): the receiver is ready 4 ms after a main frame, not 0.5
+- `gfsk-scan-hops-in-preamble` (F7): the scan hops on while a preamble is arriving
+- `gfsk-cca-ignored` (F8): the clear-channel check never finds the channel busy
+- `refused-scan-idles` (scenario `rx_scan_refused_keeps_receive_state`): a refused `rx_scan` leaves the radio idle
+- `both-radios-active` (C18): a command to one radio does not idle the other
+"""
+
+from __future__ import annotations
+
+import argparse
+import heapq
+import json
+import os
+import select
+import time
+
+from .. import air as air_module
+from .. import bridle
+
+RADIO = {**bridle.RADIO_868, "radio": 0}
+READY = {**next(v for v in bridle.POSITIVE if v[0] == "ready_dual_band")[4],
+         "info": [{"id": "fw_version", "value": "stub"}, {"id": "radio", "value": RADIO},
+                  {"id": "reset_cause", "value": "soft"}]}
+CAP_BIT = bridle.RADIO_CAPS_BITS.index
+
+
+def missing_cap(radio: dict, msg: str, f: dict) -> int | None:
+    """The bit of the capability `msg` needs and `radio` lacks (the `unsupported` detail), or None."""
+    needs = [("rx_scan", msg == "rx_scan"), ("strobe", "strobe" in f), ("scheduled_tx", "t_main_us" in f),
+             ("cca", "cca_threshold_dbm" in f)]
+    return next((CAP_BIT(cap) for cap, wanted in needs if wanted and not radio["caps"].get(cap)), None)
+
+
+class Stub:
+    def __init__(self, bug: str | None):
+        self.bug = bug
+        self.seq = 0
+        self.link_err = 0
+        self.configured = False
+        self.receiving = False
+
+    def emit(self, msg: str, fields: dict) -> None:
+        os.write(1, bridle.frame(bridle.MSG_TYPE[msg], self.seq, bridle.encode_body(msg, fields))[1])
+        self.seq = (self.seq + 1) % 256
+        if self.bug == "extra-log" and msg != "log":
+            self.emit("log", {"level": "info", "text": "stub"})
+
+    def boot(self) -> None:
+        self.seq, self.link_err = 0, 0
+        self.configured = self.receiving = False
+        self.emit("ready", {**READY, "cmd_seq": 0})
+
+    def error(self, seq: int, code: str, detail: int = 0) -> None:
+        self.emit("error", {"cmd_seq": seq, "code": code, "detail": detail})
+
+    def command(self, msg: str, seq: int, f: dict) -> None:
+        """One command, checked in the order of spec §2.2 (type and layout are checked by serve())."""
+        radio = f.get("radio")
+        cap = missing_cap(RADIO, msg, f)
+        if radio is not None and radio not in (0, bridle.DEVICE_SCOPE):
+            self.error(seq, "no_such_radio", radio)
+        elif cap is not None:
+            self.error(seq, "unsupported", cap)
+        elif msg in ("rx_on", "rx_scan", "tx", "get_rssi") and not self.configured:
+            self.error(seq, "not_configured")
+        elif msg == "tx" and len(f["payload"]) // 2 > RADIO["max_payload"]:
+            self.error(seq, "payload_too_long")
+        elif msg == "rx_scan" and f["dwell_us"] < 200:
+            self.error(seq, "param_range", bridle.field_index("rx_scan", "dwell_us"))
+        elif msg == "get_rssi" and not self.receiving:
+            self.error(seq, "not_receiving")
+        elif msg == "hello":
+            self.emit("ready", {**READY, "cmd_seq": seq})
+        elif msg in ("soft_reset", "enter_bootloader"):
+            self.emit("ack", {"cmd_seq": seq})
+            self.boot()  # the stub has no bootloader; a reboot is what a real one would show
+        elif msg == "get_stats":
+            if self.bug == "late-stats":
+                time.sleep(0.3)
+            self.emit("stats", {"cmd_seq": seq, **{n: 0 for n in bridle.STATS_FIELDS}, "link_err": self.link_err})
+        elif msg == "set_params":
+            self.set_params(seq, f)
+        elif msg in ("rx_on", "rx_scan"):
+            self.receiving = True
+            self.emit("ack", {"cmd_seq": seq})
+        elif msg == "idle":
+            self.receiving = False
+            if self.bug != "no-ack-for-idle":
+                self.emit("ack", {"cmd_seq": seq})
+        elif msg == "tx":
+            count = f.get("strobe", {}).get("count", 0)
+            self.emit("tx_done", {"cmd_seq": seq, "radio": 0, "t_main_start_us": 0, "t_main_end_us": 0,
+                                  "strobe_sent": count, "strobe_late": 0})
+        elif msg == "get_rssi":
+            self.emit("rssi", {"cmd_seq": seq, "radio": 0, "rssi_dbm": -90})
+
+    def set_params(self, seq: int, f: dict) -> None:
+        """All or nothing: the first TLV the stub cannot take refuses the whole set_params."""
+        unknown = [p for p in f["params"] if isinstance(p["id"], int)]
+        for param in unknown:
+            self.emit("error", {"cmd_seq": seq, "code": "unsupported", "detail": param["id"]})
+            if self.bug != "set-params-partial":
+                return
+        applied = []
+        for param in f["params"]:
+            if param in unknown:
+                continue
+            value = param["value"]
+            if param["id"] == "tx_power_dbm":
+                value = max(RADIO["tx_power_min_dbm"], min(RADIO["tx_power_max_dbm"], value))
+            self.configured |= param["id"] == "phy_profile"
+            applied.append({"id": param["id"], "value": value})
+        self.emit("params_ack", {"cmd_seq": seq, "radio": f["radio"], "applied": applied})
+
+    def serve(self) -> None:
+        self.boot()
+        buffer = b""
+        while chunk := os.read(0, 4096):
+            buffer += chunk
+            *frames, buffer = buffer.split(b"\x00")
+            for wire in frames:
+                if not wire:
+                    continue
+                try:
+                    msg_type, seq, body = bridle.parse_message(bridle.cobs_decode(wire))
+                except ValueError:
+                    self.link_err += self.bug != "no-link-err"
+                    continue
+                msg = bridle._name(bridle.MSG_TYPE, msg_type)
+                if not bridle.is_known_command(msg_type):
+                    self.error(seq, "unknown_type")
+                    continue
+                if msg == "enter_bootloader" and self.bug == "ignore-magic":
+                    self.boot()  # the stub has no bootloader; a reboot is what a real one would show
+                    continue
+                try:
+                    fields = bridle.decode_body(msg, body)
+                except ValueError:
+                    if self.bug != "lax-errors":
+                        self.error(seq, "bad_length")
+                    continue
+                self.command(msg, seq, fields)
+
+
+# === The lockstep form ===
+
+RADIO_154 = {**bridle.RADIO_2G4, "radio": 0}
+# Radio 1 is the `gfsk_raw` radio of vector `ready_dual_band`.
+RADIO_GFSK = bridle.RADIO_868
+RADIO_154 = {**RADIO_154, "strobe_jitter_us": 5}
+SIM_READY = {**next(v for v in bridle.POSITIVE if v[0] == "ready_nrf52840_boot")[4],
+             "caps": {"bootloader": False, "usb_cdc": True},
+             "info": [{"id": "fw_version", "value": "stub-sim"}, {"id": "radio", "value": RADIO_154},
+                      {"id": "radio", "value": RADIO_GFSK},
+                      {"id": "rx_queue_depth", "value": 24},
+                      {"id": "reset_cause", "value": "pin"}]}
+
+
+def sim_ready(cause: str, cmd_seq: int = 0) -> dict:
+    """The lockstep stub's `ready` after a boot with this `reset_cause`."""
+    info = [item for item in SIM_READY["info"] if item["id"] != "reset_cause"]
+    return {**SIM_READY, "info": [*info, {"id": "reset_cause", "value": cause}], "cmd_seq": cmd_seq}
+
+
+RAMP_US = 40
+LEAD_US = 60  # a tx with no time given starts this long after its command
+EVENT_KINDS = ("frame_start", "rx", "rx_abort", "log")  # what the queue may drop, in the sense of spec §6
+
+
+# The receiver bandwidth grid of a gfsk_raw chip, double-sided Hz, narrowest first.
+BANDWIDTHS_HZ = (39_000, 46_900, 58_600, 78_200, 117_300, 156_200, 187_200, 234_300, 312_000, 373_600, 467_000)
+
+
+def bytes_us(n: int, bitrate_bps: int) -> int:
+    """The µs `n` bytes take at `bitrate_bps`, rounded to the nearest, as the spec's scenarios time them."""
+    return int(n * 8 * 1_000_000 / bitrate_bps + 0.5)
+
+
+class GfskUnit:
+    """Radio 1 of the lockstep stub: a `gfsk_raw` radio with the behaviour F2 to F8 and the scenarios look at.
+
+    It listens from RX_START_US after an rx_on, detects a preamble after `preamble_detect_bits` of it (from
+    the frame's start or from when it listens, whichever is later), matches the sync word, delivers
+    exactly `rx_len` bytes after it (the frame's own and then noise), and waits `sync_timeout_us` for a
+    sync word after a preamble. A transmission checks the channel, when asked, after the settle and starts
+    after the ramp."""
+
+    RX_START_US = 100
+    CCA_SETTLE_US = 600
+    RAMP_US = 300
+    POST_TX_US = 500
+    LEAD_US = 320
+    LONGEST_WAIT_US = 1_100_000
+    MAX_PAYLOAD = 100
+
+    def __init__(self, stub: "SimStub"):
+        self.s = stub
+        self.reset()
+
+    def reset(self) -> None:
+        self.profile_set = False
+        self.cfg = {"bitrate": 0, "fdev": 0, "bw": 117_300, "sync": b"", "rx_len": 0, "bits": 8, "timeout": 0,
+                    "pre": 8}
+        self.required: set[str] = set()
+        self.mode, self.freq, self.ready_at = "idle", 0, 0
+        self.receiving = False
+        self.awaiting = self.locked = None
+        self.pending_tune = None
+        self.scan: dict | None = None
+        self.token = 0  # bumped whenever what was scheduled must not run any more
+        self.tx_busy = False
+        self.power = 14
+
+    @property
+    def configured(self) -> bool:
+        return self.profile_set and self.required == {"bitrate", "fdev", "sync", "rx_len"}
+
+    def listening(self) -> bool:
+        return self.mode in ("rx", "scan")
+
+    def event(self, msg: str, **fields) -> None:
+        self.s.event(msg, {"radio": 1, **fields})
+
+    def now32(self) -> int:
+        return self.s.now % (1 << 32)
+
+    # === Params ===
+
+    KNOWN_PARAMS = ("phy_profile", "tx_power_dbm", "bitrate_bps", "fdev_hz", "rx_bw_hz", "pulse_shape", "sync_word",
+                    "rx_len", "preamble_detect_bits", "sync_timeout_us")
+
+    def set_params(self, link: int, seq: int, f: dict) -> None:
+        """All or nothing: every TLV is checked first, in order, and the first bad one refuses the whole command."""
+        for i, param in enumerate(f["params"]):
+            pid = param["id"]
+            if isinstance(pid, int) or pid not in self.KNOWN_PARAMS:
+                return self.s.error(link, seq, "unsupported", pid if isinstance(pid, int) else bridle.PARAM_ID[pid])
+            if pid == "phy_profile" and i != 0:
+                return self.s.error(link, seq, "param_range", bridle.PARAM_ID[pid])
+            if pid == "rx_bw_hz" and not [hz for hz in BANDWIDTHS_HZ if hz >= param["value"]]:
+                return self.s.error(link, seq, "param_range", bridle.PARAM_ID[pid])
+        if self.tx_busy and self.s.bug != "param-during-tx":
+            return self.s.error(link, seq, "busy", 0)
+        applied = []
+        for param in f["params"]:
+            pid, value = param["id"], param["value"]
+            if pid == "phy_profile":
+                self.reset()
+                self.profile_set = True
+            elif pid == "tx_power_dbm":
+                value = self.power = max(RADIO_GFSK["tx_power_min_dbm"], min(RADIO_GFSK["tx_power_max_dbm"], value))
+            elif pid == "bitrate_bps":
+                self.cfg["bitrate"] = value
+                self.required.add("bitrate")
+            elif pid == "fdev_hz":
+                self.cfg["fdev"] = value
+                self.required.add("fdev")
+            elif pid == "rx_bw_hz":
+                value = self.cfg["bw"] = [hz for hz in BANDWIDTHS_HZ if hz >= value][0]
+            elif pid == "sync_word":
+                self.cfg["sync"] = bytes.fromhex(value)
+                self.required.add("sync")
+            elif pid == "rx_len":
+                self.cfg["rx_len"] = value
+                self.required.add("rx_len")
+            elif pid == "preamble_detect_bits":
+                self.cfg["bits"] = value
+            elif pid == "sync_timeout_us":
+                self.cfg["timeout"] = value
+            applied.append({"id": pid, "value": value})
+        self.s.reply(link, "params_ack", {"cmd_seq": seq, "radio": 1, "applied": applied})
+
+    # === Commands ===
+
+    def command(self, link: int, msg: str, seq: int, f: dict) -> None:
+        cap = missing_cap(RADIO_GFSK, msg, f)
+        if cap is not None:
+            return self.s.error(link, seq, "unsupported", cap)
+        if msg in ("rx_on", "tx", "rx_scan", "get_rssi") and not self.configured:
+            return self.s.error(link, seq, "not_configured")
+        if msg == "tx" and len(f["payload"]) // 2 > self.MAX_PAYLOAD:
+            return self.s.error(link, seq, "payload_too_long")
+        if msg == "rx_scan" and f["dwell_us"] < 200:
+            return self.s.error(link, seq, "param_range", bridle.field_index("rx_scan", "dwell_us"))
+        if msg == "get_rssi" and self.tx_busy:
+            return self.s.error(link, seq, "busy")
+        if msg == "get_rssi" and not self.listening():
+            return self.s.error(link, seq, "not_receiving")
+        if msg == "tx" and self.tx_busy:
+            return self.s.error(link, seq, "busy")
+        if msg in ("rx_on", "rx_scan", "idle"):
+            if not (msg == "idle" and self.s.bug == "no-ack-for-idle"):
+                self.s.reply(link, "ack", {"cmd_seq": seq})
+        if msg == "rx_on":
+            self.s.idle_other(1)
+            self.receive_on(f["freq_hz"], f["force"])
+        elif msg == "idle":
+            self.stop_scan()
+            self.go_idle()
+        elif msg == "rx_scan":
+            self.s.idle_other(1)
+            self.start_scan(f)
+        elif msg == "tx":
+            self.s.idle_other(1)
+            self.transmit(link, seq, f)
+        elif msg == "get_rssi":
+            self.s.reply(link, "rssi", {"cmd_seq": seq, "radio": 1, "rssi_dbm": self.s.energy(self.freq, self.s.now)})
+
+    def receive_on(self, freq: int, force: bool) -> None:
+        """`rx_on`: receive on `freq`; on another frequency that is a retune (README.md section 3.1); a scan ends."""
+        self.stop_scan()
+        if self.mode != "rx":
+            self.start_rx(freq)
+        elif freq == self.freq:
+            self.pending_tune = None  # an rx_on on the current frequency cancels a pending retune
+        else:
+            self.tune(freq, force)
+
+    def go_idle(self) -> None:
+        self.token += 1
+        self.mode, self.receiving, self.awaiting, self.locked = "idle", False, None, None
+
+    # === Receive ===
+
+    def start_rx(self, freq: int) -> None:
+        self.token += 1
+        self.mode, self.freq = "rx", freq
+        self.ready_at = self.s.now + (5000 if self.s.bug == "gfsk-slow-listen" else self.RX_START_US)
+        self.receiving, self.awaiting, self.locked = False, None, None
+        self.look_around()
+
+    def look_around(self) -> None:
+        """Frames already on the air on the tuned frequency may still be caught."""
+        for frame in self.s.frames:
+            if frame.get("gfsk") and frame["start"] <= self.s.now < frame["end"]:
+                self.consider(frame)
+
+    def consider(self, frame: dict) -> None:
+        if (frame.get("device") or not self.listening() or frame["freq"] != self.freq or self.receiving
+                or frame["bitrate"] != self.cfg["bitrate"]):
+            return
+        at = max(frame["start"], self.ready_at, self.s.now) + bytes_us(self.cfg["bits"] // 8, self.cfg["bitrate"])
+        if at > frame["start"] + bytes_us(frame["preamble"], frame["bitrate"]):
+            return
+        token, epoch = self.token, self.s.epoch
+        self.s.at(at, lambda: epoch == self.s.epoch and token == self.token and self.detect(frame))
+
+    def detect(self, frame: dict) -> None:
+        if self.receiving or not self.listening() or frame["freq"] != self.freq:
+            return
+        self.receiving, self.awaiting = True, frame
+        if "frame_start" in self.s.mask:
+            self.event("frame_start", t_us=self.now32(), freq_hz=frame["freq"], stage="preamble")
+        if self.s.bug != "gfsk-no-timeout":
+            token, epoch = self.token, self.s.epoch
+            wait = self.cfg["timeout"] or self.LONGEST_WAIT_US
+            self.s.at(self.s.now + wait, lambda: epoch == self.s.epoch and token == self.token and self.give_up(frame))
+
+    def give_up(self, frame: dict) -> None:
+        if self.awaiting is not frame:
+            return
+        if "rx_abort" in self.s.mask:
+            self.event("rx_abort", t_us=self.now32(), freq_hz=self.freq, reason="no_sync_after_preamble")
+        self.finish(restart=True)
+
+    def on_start(self, frame: dict) -> None:
+        self.consider(frame)
+
+    def on_sync(self, frame: dict) -> None:
+        if self.awaiting is not frame or not frame["sync_word"] or frame["sync_word"] != self.cfg["sync"]:
+            return
+        self.awaiting, self.locked = None, frame
+        if "frame_start" in self.s.mask:
+            self.event("frame_start", t_us=frame["sync"] % (1 << 32), freq_hz=frame["freq"], stage="sync")
+        token, epoch = self.token, self.s.epoch
+        self.s.at(frame["sync"] + bytes_us(self.cfg["rx_len"], frame["bitrate"]),
+                  lambda: epoch == self.s.epoch and token == self.token and self.captured(frame))
+
+    def captured(self, frame: dict) -> None:
+        if self.locked is not frame:
+            return
+        rx_len = self.cfg["rx_len"]
+        body = frame["payload"] if self.s.bug == "gfsk-rx-len" else (
+            frame["payload"] + bytes((0x5A + i * 7) & 0xFF for i in range(rx_len)))[:rx_len]
+        collided = any(o is not frame and o["freq"] == frame["freq"] and o["start"] < self.s.now and
+                       o["end"] > frame["start"] for o in self.s.frames)
+        if collided:
+            body = bytes([body[0] ^ 0xFF]) + body[1:]
+        self.s.stats["rx_ok"] += 1
+        self.event("rx", t_us=frame["sync"] % (1 << 32), freq_hz=frame["freq"], rssi_dbm=frame["level"], lqi=0,
+                   crc="not_checked", payload=body.hex())
+        self.finish(restart=False)
+
+    def finish(self, restart: bool) -> None:
+        """A reception is over (it ended or was given up): apply a pending retune and carry on scanning."""
+        self.receiving, self.awaiting, self.locked = False, None, None
+        if self.pending_tune is not None:
+            freq, self.pending_tune = self.pending_tune, None
+            self.retune(freq)
+        elif restart:
+            self.retune(self.freq)
+        if self.scan is not None:
+            self.arm_scan(self.scan["due"])
+
+    # === Retune and scan ===
+
+    def retune(self, freq: int) -> None:
+        self.token += 1
+        self.freq, self.ready_at = freq, self.s.now + self.RX_START_US
+        self.look_around()
+
+    def tune(self, freq: int, force: bool) -> None:
+        if not self.listening():
+            self.freq = freq
+            return
+        self.stop_scan()
+        if self.receiving and not force and self.s.bug != "gfsk-retune-cuts-frame":
+            self.pending_tune = freq
+            return
+        if self.receiving and "rx_abort" in self.s.mask:
+            self.event("rx_abort", t_us=self.now32(), freq_hz=self.freq, reason="forced_retune" if force else
+                       "aborted_for_tx")
+        self.receiving, self.awaiting, self.locked = False, None, None
+        self.mode = "rx"
+        self.retune(freq)
+
+    def stop_scan(self) -> None:
+        self.scan = None
+        self.mode = "rx" if self.mode == "scan" else self.mode
+
+    def start_scan(self, f: dict) -> None:
+        self.stop_scan()
+        self.mode = "scan"
+        self.receiving, self.awaiting, self.locked = False, None, None
+        self.scan = {"freqs": f["freqs_hz"], "dwell": f["dwell_us"], "idx": 0, "due": self.s.now + f["dwell_us"],
+                     "token": 0}
+        self.retune(f["freqs_hz"][0])
+        self.arm_scan(self.scan["due"])
+
+    def arm_scan(self, when: int) -> None:
+        scan = self.scan
+        scan["token"] += 1
+        token, epoch = scan["token"], self.s.epoch
+        self.s.at(when, lambda: epoch == self.s.epoch and self.scan_tick(scan, token))
+
+    def scan_tick(self, scan: dict, token: int) -> None:
+        if self.scan is not scan or scan["token"] != token:
+            return
+        if self.receiving and self.s.bug != "gfsk-scan-hops-in-preamble":
+            return  # waiting for the frame: its end re-arms
+        self.receiving, self.awaiting, self.locked = False, None, None
+        scan["idx"] = (scan["idx"] + 1) % len(scan["freqs"])
+        self.retune(scan["freqs"][scan["idx"]])
+        scan["due"] = self.s.now + scan["dwell"]
+        self.arm_scan(scan["due"])
+
+    # === Transmit ===
+
+    def transmit(self, link: int, seq: int, f: dict) -> None:
+        self.stop_scan()
+        self.token += 1
+        token, epoch = self.token, self.s.epoch
+        self.receiving, self.awaiting, self.locked = False, None, None
+        self.tx_busy, self.mode = True, "tx"
+        self.freq = f["freq_hz"]
+        start = self.s.now + self.LEAD_US
+        cca = f.get("cca_threshold_dbm")
+        if cca is not None and self.s.bug != "gfsk-cca-ignored":
+            at = self.s.now + self.CCA_SETTLE_US
+            start = max(start, at + self.RAMP_US)
+
+            def check():
+                if token != self.token or epoch != self.s.epoch:
+                    return
+                level = self.s.energy(f["freq_hz"], self.s.now)
+                if level >= cca:
+                    self.token += 1
+                    self.tx_busy = False
+                    self.mode = "idle"
+                    if f.get("then_rx"):
+                        self.start_rx(f["freq_hz"])
+                    self.s.error(link, seq, "channel_busy", level & 0xFFFF)
+            self.s.at(at, check)
+        self.s.at(start, lambda: token == self.token and epoch == self.s.epoch and self.send(link, seq, f, start))
+
+    def send(self, link: int, seq: int, f: dict, start: int) -> None:
+        pre = f.get("preamble_bytes") or self.cfg["pre"]
+        if self.s.bug == "gfsk-short-preamble":
+            pre -= 4
+        sync = bytearray(self.cfg["sync"])
+        if self.s.bug == "gfsk-sync-wrong":
+            sync[-1] ^= 0xFF
+        payload, rate = bytes.fromhex(f["payload"]), self.cfg["bitrate"]
+        frame = {"gfsk": True, "freq": f["freq_hz"], "start": start,
+                 "sync": start + bytes_us(pre + len(sync), rate),
+                 "end": start + bytes_us(pre + len(sync) + len(payload), rate), "level": self.power - 40,
+                 "bitrate": rate, "preamble": pre, "sync_word": bytes(sync), "payload": payload, "device": True}
+        self.s.device_frames.append(frame)
+        self.s.add_frame(frame)
+        token, epoch, end = self.token, self.s.epoch, frame["end"]
+
+        def done():
+            if token != self.token or epoch != self.s.epoch:
+                return
+            self.tx_busy = False
+            self.s.stats["tx_ok"] += 1
+            if f.get("then_rx"):
+                self.start_rx(f["freq_hz"])
+                self.ready_at = self.s.now + (4000 if self.s.bug == "gfsk-slow-turnaround" else self.POST_TX_US)
+            else:
+                self.mode = "idle"
+            self.s.reply(link, "tx_done", {"cmd_seq": seq, "radio": 1, "t_main_start_us": start % (1 << 32),
+                                           "t_main_end_us": end % (1 << 32), "strobe_sent": 0, "strobe_late": 0})
+        self.s.at(end, done)
+
+
+class SimStub:
+    """A lockstep co-processor with an 802.15.4 radio 0 and a `gfsk_raw` radio 1 (GfskUnit), driven over the
+    control channel."""
+
+    def __init__(self, bug: str | None, control_in: int, control_out: int, link2_in: int | None):
+        self.bug = bug
+        self.control_in = os.fdopen(control_in, "r", encoding="ascii", newline="\n")
+        self.control_out = control_out
+        self.link_fds = [0, link2_in]
+        self.now = 0
+        self.heap: list = []
+        self.order = 0
+        self.out: list[tuple[int, int, bytes]] = []   # (link, time, decoded) written since the last reply
+        self.frames: list[dict] = []                  # everything on the air
+        self.device_frames: list[dict] = []           # what this co-processor transmitted
+        self.inbuf = [b"", b""]
+        self.g = GfskUnit(self)
+        self.boot("pin")
+
+    # === Engine ===
+
+    def at(self, t: int, fn) -> None:
+        self.order += 1
+        heapq.heappush(self.heap, (max(t, self.now), self.order, fn))
+
+    def run(self, until: int, stop: bool = False) -> None:
+        while self.heap and self.heap[0][0] <= until and not (stop and self.out):
+            t, _, fn = heapq.heappop(self.heap)
+            self.now = max(self.now, t)
+            fn()
+        if not (stop and self.out):
+            self.now = max(self.now, until)
+
+    # === Boot and output ===
+
+    def boot(self, cause: str) -> None:
+        self.epoch = getattr(self, "epoch", 0) + 1  # a reboot cancels what the previous life scheduled
+        self.seq = [0, 0]
+        self.host: int | None = None
+        self.held = [False, False]
+        self.queue: list[dict] = []
+        self.overflow = 0
+        self.stats = {"rx_ok": 0, "rx_crc_err": 0, "rx_overflow": 0, "tx_ok": 0, "link_err": 0, "log_dropped": 0}
+        self.sfd = self.profile_set = None
+        self.mask: set[str] = set()
+        self.mode, self.freq, self.ready_at = "idle", 0, 0
+        self.locked = self.pending_tune = None
+        self.pending_ack: tuple[int, int] | None = None  # bug `ack-after-retune`: the ack waits for the retune
+        self.after_tx: tuple[str, dict] | None = None  # an rx_on, idle or rx_scan that arrived during a transmission
+        self.tx_acks: list[tuple[int, int]] = []  # bug `tx-defers-ack`: acks that wait for the transmission to end
+        self.scan: dict | None = None
+        self.tx_token = 0
+        self.tx_busy = False
+        self.power = 8
+        self.g.reset()
+        for link in (0, 1):
+            self.write(link, "ready", sim_ready(cause))
+
+    def write(self, link: int, msg: str, fields: dict) -> None:
+        decoded, _ = bridle.frame(bridle.MSG_TYPE[msg], self.seq[link], bridle.encode_body(msg, fields))
+        self.seq[link] = (self.seq[link] + 1) % 256
+        self.out.append((link, self.now, decoded))
+
+    def reply(self, link: int, msg: str, fields: dict) -> None:
+        """A reply: never dropped; queued while the host does not read."""
+        self.deliver(link, {"kind": "reply", "msg": msg, "fields": fields})
+
+    def event(self, msg: str, fields: dict) -> None:
+        """An event, to the host link only, subject to the queue's drop rules (spec §6)."""
+        if self.host is None:
+            return
+        if msg == "rx" and self.bug == "late-rx":
+            self.at(self.now + 2000, lambda epoch=self.epoch: epoch == self.epoch and self.deliver(
+                self.host, {"kind": "rx", "msg": msg, "fields": fields}))
+            return
+        self.deliver(self.host, {"kind": msg if msg in EVENT_KINDS else "event", "msg": msg, "fields": fields})
+
+    def deliver(self, link: int, entry: dict) -> None:
+        if not self.held[link]:
+            self.write(link, entry["msg"], entry["fields"])
+            return
+        events = [e for e in self.queue if e["kind"] in EVENT_KINDS]
+        if entry["kind"] in EVENT_KINDS and len(events) >= 24:
+            logs = [e for e in events if e["kind"] == "log"]
+            if entry["kind"] == "log" or self.bug == "logs-first" or not logs:
+                if entry["kind"] == "log":
+                    self.stats["log_dropped"] += 1
+                elif self.bug != "overflow-silent":
+                    self.overflow += 1
+                    self.stats["rx_overflow"] += 1
+                return
+            self.queue.remove(logs[0])
+            self.stats["log_dropped"] += 1
+        self.queue.append({**entry, "link": link})
+
+    def hold(self, link: int, on: bool) -> None:
+        self.held[link] = on
+        if not on:
+            for entry in self.queue:
+                self.write(entry["link"], entry["msg"], entry["fields"])
+            self.queue = []
+            if self.overflow:
+                self.write(link, "rx_overflow", {"dropped": self.overflow})
+                self.overflow = 0
+
+    # === Links and commands ===
+
+    def read_links(self) -> None:
+        for link, fd in enumerate(self.link_fds):
+            if fd is None or not select.select([fd], [], [], 0)[0]:
+                continue
+            self.inbuf[link] += os.read(fd, 65536)
+            *frames, self.inbuf[link] = self.inbuf[link].split(b"\x00")
+            for wire in frames:
+                if wire:
+                    self.on_frame(link, wire)
+
+    def on_frame(self, link: int, wire: bytes) -> None:
+        try:
+            msg_type, seq, body = bridle.parse_message(bridle.cobs_decode(wire))
+        except ValueError:
+            self.stats["link_err"] += 1
+            return
+        msg = bridle._name(bridle.MSG_TYPE, msg_type)
+        if not bridle.is_known_command(msg_type):
+            self.reply(link, "error", {"cmd_seq": seq, "code": "unknown_type", "detail": 0})
+            return
+        try:
+            fields = bridle.decode_body(msg, body)
+        except ValueError:
+            self.reply(link, "error", {"cmd_seq": seq, "code": "bad_length", "detail": 0})
+            return
+        if self.host is None or self.bug == "both-links":
+            self.host = link if self.host is None else self.host
+        elif link != self.host:
+            self.reply(link, "error", {"cmd_seq": seq, "code": "link_in_use", "detail": 0})
+            return
+        self.command(link, msg, seq, fields)
+
+    def error(self, link: int, seq: int, code: str, detail: int = 0) -> None:
+        self.reply(link, "error", {"cmd_seq": seq, "code": code, "detail": detail})
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.profile_set and self.sfd is not None)
+
+    def command(self, link: int, msg: str, seq: int, f: dict) -> None:
+        """One command, checked in the order of spec §2.2."""
+        radio = f.get("radio")
+        if radio is not None and radio not in (0, 1, bridle.DEVICE_SCOPE):
+            return self.error(link, seq, "no_such_radio", radio)
+        if radio == 1 and msg in ("rx_on", "idle", "rx_scan", "tx", "get_rssi"):
+            return self.g.command(link, msg, seq, f)
+        cap = missing_cap(RADIO_154, msg, f) if radio == 0 else None
+        if cap is not None:
+            return self.error(link, seq, "unsupported", cap)
+        if msg in ("rx_on", "tx", "rx_scan", "get_rssi") and not self.configured:
+            return self.error(link, seq, "not_configured")
+        if msg == "tx" and len(f["payload"]) // 2 > RADIO_154["max_payload"]:
+            return self.error(link, seq, "payload_too_long")
+        if msg == "rx_scan" and f["dwell_us"] < 200:
+            if self.bug == "refused-scan-idles":
+                self.mode, self.locked = "idle", None
+            return self.error(link, seq, "param_range", bridle.field_index("rx_scan", "dwell_us"))
+        if msg == "get_rssi" and self.tx_busy:
+            return self.error(link, seq, "busy")
+        if msg == "get_rssi" and self.mode not in ("rx", "scan"):
+            return self.error(link, seq, "not_receiving")
+        if msg == "tx" and self.tx_busy:
+            return self.error(link, seq, "busy")
+        if msg == "tx" and "t_main_us" in f and "strobe" in f and self.bug != "late-strobe-accepted":
+            first_ns = (f["t_main_us"] - self.now) * 1000 - f["strobe"]["main_gap_ns"] - (
+                f["strobe"]["count"] - 1) * f["strobe"]["period_ns"]
+            if first_ns < RAMP_US * 1000:
+                return self.error(link, seq, "param_range", bridle.field_index("tx", "t_main_us"))
+        if msg in ("rx_on", "idle", "rx_scan") and self.tx_busy:
+            return self.during_tx(link, msg, seq, f)
+        if msg == "hello":
+            self.reply(link, "ready", {**SIM_READY, "cmd_seq": seq})
+        elif msg == "soft_reset":
+            self.reply(link, "ack", {"cmd_seq": seq})
+            self.boot("soft")
+        elif msg == "enter_bootloader":
+            self.error(link, seq, "unsupported", bridle.DEVICE_CAPS_BITS.index("bootloader"))
+        elif msg == "get_stats":
+            self.reply(link, "stats", {"cmd_seq": seq, **{n: 0 for n in bridle.STATS_FIELDS}, **self.stats,
+                                       "uptime_ms": self.now // 1000})
+        elif msg == "set_params":
+            self.set_params(link, seq, f)
+        elif msg == "rx_on":
+            self.idle_other(0)
+            if (self.bug == "ack-after-retune" and self.locked and not f["force"] and f["freq_hz"] != self.freq
+                    and self.mode in ("rx", "scan")):
+                self.pending_ack = (link, seq)  # held back until the deferred retune is applied
+            else:
+                self.reply(link, "ack", {"cmd_seq": seq})  # the ack comes first, before any retune or abort
+            self.receive_on(f["freq_hz"], f["force"])
+        elif msg == "idle":
+            self.stop_scan()
+            if self.bug != "no-ack-for-idle":
+                self.reply(link, "ack", {"cmd_seq": seq})
+            if self.locked and self.bug == "idle-aborts-frame" and "rx_abort" in self.mask:
+                self.event("rx_abort", {"radio": 0, "t_us": self.now % (1 << 32), "freq_hz": self.freq,
+                                        "reason": "forced_retune"})
+            keep = self.locked if self.bug == "idle-delivers-frame" else None  # the frame is still delivered at its end
+            self.mode, self.locked = "idle", keep
+        elif msg == "rx_scan":
+            self.idle_other(0)
+            self.reply(link, "ack", {"cmd_seq": seq})
+            self.start_scan(f)
+        elif msg == "tx":
+            self.idle_other(0)
+            self.transmit(link, seq, f)
+        elif msg == "get_rssi":
+            self.reply(link, "rssi", {"cmd_seq": seq, "radio": 0, "rssi_dbm": self.energy(self.freq, self.now)})
+
+    def during_tx(self, link: int, msg: str, seq: int, f: dict) -> None:
+        """`rx_on`, `idle` or `rx_scan` while the radio transmits: acked at once, applied when the transmission ends
+        (README.md section 3.1); a newer one replaces an older."""
+        self.idle_other(0)
+        if self.bug == "tx-defers-ack":
+            self.tx_acks.append((link, seq))
+        else:
+            self.reply(link, "ack", {"cmd_seq": seq})
+        if self.bug != "tx-drops-commands":
+            self.after_tx = (msg, f)
+
+    def end_tx(self, then_rx: bool, freq: int) -> None:
+        """The transmission is over: what a command that arrived meanwhile asked for, else the `tx`'s own `then_rx`."""
+        after, self.after_tx = self.after_tx, None
+        if after is not None:
+            msg, f = after
+            if msg == "rx_on":
+                self.start_rx(f["freq_hz"])
+            elif msg == "rx_scan":
+                self.start_scan(f)
+            else:
+                self.mode, self.locked = "idle", None
+        elif then_rx:
+            self.start_rx(freq)
+            if self.bug == "slow-turnaround":
+                self.ready_at = self.now + 600
+        else:
+            self.mode = "idle"
+
+    def receive_on(self, freq: int, force: bool) -> None:
+        """`rx_on` on radio 0: receive on `freq`; another frequency is a retune, deferred while a frame arrives
+        (README.md section 3.1) and cancelled by a later `rx_on` on the current one; a scan ends."""
+        was_scan = self.mode == "scan"
+        self.stop_scan()
+        if self.mode != "rx":
+            self.start_rx(freq)
+        elif freq == self.freq and not was_scan:
+            if self.bug != "cancel-ignored":
+                self.pending_tune = None
+        elif freq != self.freq:
+            self.tune(freq, force)
+
+    def idle_other(self, radio: int) -> None:
+        """A command to `radio` that receives or transmits puts the other radio into idle (README.md §1)."""
+        if self.bug == "both-radios-active":
+            return
+        if radio == 0:
+            self.g.go_idle()
+        else:
+            self.stop_scan()
+            self.mode, self.locked = "idle", None
+
+    def set_params(self, link: int, seq: int, f: dict) -> None:
+        """All or nothing, like the gfsk unit's: every TLV is checked first and the first bad one refuses the command."""
+        if f["radio"] == 1:
+            return self.g.set_params(link, seq, f)
+        known = ("event_mask",) if f["radio"] == bridle.DEVICE_SCOPE else ("phy_profile", "sfd", "tx_power_dbm")
+        for i, param in enumerate(f["params"]):
+            if isinstance(param["id"], int) or param["id"] not in known:
+                pid = param["id"] if isinstance(param["id"], int) else bridle.PARAM_ID[param["id"]]
+                return self.error(link, seq, "unsupported", pid)
+            if param["id"] == "phy_profile" and i != 0:
+                return self.error(link, seq, "param_range", bridle.PARAM_ID["phy_profile"])
+        if self.tx_busy and f["radio"] != bridle.DEVICE_SCOPE and self.bug != "param-during-tx":
+            return self.error(link, seq, "busy", 0)
+        applied = []
+        for param in f["params"]:
+            value = param["value"]
+            if param["id"] == "tx_power_dbm":
+                value = max(RADIO_154["tx_power_min_dbm"], min(RADIO_154["tx_power_max_dbm"], value))
+            elif param["id"] == "phy_profile":
+                self.profile_set, self.sfd = True, None
+            elif param["id"] == "sfd":
+                self.sfd = value
+            elif param["id"] == "event_mask":
+                self.mask = {bit for bit, on in value.items() if on}
+                continue
+            applied.append({"id": param["id"], "value": value})
+        self.reply(link, "params_ack", {"cmd_seq": seq, "radio": f["radio"], "applied": applied})
+
+    # === Air ===
+
+    def energy(self, freq: int, t: float) -> int:
+        levels = [fr["level"] for fr in self.frames if fr["freq"] == freq and fr["start"] <= t < fr["end"]]
+        return max(levels, default=-95)
+
+    def add_frame(self, frame: dict) -> None:
+        """Put a frame on the air now-or-later: the air holds it from its start, receivers see its start, its
+        SFD or sync word and its end."""
+        gfsk = frame.get("gfsk")
+        self.at(frame["start"], lambda: (self.frames.append(frame), gfsk and self.g.on_start(frame)))
+        self.at(frame["sync"], lambda: self.g.on_sync(frame) if gfsk else self.on_sync(frame))
+        if not gfsk:
+            self.at(frame["end"], lambda: self.on_end(frame))
+
+    def on_sync(self, frame: dict) -> None:
+        if frame.get("device") or self.mode not in ("rx", "scan") or frame["freq"] != self.freq or self.locked:
+            return
+        if frame["sfd"] != self.sfd and self.bug != "sfd-ignored":
+            return
+        if self.ready_at + 32 > frame["sync"]:
+            return
+        self.locked = frame
+        if "frame_start" in self.mask:
+            self.event("frame_start", {"radio": 0, "t_us": frame["sync"] % (1 << 32), "freq_hz": frame["freq"],
+                                       "stage": "sync"})
+
+    def on_end(self, frame: dict) -> None:
+        if self.locked is not frame:
+            return
+        self.locked = None
+        collided = any(o is not frame and o["freq"] == frame["freq"] and o["start"] < frame["end"] and
+                       o["end"] > frame["start"] for o in self.frames)
+        good = fcs_ok(frame["psdu"]) and not collided
+        if not good and self.bug == "crc-always-ok":
+            good = True
+        self.stats["rx_ok" if good else "rx_crc_err"] += 1
+        if good or "crc_error_rx" in self.mask:
+            self.event("rx", {"radio": 0, "t_us": frame["sync"] % (1 << 32), "freq_hz": frame["freq"],
+                              "rssi_dbm": frame["level"], "lqi": 0, "crc": "ok" if good else "bad",
+                              "payload": frame["psdu"].hex()})
+            if "log" in self.mask:
+                self.event("log", {"level": "info", "text": "rx"})
+        if self.pending_tune is not None:
+            freq, self.pending_tune = self.pending_tune, None
+            self.retune(freq)
+            if self.pending_ack is not None:
+                (ack_link, ack_seq), self.pending_ack = self.pending_ack, None
+                self.reply(ack_link, "ack", {"cmd_seq": ack_seq})
+        if self.scan is not None:
+            self.frame_ended_in_scan()
+
+    # === Receive, retune, scan ===
+
+    def listen_delay(self) -> int:
+        """From the command to the receiver listening."""
+        return 1200 if self.bug == "slow-listen" else RAMP_US
+
+    def start_rx(self, freq: int) -> None:
+        self.mode, self.freq, self.ready_at, self.locked = "rx", freq, self.now + self.listen_delay(), None
+
+    def retune(self, freq: int) -> None:
+        self.freq, self.ready_at, self.locked = freq, self.now + self.listen_delay(), None
+
+    def tune(self, freq: int, force: bool) -> None:
+        if self.mode not in ("rx", "scan"):
+            self.freq = freq
+            return
+        self.stop_scan()
+        if self.locked and not force and self.bug != "retune-cuts-frame":
+            if not (self.bug == "retune-keeps-first" and self.pending_tune is not None):
+                self.pending_tune = freq
+            return
+        if self.locked:
+            if "rx_abort" in self.mask:
+                self.event("rx_abort", {"radio": 0, "t_us": self.now % (1 << 32), "freq_hz": self.freq,
+                                        "reason": "forced_retune" if force else "aborted_for_tx"})
+        self.mode = "rx"
+        self.retune(freq)
+
+    def stop_scan(self) -> None:
+        self.scan = None
+        self.mode = "rx" if self.mode == "scan" else self.mode
+
+    def start_scan(self, f: dict) -> None:
+        self.stop_scan()
+        self.mode, self.freq, self.ready_at, self.locked = "scan", f["freqs_hz"][0], self.now + RAMP_US, None
+        self.scan = {"freqs": f["freqs_hz"], "dwell": f["dwell_us"], "hold": f["hold_us"], "idx": 0,
+                     "due": self.now + f["dwell_us"], "hold_until": 0, "token": 0}
+        self.arm_scan(self.scan["due"])
+
+    def arm_scan(self, when: int) -> None:
+        scan = self.scan
+        scan["token"] += 1
+        token = scan["token"]
+        self.at(when, lambda: self.scan_tick(scan, token))
+
+    def scan_tick(self, scan: dict, token: int) -> None:
+        if self.scan is not scan or scan["token"] != token or self.locked:
+            return  # ended, superseded, or waiting for the frame: its end re-arms
+        scan["idx"] = (scan["idx"] + 1) % len(scan["freqs"])
+        self.retune(scan["freqs"][scan["idx"]])
+        scan["due"] = self.now + scan["dwell"]
+        self.arm_scan(scan["due"])
+
+    def frame_ended_in_scan(self) -> None:
+        scan = self.scan
+        if scan["hold"] and self.bug != "scan-no-hold":
+            scan["hold_until"] = max(scan["hold_until"], self.now + scan["hold"])
+            scan["due"] = max(scan["due"], scan["hold_until"])
+        self.arm_scan(scan["due"])
+
+    # === Transmit ===
+
+    def transmit(self, link: int, seq: int, f: dict) -> None:
+        self.stop_scan()
+        if self.locked:
+            self.locked = None
+        payload = bytes.fromhex(f["payload"])
+        strobe = f.get("strobe")
+        earliest = self.now + LEAD_US
+        if strobe:
+            train_ns = (strobe["count"] - 1) * strobe["period_ns"] + strobe["main_gap_ns"]
+            t_main = f.get("t_main_us", earliest + -(-train_ns // 1000))
+        else:
+            t_main = f.get("t_main_us", earliest)
+        plan = []  # (start µs, psdu)
+        if strobe:
+            template = bytes.fromhex(strobe["template"])
+            for k in range(strobe["count"]):
+                back_ns = strobe["main_gap_ns"] + (strobe["count"] - 1 - k) * strobe["period_ns"]
+                start = t_main - back_ns / 1000 if self.bug != "strobe-drift" else \
+                    t_main - strobe["main_gap_ns"] // 1000 - (strobe["count"] - 1 - k) * (strobe["period_ns"] // 1000 + 1)
+                start = int(start + 0.5)
+                counter = ((t_main - start) * 1000 // strobe["counter_unit_ns"] + strobe["counter_adjust"]) \
+                    % (1 << (8 * strobe["counter_width"]))
+                frame = bytearray(template)
+                frame[strobe["counter_offset"]:strobe["counter_offset"] + strobe["counter_width"]] = \
+                    counter.to_bytes(strobe["counter_width"], "big")
+                plan.append((start, bytes(frame)))
+        plan.append((t_main, payload))
+        self.tx_busy, self.mode = True, "tx"
+        self.tx_token += 1
+        token, epoch = self.tx_token, self.epoch
+        cca = f.get("cca_threshold_dbm")
+        if cca is not None and self.bug != "cca-ignored":
+            def check(start=plan[0][0]):
+                if token != self.tx_token or epoch != self.epoch:
+                    return
+                level = self.energy(f["freq_hz"], self.now)
+                if level >= cca:
+                    self.tx_token += 1
+                    self.tx_busy = False
+                    self.mode = "rx" if f.get("then_rx") else "idle"
+                    if self.mode == "rx":
+                        self.start_rx(f["freq_hz"])
+                    self.error(link, seq, "channel_busy", level & 0xFFFF)
+            self.at(plan[0][0] - RAMP_US, check)
+        self.freq = f["freq_hz"]
+        for i, (start, psdu) in enumerate(plan):
+            last = i == len(plan) - 1
+            self.at(start, lambda s=start, p=psdu, last=last: self.send_frame(token, epoch, f, seq, link, s, p, last,
+                                                                               len(plan) - 1))
+
+    def send_frame(self, token, epoch, f, seq, link, start, psdu, last, strobe_count) -> None:
+        if token != self.tx_token or epoch != self.epoch:
+            return
+        wire = air_module.with_fcs(psdu, bad=self.bug == "tx-bad-fcs")
+        end = start + (5 + 1 + len(wire)) * 32
+        frame = {"freq": f["freq_hz"], "start": start, "sync": start + 160, "end": end, "sfd": self.sfd,
+                 "psdu": wire, "level": self.power - 40, "device": True}
+        self.device_frames.append(frame)
+        self.add_frame(frame)
+        if last:
+            def done():
+                if token != self.tx_token or epoch != self.epoch:
+                    return
+                self.tx_busy = False
+                self.stats["tx_ok"] += 1
+                self.end_tx(bool(f.get("then_rx")), f["freq_hz"])
+                self.reply(link, "tx_done", {"cmd_seq": seq, "radio": 0, "t_main_start_us": start % (1 << 32),
+                                             "t_main_end_us": end % (1 << 32), "strobe_sent": strobe_count,
+                                             "strobe_late": 0})
+                for ack_link, ack_seq in self.tx_acks:
+                    self.reply(ack_link, "ack", {"cmd_seq": ack_seq})
+                self.tx_acks = []
+            self.at(end, done)
+
+    # === Control channel ===
+
+    def respond(self, lines: list[str]) -> None:
+        text = "".join(f"frame {link} {t} {decoded.hex()}\n" for link, t, decoded in self.out)
+        self.out = []
+        os.write(self.control_out, (text + "".join(line + "\n" for line in lines) + "ok\n").encode("ascii"))
+
+    def control(self, line: str) -> list[str]:
+        self.read_links()
+        cmd, *args = line.split(None, 1)
+        rest = args[0] if args else ""
+        if cmd == "now":
+            return [f"now {self.now}"]
+        if cmd == "advance":
+            parts = rest.split()
+            self.run(self.now + int(parts[0]), stop=len(parts) > 1)
+            return [f"now {self.now}"]
+        if cmd == "reset":
+            self.boot("pin")
+        elif cmd == "hold":
+            parts = rest.split()
+            self.hold(int(parts[0]), parts[1] == "on")
+        elif cmd == "air":
+            f = json.loads(rest)
+            if "psdu_hex" not in f:
+                self.air_gfsk(f)
+                return []
+            psdu = bytes.fromhex(f["psdu_hex"])
+            start, sync, end = air_module.frame_times(f["t_us"], len(psdu))
+            self.add_frame({"freq": f["freq_hz"], "start": int(start), "sync": int(sync), "end": int(end),
+                            "sfd": f.get("sfd", air_module.IO_SFD), "level": f.get("level_dbm", -60),
+                            "psdu": air_module.with_fcs(psdu, f.get("fcs") == "bad")})
+        elif cmd == "air_log":
+            return [f"txg {fr['freq']} {fr['start']} {fr['sync']} {fr['end']} {fr['bitrate']} {fr['preamble']} "
+                    f"{fr['sync_word'].hex() or '-'} {fr['payload'].hex() or '-'}" if fr.get("gfsk") else
+                    f"tx {fr['freq']} {fr['start']} {fr['sync']} {fr['end']} {fr['sfd']} {fr['psdu'].hex()}"
+                    for fr in self.device_frames]
+        else:
+            raise ValueError(f"unknown control command {line!r}")
+        return []
+
+    def air_gfsk(self, f: dict) -> None:
+        """A peer's `gfsk_raw` frame (README.md §11.1), timed as the spec's scenarios time it."""
+        rate, pre = f["bitrate_bps"], f["preamble_bytes"]
+        sync, payload = bytes.fromhex(f.get("sync_hex", "")), bytes.fromhex(f.get("payload_hex", ""))
+        start = f["t_us"]
+        self.add_frame({"gfsk": True, "freq": f["freq_hz"], "start": start,
+                        "sync": start + bytes_us(pre + len(sync), rate),
+                        "end": start + bytes_us(pre + len(sync) + len(payload), rate),
+                        "level": f.get("level_dbm", -60), "bitrate": rate, "preamble": pre, "sync_word": sync,
+                        "payload": payload})
+
+    def serve(self) -> None:
+        for line in self.control_in:
+            try:
+                lines = self.control(line.strip())
+            except (ValueError, KeyError, IndexError) as exc:
+                self.out = []
+                os.write(self.control_out, f"error {exc}\n".encode("ascii"))
+                continue
+            self.respond(lines)
+
+
+def fcs_ok(psdu: bytes) -> bool:
+    return air_module.AirFrame(0, 0, 0, 0, 0, psdu).fcs_ok
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    bugs = ["no-link-err", "late-stats", "extra-log", "lax-errors", "ignore-magic",
+            "sfd-ignored", "crc-always-ok", "tx-bad-fcs", "strobe-drift", "slow-turnaround", "retune-cuts-frame",
+            "late-rx", "overflow-silent", "scan-no-hold", "both-links", "cca-ignored", "logs-first",
+            "param-during-tx", "late-strobe-accepted", "gfsk-sync-wrong", "gfsk-short-preamble", "gfsk-rx-len",
+            "gfsk-no-timeout", "gfsk-retune-cuts-frame", "gfsk-scan-hops-in-preamble", "gfsk-cca-ignored",
+            "both-radios-active", "ack-after-retune", "gfsk-slow-turnaround", "refused-scan-idles", "no-ack-for-idle", "set-params-partial",
+            "retune-keeps-first", "cancel-ignored", "tx-defers-ack", "tx-drops-commands", "slow-listen",
+            "gfsk-slow-listen", "idle-aborts-frame", "idle-delivers-frame"]
+    parser.add_argument("--bug", choices=bugs)
+    parser.add_argument("--control-fd-in", type=int)
+    parser.add_argument("--control-fd-out", type=int)
+    parser.add_argument("--link2-fd-in", type=int)
+    args = parser.parse_args()
+    if args.control_fd_in is not None:
+        SimStub(args.bug, args.control_fd_in, args.control_fd_out, args.link2_fd_in).serve()
+    else:
+        Stub(args.bug).serve()

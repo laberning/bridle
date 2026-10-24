@@ -1,0 +1,90 @@
+# JSON Schema (draft 2020-12) for Bridle session recordings, written in YAML.
+---
+$schema: https://json-schema.org/draft/2020-12/schema
+$id: https://laberning.github.io/bridle/session.schema.yaml
+title: Bridle session recording
+description: One recorded host <-> co-processor conversation, as bridle-session from-log builds it
+  from a trace (README.md §12.1). `hex` is what was on the link; `msg_type`, `seq` and `fields` are
+  decoded from it with the reference codec, field and enum names as in bridle.ksy.
+type: object
+required: [protocol, header, messages]
+additionalProperties: false
+properties:
+  protocol:
+    description: The spec version the recording was decoded with.
+    type: string
+    pattern: ^[0-9]+\.[0-9]+$
+  header:
+    description: Taken from the first `ready` in the trace; null or empty when there is none.
+    type: object
+    required: [host_version, firmware_version, board, chip_id, proto, reset_cause, radios]
+    additionalProperties: false
+    properties:
+      host_version:
+        description: The host software version, when the recorder knows it.
+        type: [string, 'null']
+      firmware_version:
+        type: [string, 'null']
+      board:
+        type: [string, 'null']
+      chip_id:
+        description: The .ksy `chip_id` name, or the number for an unregistered id.
+        type: [string, integer, 'null']
+      proto:
+        description: The protocol version the co-processor reported, "major.minor".
+        type: [string, 'null']
+        pattern: ^[0-9]+\.[0-9]+$
+      reset_cause:
+        type: [string, integer, 'null']
+      radios:
+        description: The `radio` descriptors of `ready`, decoded.
+        type: array
+        items:
+          type: object
+  source:
+    description: Where the recording came from. Optional, so recordings made before this key existed
+      stay valid; `from-log` writes it when asked to.
+    type: object
+    required: [origin, recorded_by, description]
+    additionalProperties: false
+    properties:
+      origin:
+        description: How much the recording proves. `own-hardware`, `github-issue`, `contributor`
+          and `reference-material` are traffic from a real co-processor; `synthetic-bootstrap` is
+          the host's own driver talking to a scripted stand-in, which pins the driver's behaviour
+          but shows nothing the co-processor really does.
+        enum: [own-hardware, github-issue, contributor, synthetic-bootstrap, reference-material]
+      recorded_by:
+        description: Who or what made the recording (a person, a test, a tool version).
+        type: string
+      description:
+        description: What the conversation shows, in a sentence or two.
+        type: string
+  messages:
+    type: array
+    items:
+      type: object
+      required: [dir, host_ms, hex, msg_type, seq, fields]
+      additionalProperties: false
+      properties:
+        dir:
+          enum: [host_to_coproc, coproc_to_host]
+        host_ms:
+          type: integer
+          minimum: 0
+        hex:
+          description: The decoded message (msg_type · seq · body · crc), CRC checked.
+          type: string
+          pattern: ^([0-9a-f]{2}){4,255}$
+        msg_type:
+          description: The .ksy `msg_type` name, or the number of a type the spec does not define, or of
+            a host command whose body does not decode (the co-processor answers it `bad_length`).
+          type: [string, integer]
+        seq:
+          type: integer
+          minimum: 0
+          maximum: 255
+        fields:
+          description: The decoded body; empty for a type the spec does not define and for a body that
+            does not decode.
+          type: object

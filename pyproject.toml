@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+# The release version, major.minor.patch, written only here. major.minor is the protocol version (bridle.ksy
+# `-protocol-version`; tools/check_spec.py compares them), the patch number is free: tooling, the conformance
+# runner, the generator and editorial text change it, a wire or required-behaviour change changes the protocol.
+name = "bridle-protocol"
+version = "0.5.0"
+description = "Reference codec, session tools and conformance runner of the Bridle radio co-processor protocol"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "PyYAML==6.0.3",
+    "jsonschema==4.26.0",
+    "pyserial==3.5",
+]
+
+[project.optional-dependencies]
+# Only tools/check_spec.py needs it: it runs the parser the Kaitai compiler generates.
+dev = ["kaitaistruct==0.11"]
+
+[project.scripts]
+bridle = "bridle.bridle:cli"
+bridle-session = "bridle.session:cli"
+bridle-conformance = "bridle.conformance:cli"
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/bridle"]
+
+# The specification files live once, at the repository root; the wheel carries them as package data
+# (python/bridle/_data.py finds them in both places).
+[tool.hatch.build.targets.wheel.force-include]
+"bridle.ksy" = "bridle/data/bridle.ksy"
+"vectors.yaml" = "bridle/data/vectors.yaml"
+"scenarios.yaml" = "bridle/data/scenarios.yaml"
+"vectors.schema.yaml" = "bridle/data/vectors.schema.yaml"
+"scenarios.schema.yaml" = "bridle/data/scenarios.schema.yaml"
+"session.schema.yaml" = "bridle/data/session.schema.yaml"
+"conformance.yaml" = "bridle/data/conformance.yaml"
+"conformance.schema.yaml" = "bridle/data/conformance.schema.yaml"

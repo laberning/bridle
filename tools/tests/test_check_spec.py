@@ -1,0 +1,303 @@
+"""The guards of check_spec.py fail on the edits they exist to catch.
+
+Each test applies one mutation (in memory or in a temporary file, never to the package) and checks
+that the guard names it. Together they keep the single-source and versioning rules of README.md
+from passing silently after a refactoring of the checker.
+"""
+
+from __future__ import annotations
+
+import copy
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import check_spec
+from bridle import bridle
+
+
+class HandWrittenTables(unittest.TestCase):
+    def _found(self, source: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codec.py"
+            path.write_text(source)
+            return check_spec.hand_written_tables(path)
+
+    def test_literal_enum_dict_is_flagged(self):
+        self.assertEqual(self._found("ERRORS = {'unknown_type': 1, 'bad_length': 2}\n"), ["ERRORS"])
+
+    def test_literal_bit_list_is_flagged(self):
+        self.assertEqual(self._found("CAPS = ['strobe', 'rx_scan']\n"), ["CAPS"])
+
+    def test_data_using_enum_names_is_not_flagged(self):
+        self.assertEqual(self._found("MSG = {'code': 'busy', 'detail': 0}\nONE = ['strobe']\n"), [])
+
+    def test_the_reference_codec_has_none(self):
+        self.assertEqual(check_spec.hand_written_tables(Path(bridle.__file__)), [])
+
+
+class GeneratedReadmeTables(unittest.TestCase):
+    def setUp(self):
+        self.text = bridle.README_PATH.read_text()
+
+    def test_committed_readme_is_current(self):
+        self.assertEqual(bridle.render_readme(self.text), self.text)
+
+    def test_edited_cell_is_rewritten(self):
+        edited = self.text.replace("| 1 | `unknown_type` |", "| 1 | `unknown_kind` |")
+        self.assertNotEqual(edited, self.text)
+        self.assertEqual(bridle.render_readme(edited), self.text)
+
+    def test_removed_block_is_an_error(self):
+        begin = bridle._GEN_BEGIN.format(source="bridle.ksy", name="error_code")
+        start = self.text.index(begin)
+        end = self.text.index(bridle._GEN_END, start) + len(bridle._GEN_END)
+        with self.assertRaisesRegex(ValueError, "error_code"):
+            bridle.render_readme(self.text[:start] + self.text[end:])
+
+    def test_unknown_block_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, "no_such_table"):
+            bridle.render_readme(self.text + "\n" + bridle._GEN_BEGIN.format(source="bridle.ksy", name="no_such_table") + "\n"
+                                 + bridle._GEN_END + "\n")
+
+
+class Versioning(unittest.TestCase):
+    def _errors(self) -> list[str]:
+        errors: list[str] = []
+        check_spec.check_versioning(errors)
+        return errors
+
+    def test_package_passes(self):
+        self.assertEqual(self._errors(), [])
+
+    def test_moved_frozen_message_is_caught(self):
+        with mock.patch.dict(bridle.MSG_TYPE, {"hello": 0x0D}):
+            self.assertTrue(any("hello" in e for e in self._errors()))
+
+    def test_release_marker_in_development_version_is_caught(self):
+        ksy = copy.deepcopy(bridle.KSY)
+        ksy["enums"]["error_code"][1]["-since"] = "0.1"
+        with mock.patch.object(bridle, "KSY", ksy):
+            self.assertTrue(any("development version" in e for e in self._errors()))
+
+    def _errors_with_release_version(self, version: str) -> list[str]:
+        with mock.patch.object(check_spec.tomllib, "loads", return_value={"project": {"version": version}}):
+            return [e for e in self._errors() if "pyproject.toml" in e]
+
+    def test_a_release_version_without_a_patch_number_is_caught(self):
+        self.assertTrue(self._errors_with_release_version(bridle.PROTO_VERSION))
+
+    def test_a_release_version_of_another_protocol_is_caught(self):
+        self.assertTrue(self._errors_with_release_version(f"{bridle.PROTO_MAJOR}.{bridle.PROTO_MINOR + 1}.0"))
+
+    def test_any_patch_number_of_the_protocol_version_passes(self):
+        self.assertEqual(self._errors_with_release_version(f"{bridle.PROTO_VERSION}.7"), [])
+
+
+class ConformanceList(unittest.TestCase):
+    def _errors(self, data: dict) -> list[str]:
+        errors: list[str] = []
+        real = check_spec.yaml.safe_load
+        schema_path = str(check_spec.SPEC / "conformance.schema.yaml")
+
+        def load(text, *args, **kwargs):
+            return data if "checks:" in str(text)[:2000] and "$schema" not in str(text) else real(text)
+
+        with mock.patch.object(check_spec.yaml, "safe_load", side_effect=load):
+            check_spec.check_conformance_list(errors)
+        return errors
+
+    def test_the_committed_list_passes(self):
+        data = check_spec.yaml.safe_load((check_spec.SPEC / "conformance.yaml").read_text())
+        self.assertEqual(self._errors(data), [])
+
+    def test_a_check_listed_twice_is_caught(self):
+        data = check_spec.yaml.safe_load((check_spec.SPEC / "conformance.yaml").read_text())
+        data["checks"].append(dict(data["checks"][0]))
+        self.assertTrue(any("more than once" in e for e in self._errors(data)))
+
+    def test_a_check_without_a_criterion_is_caught(self):
+        data = check_spec.yaml.safe_load((check_spec.SPEC / "conformance.yaml").read_text())
+        del data["checks"][0]["criterion"]
+        self.assertTrue(any("conformance.yaml" in e for e in self._errors(data)))
+
+
+class GfskScenarios(unittest.TestCase):
+    """The consistency guards for `gfsk_raw` scenarios fail on the edits they exist to catch."""
+
+    def setUp(self):
+        self.data = check_spec.yaml.safe_load((check_spec.SPEC / "scenarios.yaml").read_text())
+
+    def _scenario(self, name: str) -> dict:
+        return next(sc for sc in self.data["scenarios"] if sc["name"] == name)
+
+    def _errors(self) -> list[str]:
+        errors: list[str] = []
+        check_spec.check_scenarios(errors, self.data)
+        return errors
+
+    def _first(self, name: str, key: str) -> dict:
+        return next(st for st in self._scenario(name)["steps"] if key in st)
+
+    def test_package_passes(self):
+        self.assertEqual(self._errors(), [])
+
+    def test_a_wrong_sync_word_is_caught(self):
+        self._first("gfsk_tx_long_preamble", "expect_air")["expect_air"]["sync_hex"] = "57fd98"
+        self.assertTrue(any("configured sync_word" in e for e in self._errors()))
+
+    def test_a_payload_that_was_not_sent_is_caught(self):
+        self._first("gfsk_tx_long_preamble", "expect_air")["expect_air"]["payload_hex"] = "00"
+        self.assertTrue(any("payload_hex" in e for e in self._errors()))
+
+    def test_a_preamble_the_tx_did_not_ask_for_is_caught(self):
+        self._first("gfsk_tx_long_preamble", "expect_air")["expect_air"]["preamble_bytes"] = 512
+        self.assertTrue(any("preamble_bytes" in e for e in self._errors()))
+
+    def test_a_default_preamble_is_the_profiles_standard_one(self):
+        sc = self._scenario("gfsk_cca_busy_and_clear")
+        next(st for st in sc["steps"] if "expect_air" in st)["expect_air"]["preamble_bytes"] = 16
+        self.assertTrue(any("preamble_bytes" in e for e in self._errors()))
+
+    def test_a_tx_done_before_the_frame_could_end_is_caught(self):
+        done = next(st for st in self._scenario("gfsk_tx_long_preamble")["steps"]
+                    if st.get("expect", {}).get("msg_type") == "tx_done")
+        done["t_us"] = 100_000  # a 1024-byte preamble alone takes 213 ms
+        self.assertTrue(any("airtime" in e for e in self._errors()))
+
+    def test_a_wrong_air_frame_time_is_caught(self):
+        self._first("gfsk_scan_catches_long_preamble", "air")["air"]["sync_us"] += 5
+        self.assertTrue(any("sync_us" in e for e in self._errors()))
+
+    def test_an_expect_air_without_a_tx_is_caught(self):
+        sc = self._scenario("gfsk_tx_long_preamble")
+        sc["steps"] = [st for st in sc["steps"] if st.get("host", {}).get("msg_type") != "tx"]
+        self.assertTrue(any("tx that causes it" in e for e in self._errors()))
+
+    def test_a_param_range_detail_that_is_no_field_of_the_command_is_caught(self):
+        step = next(st for st in self._scenario("rx_scan_refused_keeps_receive_state")["steps"]
+                    if st.get("expect", {}).get("msg_type") == "error")
+        step["expect"]["fields"]["detail"] = 99
+        self.assertTrue(any("detail 99 is no field index of rx_scan" in e for e in self._errors()))
+
+    def test_a_start_bound_scenario_whose_frame_is_not_at_the_bound_is_caught(self):
+        for name in ("rx_on_listens_within_the_start_bound", "gfsk_rx_on_listens_within_the_start_bound"):
+            with self.subTest(name):
+                self._first(name, "air")["t_us"] += 1
+                self.assertTrue(any(name in e and "start latency" in e for e in self._errors()))
+                self._first(name, "air")["t_us"] -= 1
+
+    def test_a_one_profile_requirement_is_refused_by_the_schema(self):
+        self._scenario("single_radio_activity")["requires_profiles"] = ["gfsk_raw"]
+        with self.assertRaises(check_spec.jsonschema.ValidationError):
+            self._errors()
+
+
+class Structure(unittest.TestCase):
+    """The message-range, reply, profile and string-bound guards of check_structure() fail on the edits they exist to catch."""
+
+    def _errors(self, ksy=None, **patches) -> list[str]:
+        errors: list[str] = []
+        with mock.patch.object(bridle, "KSY", ksy or bridle.KSY):
+            for name, value in patches.items():
+                stack_patch = mock.patch.object(bridle, name, value)
+                stack_patch.start()
+                self.addCleanup(stack_patch.stop)
+            check_spec.check_structure(errors)
+        return errors
+
+    def _mutated(self, edit) -> dict:
+        ksy = copy.deepcopy(bridle.KSY)
+        edit(ksy)
+        return ksy
+
+    def _entry(self, ksy: dict, enum: str, name: str) -> dict:
+        return next(e for e in ksy["enums"][enum].values() if e["id"] == name)
+
+    def test_package_passes(self):
+        self.assertEqual(self._errors(), [])
+
+    def test_a_reply_outside_the_reply_range_is_caught(self):
+        with mock.patch.dict(bridle.MSG_TYPE, {"ack": 0xC5}):
+            self.assertTrue(any("ack" in e and "outside the reply range" in e for e in self._errors()))
+
+    def test_an_event_inside_the_reply_range_is_caught(self):
+        with mock.patch.dict(bridle.MSG_TYPE, {"log": 0x8F}):
+            self.assertTrue(any("log" in e and "must start with cmd_seq" in e for e in self._errors()))
+
+    def test_a_command_without_replies_is_caught(self):
+        ksy = self._mutated(lambda k: self._entry(k, "msg_type", "idle").pop("-replies"))
+        self.assertTrue(any("idle has no -replies" in e for e in self._errors(ksy)))
+
+    def test_a_reply_that_is_not_a_reply_is_caught(self):
+        ksy = self._mutated(lambda k: self._entry(k, "msg_type", "idle").update({"-replies": ["rx"]}))
+        self.assertTrue(any("idle" in e and "not a reply" in e for e in self._errors(ksy)))
+
+    def test_a_profile_without_its_keys_is_caught(self):
+        for key in ("-events", "-turnaround-us", "-rx-start-us", "-tx-start-us", "-preamble"):
+            with self.subTest(key):
+                ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").pop(key))
+                self.assertTrue(any("gfsk_raw lacks " + key in e for e in self._errors(ksy)))
+
+    def test_an_events_entry_that_does_not_resolve_is_caught(self):
+        for bad in ("rx.fine", "frame_start", "hello", "nothing.sync"):
+            with self.subTest(bad):
+                ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw")["-events"].append(bad))
+                self.assertTrue(any(repr(bad) in e and "does not resolve" in e for e in self._errors(ksy)))
+
+    def test_a_retired_code_that_appears_in_its_enum_is_caught(self):
+        self.assertTrue(any("retired msg_type 0x01" in e for e in self._errors(RETIRED_MSG_TYPES={0x01})))
+
+    def test_a_string_without_its_bound_is_caught(self):
+        ksy = self._mutated(lambda k: self._entry(k, "info_id", "board").pop("-max-bytes"))
+        self.assertTrue(any("board must state its -max-bytes" in e for e in self._errors(ksy)))
+
+    def test_strings_too_long_for_one_ready_are_caught(self):
+        ksy = self._mutated(lambda k: self._entry(k, "info_id", "board").update({"-max-bytes": 200}))
+        self.assertTrue(any("over the 251-byte body" in e for e in self._errors(ksy)))
+
+    def test_a_reply_without_a_body_type_is_caught(self):
+        ksy = self._mutated(lambda k: k["seq"][2]["type"]["cases"].pop("msg_type::rssi"))
+        self.assertTrue(any("rssi" in e and "has no body type" in e for e in self._errors(ksy)))
+
+    def test_a_command_with_two_replies_is_caught(self):
+        ksy = self._mutated(lambda k: self._entry(k, "msg_type", "idle").update({"-replies": ["ack", "rssi"]}))
+        self.assertTrue(any("idle names 2 replies" in e for e in self._errors(ksy)))
+
+    def test_replies_on_something_that_is_not_a_command_are_caught(self):
+        ksy = self._mutated(lambda k: self._entry(k, "msg_type", "rssi").update({"-replies": ["ack"]}))
+        self.assertTrue(any("rssi: -replies belongs to commands only" in e for e in self._errors(ksy)))
+
+    def test_a_start_latency_of_the_wrong_shape_is_caught(self):
+        ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").update({"-tx-start-us": {"plain": 1000}}))
+        self.assertTrue(any("-tx-start-us must be {plain, cca}" in e for e in self._errors(ksy)))
+
+
+class ScenarioSchemaProfiles(unittest.TestCase):
+    def test_a_profile_list_that_drifts_from_the_ksy_is_caught(self):
+        ksy = copy.deepcopy(bridle.KSY)
+        ksy["enums"]["phy_profile"][2] = {"id": "lora", "doc": "x", "-events": [], "-turnaround-us": 1,
+                                          "-preamble": {"standard_bytes": 1, "per_packet": False}}
+        errors: list[str] = []
+        with mock.patch.object(bridle, "KSY", ksy):
+            check_spec.check_scenarios(errors)
+        self.assertTrue(any("lists" in e and "lora" in e for e in errors), errors)
+
+
+class Framing(unittest.TestCase):
+    def test_every_invalid_vector_is_rejected(self):
+        for vec in bridle.build_vectors()["vectors"]:
+            if vec["valid"]:
+                continue
+            wire = bytes.fromhex(vec["wire_hex"]).rstrip(b"\x00")
+            with self.subTest(vec["name"]), self.assertRaises(ValueError):
+                bridle.deframe(wire)
+
+    def test_frame_round_trip(self):
+        _, wire = bridle.frame(bridle.MSG_TYPE["log"], 7, b"\x03\x00\x00ok")
+        self.assertEqual(bridle.deframe(wire[:-1]), (bridle.MSG_TYPE["log"], 7, b"\x03\x00\x00ok"))
+
+
+if __name__ == "__main__":
+    unittest.main()

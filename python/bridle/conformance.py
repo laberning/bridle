@@ -1,0 +1,2389 @@
+#!/usr/bin/env python3
+"""Bridle conformance runner (README.md §11 and §12).
+
+    bridle-conformance --port /dev/ttyACM0 [--baud 1000000]   a co-processor on a serial port
+    bridle-conformance --port DUT --ref-port REF [--port2 DUT2]
+                                                          the same, with a second co-processor on REF as
+                                                          the reference radio: every air-side check runs
+                                                          on hardware; --port2 is the DUT's second link
+                                                          (C14)
+    bridle-conformance --exec CMD [ARG...]                    a co-processor as a subprocess speaking
+                                                          Bridle on its stdin/stdout (a simulator)
+    bridle-conformance --sim CMD [ARG...]                     a simulated co-processor run in lockstep over
+                                                          its control channel (README.md §11.1): it
+                                                          drives the air too, so every check and
+                                                          scenario that needs air runs
+    bridle-conformance --offline                              only the checks that need no co-processor
+
+Options: --path-loss-db N (with --ref-port: the bench's loss between the two radios, so a level asked
+of the reference radio is the level the co-processor hears; default 40; --frame-level-dbm N: the level
+frames are sent at when a check names none, default the strongest the reference radio can make), --checks C1,C11 (default: all), --scenarios NAME,... (default: all), --slack-ms N (link
+latency allowed on top of every scenario deadline, default 20; 0 under --sim), --expect FILE
+(compare the results with an expected-results file and fail on any difference), --release-build
+(the co-processor is a release build: check C16 also requires that it sends no `info` or `debug`
+log).
+
+Runs every check of conformance.yaml (README.md §11) and every scenario of scenarios.yaml that the link can
+drive, and prints one line per check and scenario: PASS, FAIL with the reason, or SKIP with the
+reason (most often: the check needs a reference radio on the air, which --sim and --ref-port provide;
+the scenarios with air traffic need frames placed to the µs, which only --sim does).
+Exit 0 when nothing failed.
+
+Framing, codes and field names all come from bridle.py; the check list comes from conformance.yaml.
+Dependencies: PyYAML, and pyserial for --port.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import contextlib
+import math
+import os
+import random
+import re
+import select
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+from ._data import data_path
+from . import air
+from . import bridle
+from . import session
+
+
+
+def profile_entry(profile: str) -> dict:
+    """The .ksy `phy_profile` entry of a profile: what every radio with it does (`-events`,
+    `-turnaround-us`, `-preamble`)."""
+    return next(e for e in bridle._enum_entries("phy_profile").values() if e["id"] == profile)
+
+
+IEEE_154, GFSK = "ieee802154_oqpsk_250k", "gfsk_raw"
+BOOT_TIMEOUT_S = 2.0  # C1: `ready` within 2 s of a reset (--boot-timeout-s: longer, for a USB port that re-enumerates)
+# How long a check waits for an answer when it checks what the answer says, not how fast it came.
+# A deadline the spec sets (§7's 100 ms for `stats`) is asserted by its scenario, against each
+# message's arrival time, so a busy test machine cannot turn a slow stub into a content failure.
+ANSWER_TIMEOUT_S = 1.0
+EXTRA_REPLY_WINDOW_S = 0.1  # after the first reply, how long to keep listening for a second one
+DEFAULT_SLACK_MS = 20
+
+
+# === Link layer ===
+
+class Link:
+    """A byte stream to a co-processor. Subclasses provide write() and read(); a link with a clock of
+    its own (a simulator) provides now() and read_timed() instead."""
+
+    settle_s = 0.05  # how long Peer.drain waits for stragglers; a lockstep link has none
+    held = False     # the host is not reading (hold())
+    can_reopen = False  # reopen() works: a port that went deaf can be opened again
+    port_losses = 0     # how often the port went away on its own (a USB co-processor that resets re-enumerates)
+
+    def reopen(self) -> None:
+        """Close and open the link again (only where can_reopen)."""
+        raise NotImplementedError
+
+    def write(self, data: bytes) -> None:
+        raise NotImplementedError
+
+    def read(self, timeout_s: float) -> bytes:
+        """Whatever arrived within `timeout_s` (possibly nothing)."""
+        raise NotImplementedError
+
+    def now(self) -> float:
+        """The link's clock in seconds: the time of an arrival is read from it."""
+        return time.monotonic()
+
+    def read_timed(self, timeout_s: float) -> list[tuple[float, bytes]]:
+        """What arrived within `timeout_s`, as (arrival time, bytes) chunks in order."""
+        if self.held:
+            time.sleep(max(timeout_s, 0))  # not draining: the bytes stay where they are
+            return []
+        data = self.read(timeout_s)
+        return [(self.now(), data)] if data else []
+
+    def hold(self, on: bool) -> None:
+        """The host stops (or resumes) draining the link, as a busy host does (checks C10, C16)."""
+        self.held = on
+
+    def close(self) -> None:
+        pass
+
+
+class SerialLink(Link):
+    """A co-processor on a serial port (UART adapter or USB CDC-ACM).
+
+    A USB co-processor that resets (`soft_reset`) drops off the bus and comes back, and the port
+    goes with it, for a second natively and for several under WSL2's usbipd. A read or write that
+    finds the port gone closes it and opens it again, for up to `reconnect_s`; what the
+    co-processor wrote while nobody had the port open waits in its own queue (spec §6) and arrives
+    after the reopen. Name the port by its `/dev/serial/by-id/` path, which survives the renumbering.
+    """
+
+    REOPEN_PAUSE_S = 0.3  # between the two opens of a reconnect
+    RESUME_PAUSE_S = 0.5  # after DTR is raised again by hold(False): a co-processor may wait up to 300 ms before it writes
+    can_reopen = True
+
+    def __init__(self, port: str, baud: int, reconnect_s: float = 30.0):
+        import serial  # only --port needs pyserial
+        self._serial = serial
+        self.name, self.baud, self.reconnect_s = port, baud, reconnect_s
+        self.port = serial.Serial(port, baud, timeout=0)
+
+    def _reconnect(self) -> None:
+        try:
+            self.port.close()
+        except (self._serial.SerialException, OSError):
+            pass
+        deadline = time.monotonic() + self.reconnect_s
+        while True:
+            try:
+                self.port = self._serial.Serial(self.name, self.baud, timeout=0)
+                break
+            except (self._serial.SerialException, OSError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.2)
+        # The first open after the device came back is sometimes deaf in one direction (what the host
+        # writes never arrives, though what the device writes does; seen under WSL2's usbipd-win), and a
+        # second open always works: close and open once more. It also makes the co-processor, which saw
+        # DTR drop and rise, send its boot `ready` again.
+        time.sleep(self.REOPEN_PAUSE_S)
+        self.port.close()
+        self.port = self._serial.Serial(self.name, self.baud, timeout=0)
+
+    def reopen(self) -> None:
+        """Close the port and open it again. After a co-processor's USB device has come back, the first
+        open of its port is sometimes deaf (seen under WSL2's usbipd-win: nothing arrives, not even the
+        answer to a command), and a second open works: the DTR drop and rise also makes the co-processor
+        send its boot `ready` again (it does so whenever a host opens the port before speaking)."""
+        self._reconnect()
+
+    def write(self, data: bytes) -> None:
+        try:
+            self.port.write(data)
+        except (self._serial.SerialException, OSError):
+            self.port_losses += 1
+            self._reconnect()
+            self.port.write(data)
+
+    def read(self, timeout_s: float) -> bytes:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                data = self.port.read(4096)
+            except (self._serial.SerialException, OSError):
+                self.port_losses += 1
+                self._reconnect()
+                return b""  # the deadline may have passed while the port was away: the caller decides
+            if data or time.monotonic() >= deadline:
+                return data
+            time.sleep(0.0005)
+
+    def hold(self, on: bool) -> None:
+        """The host stops (or resumes) draining the link. Not reading is not enough for a real port: the
+        operating system goes on taking what the co-processor writes. DTR low is what tells a USB
+        co-processor that nobody listens, so its output queues up (checks C10, C16); a UART has no such
+        line, and the checks that need it cannot run on one."""
+        super().hold(on)
+        try:
+            self.port.dtr = not on
+        except (self._serial.SerialException, OSError):
+            return
+        if not on:
+            time.sleep(self.RESUME_PAUSE_S)  # a USB co-processor waits a moment after DTR rises before it writes
+
+    def close(self) -> None:
+        self.port.close()
+
+
+class ProcessLink(Link):
+    """A co-processor running as a subprocess, speaking Bridle on its stdin and stdout."""
+
+    def __init__(self, argv: list[str]):
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+
+    def write(self, data: bytes) -> None:
+        self.proc.stdin.write(data)
+        self.proc.stdin.flush()
+
+    def read(self, timeout_s: float) -> bytes:
+        ready, _, _ = select.select([self.proc.stdout], [], [], max(timeout_s, 0))
+        return os.read(self.proc.stdout.fileno(), 4096) if ready else b""
+
+    def close(self) -> None:
+        self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.proc.stdout.close()
+
+
+class SimLink(Link):
+    """One Bridle link of a simulated co-processor run in lockstep: reading advances the simulation
+    instead of sleeping, and every frame carries the simulated time it was written at."""
+
+    settle_s = 0.0
+
+    def __init__(self, sim: air.SimSession, index: int):
+        self.sim, self.index = sim, index
+
+    def write(self, data: bytes) -> None:
+        self.sim.write(self.index, data)
+
+    def now(self) -> float:
+        return self.sim.now_us() / 1e6
+
+    def read_timed(self, timeout_s: float) -> list[tuple[float, bytes]]:
+        if timeout_s > 0 and not self.sim.pending(self.index):
+            self.sim.advance(math.ceil(timeout_s * 1e6), stop=True)  # until the first frame, or the timeout
+        return [(t_us / 1e6, bridle.cobs_encode(decoded) + b"\x00") for t_us, decoded in self.sim.frames(self.index)]
+
+    def hold(self, on: bool) -> None:
+        self.sim.hold(self.index, on)
+
+
+@dataclass
+class Message:
+    name: str | int
+    seq: int
+    fields: dict
+    at: float  # the link's clock when it was deframed
+
+
+class Peer:
+    """Bridle messages over a Link: commands out, events in, framing by bridle.py. Time is the
+    link's clock, so a simulator's lockstep time serves the deadlines and stamps like a wall clock.
+    Every message that passes is also kept in `recording`, in the form the session linter reads."""
+
+    def __init__(self, link: Link):
+        self.link = link
+        self.clock = link.now
+        self.buffer = b""
+        self.inbox: list[Message] = []
+        self.recording: list[dict] = []
+        self.next_seq = 1
+        self.bad_frames = 0
+
+    def _record(self, direction: str, decoded: bytes, msg: str | int, seq: int, fields: dict, at: float) -> None:
+        if isinstance(msg, str):
+            self.recording.append({"dir": direction, "host_ms": int(at * 1000), "hex": decoded.hex(),
+                                   "msg_type": msg, "seq": seq, "fields": fields})
+
+    def send(self, msg: str, fields: dict, seq: int | None = None) -> int:
+        """Send a command; returns its seq (never 0)."""
+        if seq is None:
+            seq, self.next_seq = self.next_seq, self.next_seq % 255 + 1
+        decoded, wire = bridle.frame(bridle.MSG_TYPE[msg], seq, bridle.encode_body(msg, fields))
+        self._record("host_to_coproc", decoded, msg, seq, fields, self.clock())
+        self.link.write(wire)
+        return seq
+
+    def send_raw(self, wire: bytes) -> None:
+        self.link.write(wire)
+
+    def _pump(self, timeout_s: float) -> None:
+        for at, data in self.link.read_timed(timeout_s):
+            self.buffer += data
+            *frames, self.buffer = self.buffer.split(b"\x00")
+            for chunk in frames:
+                if not chunk:
+                    continue
+                try:
+                    decoded = bridle.cobs_decode(chunk)
+                    name, seq, fields = bridle.decode_message(decoded)
+                except (ValueError, KeyError):
+                    self.bad_frames += 1
+                    continue
+                self.inbox.append(Message(name, seq, fields, at))
+                self._record("coproc_to_host", decoded, name, seq, fields, at)
+
+    def poll(self) -> None:
+        """Take in what has arrived, without waiting (and without letting simulated time pass)."""
+        self._pump(0)
+
+    def take(self) -> list[Message]:
+        """Every event received so far, removed from the inbox."""
+        self.poll()
+        events, self.inbox = self.inbox, []
+        return events
+
+    def receive(self, timeout_s: float) -> Message | None:
+        """The next event, waiting at most `timeout_s`."""
+        deadline = self.clock() + timeout_s
+        while not self.inbox:
+            left = deadline - self.clock()
+            if left <= 0:
+                return None
+            self._pump(left)
+        return self.inbox.pop(0)
+
+    def wait_for(self, timeout_s: float, predicate) -> Message | None:
+        """The first event matching `predicate`, dropping the ones before it."""
+        deadline = self.clock() + timeout_s
+        while (msg := self.receive(max(deadline - self.clock(), 0))) is not None:
+            if predicate(msg):
+                return msg
+        return None
+
+    def request(self, msg: str, fields: dict, reply: str | None,
+                timeout_s: float = ANSWER_TIMEOUT_S) -> tuple[Message | None, list[Message]]:
+        """Send a command and collect its replies: (the `reply` message, every error answering it).
+        With `reply` None, collect errors only, until a short window after the first one."""
+        seq = self.send(msg, fields)
+        errors, deadline = [], self.clock() + timeout_s
+        while (got := self.receive(max(deadline - self.clock(), 0))) is not None:
+            if got.fields.get("cmd_seq") != seq:
+                continue
+            if got.name == reply:
+                return got, errors
+            if got.name == "error":
+                if reply is None and not errors:
+                    deadline = self.clock() + EXTRA_REPLY_WINDOW_S
+                errors.append(got)
+        return None, errors
+
+    def pause(self, seconds: float) -> None:
+        """Let `seconds` of the link's clock pass, keeping what arrives in the inbox."""
+        deadline = self.clock() + seconds
+        while (left := deadline - self.clock()) > 0:
+            self._pump(left)
+
+    def drain(self, quiet_s: float | None = None) -> None:
+        """Discard what arrives until the link has been quiet for `quiet_s` (the link's own default)."""
+        quiet_s = self.link.settle_s if quiet_s is None else quiet_s
+        while self.receive(quiet_s) is not None:
+            pass
+
+
+REOPEN_AFTER_S = 3.0  # how long a USB port may stay silent after a reset before it is opened again
+LINK_PROBES = 3  # how often wait_boot_ready() asks `hello` of a reopened port before it gives up
+
+
+RESET_CAUSE_SOFT = "soft"  # `reset_cause` after a `soft_reset` command (spec §4)
+
+
+def _reset_cause(ready: Message) -> str | None:
+    """The `reset_cause` info of a `ready`, None when it carries none."""
+    return next((item["value"] for item in ready.fields["info"] if item["id"] == "reset_cause"), None)
+
+
+def wait_boot_ready(peer: Peer, timeout_s: float, accepted_causes: tuple[str, ...] = (RESET_CAUSE_SOFT,)):
+    """The boot `ready` of a co-processor that was just sent `soft_reset`, waiting at most `timeout_s`.
+
+    On a link that can reopen its port (SerialLink), a port that stays silent for REOPEN_AFTER_S is
+    reopened and waited on again, and a `ready` that did arrive is followed by a `hello`: the port can hear
+    the co-processor and still be deaf the other way (see SerialLink.reopen()), and the next command would
+    then vanish.
+
+    A `ready` proves the reset only when its `reset_cause` is one of `accepted_causes`. Anything else is the
+    boot `ready` of an earlier reset, which waited in the port's buffer while the `soft_reset` was lost: the
+    command is sent once more (the port has just proved that it carries commands), and a second `ready` with
+    another cause raises CheckFailed naming it. A reset by a reset line gives cause `pin`, so a caller that
+    resets that way passes ("pin",).
+    """
+    deadline = peer.clock() + timeout_s
+    link = peer.link
+    resent = False
+    while True:
+        left = deadline - peer.clock()
+        if left <= 0:
+            return None
+        got = peer.wait_for(min(left, REOPEN_AFTER_S) if link.can_reopen else left, lambda m: m.name == "ready")
+        if got is None and link.can_reopen:
+            link.reopen()
+            continue
+        if got is None:
+            return None
+        if link.can_reopen and not _link_answers(peer):
+            continue  # the port heard the `ready` but its commands do not arrive: the reopen inside _link_answers() restarted it
+        cause = _reset_cause(got)
+        if cause in accepted_causes:
+            return got
+        if resent:
+            raise CheckFailed(f"the `ready` after `soft_reset` says reset_cause {cause}, not {' or '.join(accepted_causes)}: "
+                              "the co-processor did not reset")
+        resent = True
+        peer.send("soft_reset", {})
+
+
+def _link_answers(peer: Peer) -> bool:
+    """True when a `hello` is answered; reopens the port and asks again when it is not (up to LINK_PROBES times)."""
+    for _ in range(LINK_PROBES):
+        reply, _ = peer.request("hello", {}, "ready", ANSWER_TIMEOUT_S)
+        if reply is not None:
+            return True
+        peer.link.reopen()
+    return False
+
+
+# === Checks (README.md §11) ===
+
+class CheckFailed(Exception):
+    pass
+
+
+class Skip(Exception):
+    """The check does not apply to this co-processor; the message says why."""
+
+
+def _require(condition: bool, text: str) -> None:
+    if not condition:
+        raise CheckFailed(text)
+
+
+# === The reference radio on hardware ===
+
+class AirLimit(Skip):
+    """What the check asks of the air is more than this bench's reference radio can do: the check
+    is skipped, with the reason. It says nothing about the co-processor under test."""
+
+
+@dataclass
+class _Shot:
+    """One `tx` command for the reference radio: a frame, or a strobe train ending in a main frame."""
+    freq_hz: int
+    psdus: list[bytes]  # every frame; the last is the main frame
+    main_us: float  # when the main frame starts, on the driver's clock
+    spacing_us: float = 0.0  # between strobe frames
+    main_gap_us: float = 0.0  # from the last strobe frame to the main frame
+    level_dbm: int = air.DEFAULT_LEVEL_DBM
+    sfd: int = air.IO_SFD
+    fcs_bad: bool = False
+    carrier: bool = False  # a carrier: never weaker than asked
+
+    @property
+    def first_us(self) -> float:
+        """When the first frame starts: the main frame's start less the strobe in front of it."""
+        return self.main_us - ((len(self.psdus) - 2) * self.spacing_us + self.main_gap_us if len(self.psdus) > 1 else 0)
+
+    @property
+    def end_us(self) -> float:
+        """When the last bit of the main frame is on the air."""
+        return air.frame_times(self.main_us, len(self.psdus[-1]))[2]
+
+
+class RefRadioAirDriver(air.AirDriver):
+    """The air of a bench with a second co-processor as the reference radio (README.md §11, §12).
+
+    The reference radio is any Bridle co-processor with an 802.15.4 radio that offers `strobe` and
+    `scheduled_tx`, on its own link (`ref`). The driver runs its radio at the I/O SFD, listening on
+    channel 20 with every frame reported, and turns the `AirDriver` calls into Bridle commands:
+
+    - **Clocks.** The driver's clock is the reference radio's `t_us`, extended to 64 bits, estimated
+      from the host clock and corrected by every timestamp the reference radio sends (the smallest
+      latency seen wins). The co-processor under test has a clock of its own; sync() ties the two with
+      a frame the reference radio sends and the co-processor receives, so to_air_us() and
+      to_device_us() are as exact as the two radios' SFD timestamps, a few µs.
+    - **Frames.** `send()` becomes a `tx` with `t_main_us`, one at a time: the reference radio
+      refuses a `tx` while it transmits, so frames closer than SEQUENTIAL_SPACING_US cannot follow each
+      other. `send_series()` sends such a train as one `tx` with a strobe, which is what a train is.
+      The frames go out at the SFD they ask for (the radio has one SFD for both directions, so it
+      listens with the wrong one for as long as the frame takes to go out); a corrupted FCS needs the
+      reference radio's development-build param `0x80` (`test_fcs_xor`).
+    - **Reception.** `transmissions()` lists the frames the reference radio received, on channel 20
+      only, so a transmission on another channel is not seen.
+    - **Level.** The reference radio's transmit power is the level asked for plus the bench's path loss
+      (`path_loss_db`, measured once with the co-processor's `get_rssi`), clamped to its range and raised to
+      the next step the radio has: a frame is never weaker than asked, so it is not drowned by other
+      traffic on the band, and a carrier is not below the threshold it must beat. `power_overshoot_db` says
+      how much stronger than asked the last one was; a check that bounds a level from above allows for it.
+
+    A request the reference radio cannot place (a frame sooner than its command can reach it, two
+    frames closer than it can follow) raises AirLimit, which skips the check with the reason.
+    """
+
+    carrier_attempts = 3  # a train of frames has a gap of a few percent: a clear-channel check may land in one
+    min_lead_us = 30_000  # a command's round trip plus the reference radio's own 1 ms minimum, with room
+    latency_slack_us = 60_000  # the links' latency, both ways (tens of ms under WSL2's usbipd): what a check allows where it
+    # waits for a report to arrive or asks for a bound a few µs tight
+
+    COMMAND_LEAD_US = 8_000  # the least a frame may be ahead of the clock when its `tx` is sent
+    SEQUENTIAL_SPACING_US = 8_000  # the least gap between one frame's end and the next frame's start
+    DISPATCH_AHEAD_US = 500_000  # a `tx` is sent this long before its main frame (the radio takes 1.1 s)
+    STROBE_FRAMES_MAX = 1024  # `tx.strobe.count`
+    STROBE_TEMPLATE_MAX = 32  # bytes of `tx.strobe.template`
+    CARRIER_TEMPLATE = bytes([0xA5]) * 32
+    CARRIER_RAMP_US = 60  # added to a frame's airtime for the strobe period: ramp-up and margin
+    CLOCK_TOLERANCE_US = 10_000  # how far the clock estimate may be off: see transmissions()
+    CARRIER_START_MARGIN_US = 20_000  # the train starts this much later than the clock estimate says, at worst
+    DEFAULT_PATH_LOSS_DB = 40
+    SAMPLE_AGE_S = 0.6  # a timestamp older than this no longer counts: the host clock drifts (a percent under WSL2)
+    REFRESH_S = 0.25  # the clock is refreshed from the reference radio's `uptime_ms` when its newest sample is this old
+
+    def __init__(self, ref: Peer, *, clock=time.monotonic, sleep=time.sleep, path_loss_db: int = DEFAULT_PATH_LOSS_DB,
+                 frame_level_dbm: int | None = None):
+        self.ref, self.clock, self.sleep, self.path_loss_db = ref, clock, sleep, path_loss_db
+        self._frame_level_dbm = frame_level_dbm
+        self.radio = 0
+        self.tx_power_range = (-40, 8)
+        self._offsets: collections.deque[tuple[float, float]] = collections.deque(maxlen=64)  # (host s, t_us - host µs)
+        self._uptime_to_t_us = 0.0  # reference t_us minus its `uptime_ms` * 1000, found at configure()
+        self._stats_seq: int | None = None  # a `get_stats` sent for the clock and not yet answered
+        self._pending: list[_Shot] = []
+        self._inflight: tuple[int, _Shot | None] | None = None
+        self._heard: list[air.AirFrame] = []
+        self._replies: dict[int, Message] = {}  # the answer to each command: its `params_ack` or `tx_done`
+        self._refused: dict[int, Message] = {}  # the first `error` that answered each command
+        self._errors: list[str] = []
+        self._sfd = air.IO_SFD
+        self._power_want: int | None = None  # the power last asked for
+        self.power_overshoot_db = 0  # see air.AirDriver
+        self._fcs_corruption: bool | None = None  # whether the reference radio takes param 0x80
+        self._device_offset: int | None = None  # reference t_us minus the co-processor's, mod 2^32
+
+    @property
+    def default_level_dbm(self) -> int:
+        """The level frames are sent at when a check gives none: as strong as the reference radio can make them
+        (its highest power less the path loss), unless `frame_level_dbm` names one. A bench is about delivery, not
+        about level, and a weak frame is lost under the other traffic on the band: at -55 dBm 1 to 1.5 percent of
+        the frames on 2425 MHz were, at -27 dBm 0.03 percent."""
+        if self._frame_level_dbm is not None:
+            return self._frame_level_dbm
+        return self.tx_power_range[1] - self.path_loss_db
+
+    # === Clock ===
+
+    def _host_us(self) -> float:
+        return self.clock() * 1e6
+
+    def now_us(self) -> float:
+        if not self._offsets:
+            raise AirLimit("the reference radio's clock is not known yet: configure() was not called")
+        return self._host_us() + self._clock_offset()
+
+    def _extend(self, t32: int) -> float:
+        """A 32-bit `t_us` as the nearest instant to now on the 64-bit clock (as it is, before the clock is known)."""
+        if not self._offsets:
+            return float(t32)
+        now = self.now_us()
+        return float(t32 + round((now - t32) / air.U32) * air.U32)
+
+    def _clock_offset(self) -> float:
+        """Reference t_us minus host µs: the largest of the recent samples (the one with the least link delay
+        in it), or the newest when none is recent."""
+        recent = [o for h, o in self._offsets if self.clock() - h <= self.SAMPLE_AGE_S]
+        return max(recent) if recent else self._offsets[-1][1]
+
+    def _note(self, t_ref_us: float, host_s: float) -> None:
+        """A reference-radio timestamp that was received at host time `host_s`: a clock sample."""
+        self._offsets.append((host_s, t_ref_us - host_s * 1e6))
+
+    def _refresh_clock(self) -> None:
+        """Ask the reference radio for its `uptime_ms` when the newest clock sample is old: the host clock
+        (which the estimate extrapolates between samples) is not trusted for long."""
+        if self._stats_seq is None and self._offsets and self.clock() - self._offsets[-1][0] >= self.REFRESH_S:
+            self._stats_seq = self._command("get_stats", {"reset_after_read": False})
+
+    def sleep_us(self, us: float) -> None:
+        deadline = self.clock() + max(us, 0) / 1e6
+        while True:
+            self.pump()
+            left = deadline - self.clock()
+            if left <= 0:
+                return
+            self.sleep(min(left, 0.001))
+
+    # === The reference radio's link ===
+
+    def pump(self) -> None:
+        """Take in what the reference radio sent, and send what is due. The runner calls it whenever
+        it waits, so the reference radio's link is read as fast as the co-processor's."""
+        self._ingest()
+        self._refresh_clock()
+        self._dispatch()
+        if self._errors:
+            raise AirLimit(self._errors.pop(0))
+
+    def _ingest(self) -> None:
+        """Read the reference radio's link and handle what arrived."""
+        self.ref.poll()
+        for msg in self.ref.take():
+            self._on_ref(msg)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _refusals_as_limits(what: str):
+        """An error from the reference radio to a command for `what` is a limit of the bench, not a failure of the
+        co-processor under test: it skips the check with the reason."""
+        try:
+            yield
+        except _RefRefused as refused:
+            raise AirLimit(f"the reference radio refused {what}: {refused.error.fields['code']}") from None
+
+    def _on_ref(self, msg: Message) -> None:
+        f = msg.fields
+        if msg.name == "rx":
+            t = self._extend(f["t_us"])
+            psdu = bytes.fromhex(f["payload"])
+            start, sync, end = air.frame_times(t - air.SYNC_US, len(psdu) - air.FCS_BYTES)
+            self._heard.append(air.AirFrame(f["freq_hz"], start, sync, end, self._sfd, psdu))
+            self._note(t, msg.at)
+        elif msg.name == "stats":
+            if f["cmd_seq"] == self._stats_seq:  # the clock's own request: the uptime is a clock sample
+                self._stats_seq = None
+                self._note(f["uptime_ms"] * 1000.0 + self._uptime_to_t_us, msg.at)
+            else:
+                self._replies[f["cmd_seq"]] = msg
+        elif msg.name in ("tx_done", "params_ack", "ack", "error"):
+            if msg.name == "error":
+                self._refused.setdefault(f["cmd_seq"], msg)  # an error is the command's one reply
+            else:
+                self._replies[f["cmd_seq"]] = msg
+            if msg.name == "tx_done":
+                self._note(self._extend(f["t_main_end_us"]), msg.at)
+            if self._inflight is not None and f["cmd_seq"] == self._inflight[0]:
+                shot = self._inflight[1]
+                self._inflight = None
+                if msg.name == "error":
+                    self._errors.append(f"the reference radio refused a tx: {f['code']} {f['detail']}")
+                elif shot is not None and shot.sfd != air.IO_SFD:
+                    self._set_param(self._sfd_param(air.IO_SFD))  # listen with the I/O SFD again
+                    self._sfd = air.IO_SFD
+
+    def _command(self, msg: str, fields: dict) -> int:
+        return self.ref.send(msg, fields)
+
+    def _call(self, msg: str, fields: dict, reply: str, timeout_s: float = ANSWER_TIMEOUT_S) -> Message:
+        """Send a command to the reference radio and wait for its `reply`, passing everything else that
+        arrives meanwhile on to _on_ref(). Raises _RefRefused when an error answered it: every command
+        gets exactly one reply, so an error ends the wait."""
+        seq = self._command(msg, fields)
+        deadline = self.clock() + timeout_s
+        while seq not in self._replies and seq not in self._refused:
+            self._ingest()
+            if self.clock() > deadline:
+                raise AirLimit(f"the reference radio did not answer {msg} within {timeout_s} s")
+            if seq not in self._replies and seq not in self._refused:
+                self.sleep(0.0005)
+        got, refused = self._replies.pop(seq, None), self._refused.pop(seq, None)
+        if refused is not None:
+            raise _RefRefused(refused)
+        _require(got.name == reply, f"the reference radio answered {msg} with {got.name}, not {reply}")
+        return got
+
+    def _set_param(self, param: dict) -> Message:
+        with self._refusals_as_limits(f"param {param['id']}"):
+            return self._call("set_params", {"radio": self.radio, "params": [param]}, "params_ack")
+
+    @staticmethod
+    def _sfd_param(sfd: int) -> dict:
+        return {"id": "sfd", "value": sfd}
+
+    def configure(self) -> None:
+        """Boot the reference radio and set it up: 802.15.4, the I/O SFD, every frame reported, receiving
+        on channel 20. Raises AirLimit when it cannot do what the driver needs."""
+        self.ref.drain()
+        self.ref.send("soft_reset", {})
+        boot = wait_boot_ready(self.ref, BOOT_TIMEOUT_S)
+        try:
+            radios = _ready_ok(boot, "from the reference radio")
+        except CheckFailed as failed:
+            raise AirLimit(f"the reference radio: {failed}") from None
+        radio = next((r for r in radios if r["profiles"].get("ieee802154_oqpsk_250k")), None)
+        if radio is None or not (radio["caps"].get("strobe") and radio["caps"].get("scheduled_tx")):
+            raise AirLimit("the reference radio needs an 802.15.4 radio with caps strobe and scheduled_tx")
+        self.radio, self.tx_power_range = radio["radio"], (radio["tx_power_min_dbm"], radio["tx_power_max_dbm"])
+        self._sfd, self._power_want, self._fcs_corruption = air.IO_SFD, None, None
+        for params, scope in ((_vector("set_params_io2g4")["params"], self.radio),
+                              ([{"id": "event_mask", "value": {"crc_error_rx": True}}], bridle.DEVICE_SCOPE)):
+            with self._refusals_as_limits("its setup"):
+                self._call("set_params", {"radio": scope, "params": params}, "params_ack")
+        with self._refusals_as_limits("rx_on"):
+            self._call("rx_on", {"radio": self.radio, "freq_hz": CH20, "force": False}, "ack")
+        self._calibrate_host_clock()
+
+    def _calibrate_host_clock(self) -> None:
+        """Learn the reference radio's `t_us` against the host clock with a transmission it reports."""
+        self._offsets.clear()
+        done = self._transmit_now(CH20, bytes([0x01, 0xCA]), level_dbm=self.default_level_dbm)
+        self._note(float(done.fields["t_main_end_us"]), done.at)
+        # `uptime_ms` runs on the same clock but has its own zero: learn the difference once, so that a
+        # `get_stats` reply can refresh the estimate later (to a millisecond, which is all a lead needs).
+        stats = self._call("get_stats", {"reset_after_read": False}, "stats")
+        self._uptime_to_t_us = self._extend(done.fields["t_main_end_us"]) - stats.fields["uptime_ms"] * 1000.0
+
+    def _transmit_now(self, freq_hz: int, psdu: bytes, *, level_dbm: int) -> Message:
+        """A frame as soon as the reference radio can send it; waits for its `tx_done`."""
+        self._ensure_power(level_dbm)
+        with self._refusals_as_limits("a tx"):
+            return self._call("tx", {"radio": self.radio, "freq_hz": freq_hz, "then_rx": True, "payload": psdu.hex()},
+                              "tx_done", BOOT_TIMEOUT_S)
+
+    def _set_power(self, power: int) -> int:
+        """Ask the reference radio for `power` dBm; returns what it applied (its steps round down)."""
+        ack = self._set_param({"id": "tx_power_dbm", "value": power})
+        return next(p["value"] for p in ack.fields["applied"] if p["id"] == "tx_power_dbm")
+
+    def _ensure_power(self, level_dbm: int) -> None:
+        """Set the reference radio's power for a frame that should reach the co-processor at `level_dbm`
+        (the level plus the bench's path loss). The radio's steps round a request down, and a frame is never
+        weaker than asked: a 20 dB hole between steps would put a carrier under the threshold it must beat,
+        and drop a frame under the bursts of other 2.4 GHz traffic on the bench. The request is raised until
+        a step at or above it is applied; `power_overshoot_db` says by how much that exceeds it."""
+        low, high = self.tx_power_range
+        want = max(low, min(high, level_dbm + self.path_loss_db))
+        if want == self._power_want:
+            return
+        power = want
+        applied = self._set_power(power)
+        while applied < want and power < high:
+            power += 1
+            applied = self._set_power(power)
+        self._power_want = want
+        self.power_overshoot_db = max(0, applied - want)
+
+    # === Frames ===
+
+    def _check_room(self, shot: _Shot) -> None:
+        now = self.now_us()
+        if shot.main_us - now < self.COMMAND_LEAD_US:
+            raise AirLimit(f"a frame {shot.main_us - now:.0f} µs ahead is sooner than the reference radio's "
+                           f"command can reach it ({self.COMMAND_LEAD_US} µs)")
+        busy = [*self._pending, *([self._inflight[1]] if self._inflight and self._inflight[1] else [])]
+        for other in busy:
+            gap = self.SEQUENTIAL_SPACING_US
+            if not (shot.first_us >= other.end_us + gap or other.first_us >= shot.end_us + gap):
+                raise AirLimit(f"two frames closer than the reference radio can follow each other ({gap} µs): "
+                               "send them as one train with send_series()")
+
+    def _schedule(self, shot: _Shot) -> None:
+        if shot.fcs_bad and self._fcs_corruption is None:
+            self._probe_fcs_corruption()
+        if shot.fcs_bad and not self._fcs_corruption:
+            raise AirLimit("the reference radio is not a development build: it has no param 0x80 (test_fcs_xor) "
+                           "to send a frame with a bad FCS")
+        self._check_room(shot)
+        self._pending.append(shot)
+        self._pending.sort(key=lambda s: s.main_us)
+        self._dispatch()
+
+    def _probe_fcs_corruption(self) -> None:
+        try:
+            self._call("set_params", {"radio": self.radio, "params": [{"id": 0x80, "raw": "0000"}]}, "params_ack")
+            self._fcs_corruption = True
+        except _RefRefused:
+            self._fcs_corruption = False
+
+    def _dispatch(self) -> None:
+        """Send the next `tx` when the reference radio is free and its frame is near enough."""
+        if self._inflight is not None or not self._pending:
+            return
+        shot = self._pending[0]
+        if shot.main_us - self.now_us() > self.DISPATCH_AHEAD_US:
+            return
+        self._pending.pop(0)
+        self._ensure_power(shot.level_dbm)
+        if shot.sfd != self._sfd:
+            self._set_param(self._sfd_param(shot.sfd))
+            self._sfd = shot.sfd
+        if shot.fcs_bad:
+            self._set_param({"id": 0x80, "raw": "ffff"})  # the next frame's FCS, inverted
+        fields = {"radio": self.radio, "freq_hz": shot.freq_hz, "then_rx": True,
+                  "t_main_us": int(round(shot.main_us)) % air.U32, "payload": shot.psdus[-1].hex()}
+        if len(shot.psdus) > 1:
+            fields["strobe"] = self._strobe(shot)
+        seq = self._command("tx", fields)
+        self._inflight = (seq, shot)
+
+    @staticmethod
+    def _counter_window(frames: list[bytes]) -> tuple[int, int]:
+        """(offset, width) of the bytes that vary between `frames`; (0, 1) when none does."""
+        changing = [i for i in range(len(frames[0])) if any(f[i] != frames[0][i] for f in frames)]
+        return (changing[0], changing[-1] - changing[0] + 1) if changing else (0, 1)
+
+    def _strobe(self, shot: _Shot) -> dict:
+        """The `tx.strobe` that puts the frames before the last on the air. Its counter falls by one per
+        frame like the payloads' counter, which fixes `counter_adjust`; the first payload is the template."""
+        frames = shot.psdus[:-1]
+        offset, width = self._counter_window(frames)
+        period_ns = round(shot.spacing_us * 1000)
+        gap_ns = round(shot.main_gap_us * 1000)
+        strobe = {"count": len(frames), "period_ns": period_ns, "main_gap_ns": gap_ns, "counter_unit_ns": period_ns,
+                  "template": frames[0].hex()}
+        if len(set(frames)) == 1 and len(frames) > 1:  # identical frames (a carrier): the counter is overwritten, whatever it says
+            return {**strobe, "counter_offset": 0, "counter_width": 1, "counter_adjust": 0}
+        first = int.from_bytes(frames[0][offset:offset + width], "big")
+        # counter(k) = floor((gap + (count - 1 - k) * period) / period) + adjust = (count - 1 - k) + gap // period + adjust
+        adjust = first - (len(frames) - 1) - gap_ns // period_ns
+        self._require_robust_counter(frames, offset, width, period_ns, gap_ns, adjust)
+        return {**strobe, "counter_offset": offset, "counter_width": width, "counter_adjust": adjust}
+
+    @staticmethod
+    def _require_robust_counter(frames, offset, width, period_ns, gap_ns, adjust) -> None:
+        """A strobe's counter is read off the slot's start time, which the co-processor rounds to a whole µs
+        (README.md §5), so one whose slot sits exactly on a multiple of the counter's unit may come out one
+        short. Counts what the counter would say when the start is rounded either way: it must be the
+        payloads' counter."""
+        for k, frame in enumerate(frames):
+            want = int.from_bytes(frame[offset:offset + width], "big")
+            remaining_ns = gap_ns + (len(frames) - 1 - k) * period_ns
+            # A slot at a whole µs is started exactly; any other is rounded to the µs, 500 ns either way.
+            for error_ns in ((0,) if remaining_ns % 1000 == 0 else (-500, 0, 500)):
+                got = (remaining_ns + error_ns) // period_ns + adjust
+                if got != want:
+                    raise AirLimit(f"a strobe of period {period_ns} ns and main gap {gap_ns} ns would count {got} "
+                                   f"in frame {k}, not {want}, when its start is rounded {error_ns} ns: use a "
+                                   "spacing and a main gap in whole µs, or a main gap that is not a multiple "
+                                   "of the spacing")
+
+    def send(self, freq_hz, psdu, *, at_us=None, fcs_bad=False, sfd=air.IO_SFD, level_dbm=None):
+        at = self.now_us() + self.min_lead_us if at_us is None else at_us
+        level = self.default_level_dbm if level_dbm is None else level_dbm
+        self._schedule(_Shot(freq_hz, [psdu], at, level_dbm=level, sfd=sfd, fcs_bad=fcs_bad))
+        return air.frame_times(at, len(psdu))
+
+    def send_gfsk(self, freq_hz, *, preamble_bytes, sync, payload, bitrate_bps, at_us=None, level_dbm=None):
+        raise AirLimit("a reference radio over a Bridle link has an 802.15.4 radio: it cannot send gfsk_raw")
+
+    def gfsk_transmissions(self, since_us=0.0):
+        raise AirLimit("a reference radio over a Bridle link has an 802.15.4 radio: it cannot receive gfsk_raw")
+
+    def send_series(self, freq_hz, psdus, *, spacing_us, at_us, main_gap_us=None, level_dbm=None):
+        level_dbm = self.default_level_dbm if level_dbm is None else level_dbm
+        gap = spacing_us if main_gap_us is None else main_gap_us
+        if len(psdus) > 1 and spacing_us < self.SEQUENTIAL_SPACING_US:
+            self._require_counter_series(psdus[:-1])
+            main = at_us + (len(psdus) - 2) * spacing_us + gap
+            self._schedule(_Shot(freq_hz, list(psdus), main, spacing_us, gap, level_dbm))
+            return [air.frame_times(at_us + k * spacing_us if k < len(psdus) - 1 else main, len(p))
+                    for k, p in enumerate(psdus)]
+        return super().send_series(freq_hz, psdus, spacing_us=spacing_us, at_us=at_us, main_gap_us=main_gap_us,
+                                   level_dbm=level_dbm)
+
+    def _require_counter_series(self, frames: list[bytes]) -> None:
+        """The frames before the main frame must be one template with a one- or two-byte counter that
+        falls by one per frame: that is all a strobe varies."""
+        if len(frames) > self.STROBE_FRAMES_MAX or len({len(f) for f in frames}) != 1 \
+                or len(frames[0]) > self.STROBE_TEMPLATE_MAX:
+            raise AirLimit("these frames cannot be a strobe: at most 1024 frames of at most 32 bytes, all the same length")
+        offset, width = self._counter_window(frames)
+        if width > 2:
+            raise AirLimit("these frames cannot be a strobe: more than two bytes vary")
+        values = [int.from_bytes(f[offset:offset + width], "big") for f in frames]
+        if len(frames) > 1 and any(a - b != 1 for a, b in zip(values, values[1:])):
+            raise AirLimit("these frames cannot be a strobe: the varying bytes are not a counter that falls by one")
+
+    def carrier(self, freq_hz, level_dbm, duration_us):
+        """Back-to-back 32-byte frames on `freq_hz` for about `duration_us`; returns once the first is
+        on the air, so a command sent next finds the channel busy."""
+        period_us = air.frame_times(0, len(self.CARRIER_TEMPLATE))[2] + self.CARRIER_RAMP_US
+        duration_us += self.CARRIER_START_MARGIN_US
+        count = max(1, min(self.STROBE_FRAMES_MAX, math.ceil(duration_us / period_us)))
+        start = self.now_us() + self.min_lead_us
+        main = start + count * period_us
+        frames = [self.CARRIER_TEMPLATE] * (count + 1)
+        shot = _Shot(freq_hz, frames, main, period_us, period_us, level_dbm, carrier=True)
+        self._schedule(shot)
+        self.sleep_us(start + period_us + self.CARRIER_START_MARGIN_US - self.now_us())
+        return shot.end_us
+
+    def transmissions(self, since_us=0.0):
+        self.sleep_us(self.latency_slack_us)  # the frame's `rx` is still on its way to the PC
+        # The clock estimate is good to a few ms (it comes from the host clock and the radio's uptime), and a
+        # `since` taken from it can lie after a frame the command it preceded caused: allow for that. The
+        # checks leave tens of ms between what they do, so no frame from before is let in.
+        return [f for f in self._heard if f.start_us >= since_us - self.CLOCK_TOLERANCE_US]
+
+    # === The co-processor's clock ===
+
+    def sync(self, peer, radio, freq_hz):
+        """Tie the co-processor's `t_us` to this clock: the reference radio sends a frame, and the
+        SFD ends of its sending and of the co-processor's receiving are the same instant."""
+        for attempt in range(3):
+            psdu = bytes([0xCA, 0x1B, attempt])
+            wanted = air.with_fcs(psdu).hex()
+            done = self._transmit_now(freq_hz, psdu, level_dbm=self.default_level_dbm)
+            heard = peer.wait_for(0.5, lambda m: m.name == "rx" and m.fields["payload"] == wanted)
+            if heard is not None:
+                sent_sync = done.fields["t_main_start_us"] + air.SYNC_US
+                self._device_offset = (sent_sync - heard.fields["t_us"]) % air.U32
+                return
+        raise CheckFailed("the co-processor did not receive the reference radio's calibration frame on "
+                          f"{freq_hz} Hz: the two do not hear each other (antennas, distance, receiver)")
+
+    def _offset(self) -> int:
+        if self._device_offset is None:
+            raise AirLimit("the co-processor's clock is not tied to the reference radio's: sync() has not run")
+        return self._device_offset
+
+    def to_air_us(self, device_t_us):
+        return self._extend((device_t_us + self._offset()) % air.U32)
+
+    def to_device_us(self, air_us):
+        return (int(round(air_us)) - self._offset()) % air.U32
+
+    def pulse_reset(self):
+        raise AirLimit("the bench has no reset line to pulse")
+
+
+class _RefRefused(Exception):
+    """The reference radio answered a command with an error."""
+
+    def __init__(self, error: Message):
+        super().__init__(error.fields)
+        self.error = error
+
+
+class PumpedLink(Link):
+    """A co-processor's link that, while it waits, keeps reading the reference radio's: the two
+    radios talk to the host at once, and a reference radio nobody reads for 0.5 s (a strobe of 510
+    frames) loses its events. Time is the driver's clock, which is the host's."""
+
+    def __init__(self, inner: Link, driver: RefRadioAirDriver):
+        self.inner, self.driver = inner, driver
+
+    def write(self, data: bytes) -> None:
+        self.inner.write(data)
+
+    def hold(self, on: bool) -> None:
+        super().hold(on)
+        self.inner.hold(on)
+
+    def read(self, timeout_s: float) -> bytes:
+        deadline = self.driver.clock() + timeout_s
+        while True:
+            data = self.inner.read(min(0.001, max(deadline - self.driver.clock(), 0)))
+            self.driver.pump()
+            if data or self.driver.clock() >= deadline:
+                return data
+
+    def read_timed(self, timeout_s: float) -> list[tuple[float, bytes]]:
+        if self.held:  # the co-processor's link is not read, the reference radio's is
+            deadline = self.driver.clock() + max(timeout_s, 0)
+            while self.driver.clock() < deadline:
+                self.driver.pump()
+                self.driver.sleep(0.001)
+            return []
+        return super().read_timed(timeout_s)
+
+    def now(self) -> float:
+        return self.inner.now()
+
+    @property
+    def can_reopen(self) -> bool:
+        return self.inner.can_reopen
+
+    @property
+    def port_losses(self) -> int:
+        return self.inner.port_losses
+
+    def reopen(self) -> None:
+        self.inner.reopen()
+
+    def close(self) -> None:
+        self.inner.close()
+
+
+def missing_info(ready_fields: dict) -> list[str]:
+    """The info TLVs a `ready` must carry and does not: the .ksy's `-required` column, "always", or
+    "when a radio has cap `x`" when one of its radios does."""
+    present = {item["id"] for item in ready_fields["info"]}
+    radios = [item["value"] for item in ready_fields["info"] if item["id"] == "radio"]
+    missing = []
+    for entry in bridle._enum_entries("info_id").values():
+        rule = entry.get("-required", "no")
+        cap = re.search(r"cap `([a-z_]+)`", rule)
+        needed = rule.startswith("always") or (cap is not None and any(r["caps"].get(cap.group(1)) for r in radios))
+        if needed and entry["id"] not in present:
+            missing.append(entry["id"])
+    return missing
+
+
+def _ready_ok(ready: Message | None, what: str) -> list[dict]:
+    """The checks every `ready` passes; returns its radio descriptors."""
+    _require(ready is not None, f"no ready {what}")
+    f = ready.fields
+    missing = missing_info(f)
+    _require(not missing, f"ready {what} lacks required info {missing}")
+    _require((f["proto_major"], f["proto_minor"]) == (bridle.PROTO_MAJOR, bridle.PROTO_MINOR),
+             f"protocol {f['proto_major']}.{f['proto_minor']}, the runner speaks {bridle.PROTO_VERSION}")
+    radios = [item["value"] for item in f["info"] if item["id"] == "radio"]
+    _require(bool(radios), "ready lists no radio")
+    _require(sorted(r["radio"] for r in radios) == list(range(len(radios))),
+             "radio indexes are not 0..n-1, one TLV each")
+    for item in f["info"]:
+        if item["id"] in ("fw_version", "board"):
+            limit = next(e for e in bridle._enum_entries("info_id").values() if e["id"] == item["id"])["-max-bytes"]
+            _require(len(item["value"]) <= limit, f"ready {what}: {item['id']} is {len(item['value'])} bytes, over {limit}")
+    for r in radios:
+        _require(r["caps"].get("strobe", False) == (r["strobe_jitter_us"] > 0),
+                 f"radio {r['radio']}: strobe_jitter_us {r['strobe_jitter_us']} with cap strobe "
+                 f"{r['caps'].get('strobe', False)} (nonzero exactly when the radio has cap strobe)")
+        per_packet = [p for p in r["profiles"] if profile_entry(p)["-preamble"]["per_packet"]]
+        _require(bool(per_packet) == (r["max_preamble_bytes"] > 0),
+                 f"radio {r['radio']}: max_preamble_bytes {r['max_preamble_bytes']} "
+                 f"{'without' if not per_packet else 'with'} a per-packet-preamble profile")
+    return radios
+
+
+def check_c1(peer: Peer) -> str:
+    """Boot handshake: soft_reset → ack, then the unsolicited ready within BOOT_TIMEOUT_S (2 s unless
+    --boot-timeout-s lengthens it, for a port that re-enumerates); hello answered."""
+    peer.drain()
+    seq = peer.send("soft_reset", {})
+    # The ack, or the boot ready if the ack was lost: a USB port that re-enumerates loses the ack with the port;
+    # any other link carries it. Either message ends the wait, and the ready is kept for the checks below.
+    got = peer.wait_for(BOOT_TIMEOUT_S, lambda m: m.fields.get("cmd_seq") == seq
+                        or (m.name == "ready" and m.fields.get("cmd_seq") == 0))
+    _require(got is not None, f"no ack and no ready within {BOOT_TIMEOUT_S:g} s of soft_reset")
+    ack_lost = got.name == "ready"
+    _require(got.name == "ack" or ack_lost and peer.link.can_reopen,
+             f"soft_reset was answered {got.name}, not ack before the reboot")
+    boot = got if ack_lost else wait_boot_ready(peer, BOOT_TIMEOUT_S)
+    _require(boot is not None, f"no ready within {BOOT_TIMEOUT_S:g} s of soft_reset")
+    _require((boot.seq, boot.fields["cmd_seq"]) == (0, 0),
+             f"the boot ready carries event counter {boot.seq} and cmd_seq {boot.fields['cmd_seq']}, not 0 and 0")
+    _ready_ok(boot, "after soft_reset")
+    reply, _ = peer.request("hello", {}, "ready", BOOT_TIMEOUT_S)  # matched by cmd_seq
+    _ready_ok(reply, "to hello")
+    return f"ack, then ready within {BOOT_TIMEOUT_S:g} s of soft_reset; hello answered"
+
+
+def _link_errors(peer: Peer) -> int:
+    stats, _ = peer.request("get_stats", {"reset_after_read": False}, "stats")
+    _require(stats is not None and "link_err" in stats.fields, "no stats with link_err")
+    return stats.fields["link_err"]
+
+
+def check_c9(peer: Peer) -> str:
+    """Robustness: invalid vectors, random bytes and an oversize frame are dropped and counted."""
+    peer.drain()
+    before = _link_errors(peer)
+    invalid = [bytes.fromhex(v["wire_hex"]) for v in _vectors() if not v["valid"]]
+    rng = random.Random(0x5EED)
+    noise = [bytes(rng.randrange(1, 256) for _ in range(rng.randrange(3, 40))) + b"\x00" for _ in range(20)]
+    oversize = bytes([0x55] * 600) + b"\x00"
+    for wire in invalid + noise + [oversize]:
+        peer.send_raw(wire)
+    peer.drain()
+    reply, _ = peer.request("hello", {}, "ready", BOOT_TIMEOUT_S)
+    _require(reply is not None, "no reply to hello after the invalid frames: the firmware hangs")
+    after = _link_errors(peer)
+    _require(after - before >= len(invalid) + 1, f"link_err rose by {after - before}, fewer than the "
+                                                 f"{len(invalid) + 1} invalid and oversize frames sent")
+    return f"{len(invalid)} invalid vectors, {len(noise)} random frames, 1 oversize frame; link_err +{after - before}"
+
+
+def check_c11(peer: Peer) -> str:
+    """Params: a `set_params` with a TLV the co-processor cannot take is refused whole (one error naming the TLV,
+    no params_ack, nothing applied); TX power clamped; bad radio index."""
+    peer.drain()
+    hello, _ = peer.request("hello", {}, "ready", BOOT_TIMEOUT_S)
+    radios = _ready_ok(hello, "to hello")
+    radio = radios[0]
+    index = radio["radio"]
+    profile = next(p for p in PROFILE_SETUP_VECTOR if radio["profiles"].get(p))
+    freq = PROFILE_FREQ_HZ[profile]
+    setup = next(v for v in _vectors() if v["name"] == PROFILE_SETUP_VECTOR[profile])["fields"]["params"]
+    ack, errors = peer.request("set_params", {"radio": index, "params": setup}, "params_ack")
+    _require(ack is not None and not errors, f"radio {index} refuses the {profile} setup of its vector")
+    unknown_id = 0x7F  # reserved for this spec (README.md §4), so no co-processor may know it
+    # The profile TLV comes first, as the spec asks; when the unknown TLV refuses the whole set_params, the profile
+    # reset that would have applied is not: the radio stays configured and `rx_on` is accepted.
+    refused = [{"id": "phy_profile", "value": profile}, {"id": unknown_id, "raw": "00"},
+               {"id": "tx_power_dbm", "value": 127}]
+    _only_error(peer, lambda seq: peer.send("set_params", {"radio": index, "params": refused}, seq), "unsupported",
+                "a set_params with an unknown TLV", detail=unknown_id)
+    _only_reply(peer, lambda seq: peer.send("rx_on", {"radio": index, "freq_hz": freq, "force": False}, seq), "ack",
+                "rx_on after the refused set_params: the profile reset applied")
+    ack, errors = peer.request("set_params", {"radio": index, "params": [{"id": "tx_power_dbm", "value": 127}]},
+                               "params_ack")
+    _require(ack is not None and not errors, "tx_power_dbm 127 on its own got no params_ack")
+    power = next((p["value"] for p in ack.fields["applied"] if p["id"] == "tx_power_dbm"), None)
+    _require(power is not None, "params_ack does not echo tx_power_dbm")
+    _require(power <= radio["tx_power_max_dbm"], f"tx_power_dbm 127 echoed as {power}, above the radio's "
+                                                 f"maximum {radio['tx_power_max_dbm']}")
+    bad = len(radios)
+    _, errors = peer.request("rx_on", {"radio": bad, "freq_hz": freq, "force": False}, None)
+    _require(any(e.fields["code"] == "no_such_radio" and e.fields["detail"] == bad for e in errors),
+             f"no error(no_such_radio, {bad}) for radio index {bad}")
+    return f"unknown TLV refuses the whole set_params, TX power 127 applied as {power} dBm, radio {bad} refused"
+
+
+def check_f1(peer: Peer) -> str:
+    """Modem params: vector `set_params_io868` is accepted on a gfsk_raw radio, and params_ack echoes
+    every value, `rx_bw_hz` as the applied bandwidth (not below the request)."""
+    peer.drain()
+    hello, _ = peer.request("hello", {}, "ready", BOOT_TIMEOUT_S)
+    radio = next((r for r in _ready_ok(hello, "to hello") if r["profiles"].get("gfsk_raw")), None)
+    if radio is None:
+        raise Skip("no radio offers gfsk_raw")
+    params = next(v for v in _vectors() if v["name"] == "set_params_io868")["fields"]["params"]
+    ack, errors = peer.request("set_params", {"radio": radio["radio"], "params": params}, "params_ack")
+    _require(not errors, f"set_params_io868 refused: {[e.fields for e in errors]}")
+    _require(ack is not None, "no params_ack")
+    applied = {p["id"]: p["value"] for p in ack.fields["applied"]}
+    for param in params:
+        _require(param["id"] in applied, f"params_ack does not echo {param['id']}")
+        if param["id"] == "rx_bw_hz":
+            _require(applied["rx_bw_hz"] >= param["value"], "rx_bw_hz applied below the request")
+        elif param["id"] != "tx_power_dbm":  # clamped to the radio's range, checked by C11
+            _require(applied[param["id"]] == param["value"], f"{param['id']} applied as {applied[param['id']]}")
+    return f"radio {radio['radio']}: every value echoed, rx_bw_hz {applied['rx_bw_hz']} Hz"
+
+
+# A frequency each profile's radio accepts, from the vectors' channel constants.
+PROFILE_FREQ_HZ = {"ieee802154_oqpsk_250k": bridle.CH20, "gfsk_raw": bridle.F868_CH2}
+PROFILE_SETUP_VECTOR = {"ieee802154_oqpsk_250k": "set_params_io2g4", "gfsk_raw": "set_params_io868"}
+
+
+def _replies_to(peer: Peer, send) -> list[Message]:
+    """Send a command with `send(seq)` and collect everything that names it, until a short window after the first."""
+    seq = peer.next_seq
+    peer.next_seq = peer.next_seq % 255 + 1
+    send(seq)
+    replies, deadline = [], peer.clock() + ANSWER_TIMEOUT_S
+    while (got := peer.receive(max(deadline - peer.clock(), 0))) is not None:
+        if got.fields.get("cmd_seq") == seq:
+            if not replies:
+                deadline = peer.clock() + EXTRA_REPLY_WINDOW_S
+            replies.append(got)
+    return replies
+
+
+def _describe(replies: list[Message]) -> list[str]:
+    return [f"{m.name}({m.fields.get('code', '')})" if m.name == "error" else m.name for m in replies]
+
+
+def _only_error(peer: Peer, send, code: str, what: str, detail: int | None = None) -> None:
+    """Send a command with `send(seq)` and require exactly one reply naming it: error(code), with `detail` when given."""
+    replies = _replies_to(peer, send)
+    _require(_describe(replies) == [f"error({code})"],
+             f"{what}: expected only error({code}), got {_describe(replies) or 'nothing'}")
+    if detail is not None:
+        _require(replies[0].fields["detail"] == detail,
+                 f"{what}: error({code}) names {replies[0].fields['detail']}, not {detail}")
+
+
+def _only_reply(peer: Peer, send, name: str, what: str) -> Message:
+    """Send a command with `send(seq)` and require exactly one reply naming it, of type `name`: every command gets one."""
+    replies = _replies_to(peer, send)
+    _require(_describe(replies) == [name], f"{what}: expected only {name}, got {_describe(replies) or 'nothing'}")
+    return replies[0]
+
+
+# A command that a radio without the capability must refuse with error(unsupported, <the capability's bit>):
+# the capability and the command that needs it.
+def _needs_cap(index: int, freq: int) -> dict:
+    tx = {"radio": index, "freq_hz": freq, "then_rx": False, "payload": "00"}
+    return {
+        "rx_scan": ("rx_scan", {"radio": index, "dwell_us": 1000, "hold_us": 0, "freqs_hz": [freq]}),
+        "strobe": ("tx", {**tx, "strobe": {**bridle.IO_WAKE_LONG, "count": 1}}),
+        "scheduled_tx": ("tx", {**tx, "t_main_us": 1_000_000}),
+        "cca": ("tx", {**tx, "cca_threshold_dbm": -75}),
+    }
+
+
+def check_c17(peer: Peer) -> str:
+    """Command errors (§2.2): each answered with exactly the error the check order names, and every accepted
+    command with exactly one reply."""
+    peer.drain()
+    peer.send("soft_reset", {})
+    boot = wait_boot_ready(peer, BOOT_TIMEOUT_S)
+    radio = _ready_ok(boot, "after soft_reset")[0]
+    index = radio["radio"]
+    profile = next(p for p in PROFILE_SETUP_VECTOR if radio["profiles"].get(p))
+    freq = PROFILE_FREQ_HZ[profile]
+
+    def raw(msg_type: int, body: bytes):
+        return lambda seq: peer.send_raw(bridle.frame(msg_type, seq, body)[1])
+
+    def command(msg: str, fields: dict):
+        return lambda seq: peer.send(msg, fields, seq)
+
+    undefined = bridle.RANGES["command"][1]  # the top of the command range: nothing defines it
+    _only_error(peer, raw(undefined, b""), "unknown_type", f"msg_type 0x{undefined:02X}")
+    for retired in sorted(bridle.RETIRED_MSG_TYPES):
+        _only_error(peer, raw(retired, b""), "unknown_type", f"the retired msg_type 0x{retired:02X}")
+    rx_on = bridle.encode_body("rx_on", {"radio": index, "freq_hz": freq, "force": False})
+    _only_error(peer, raw(bridle.MSG_TYPE["rx_on"], rx_on[:-2]), "bad_length", "an rx_on two bytes short")
+    # The magic is layout (`contents` in the .ksy), so a wrong one is bad_length, checked before the
+    # bootloader capability. A firmware that reboots instead never answers and fails here.
+    wrong_magic = bytes(b ^ 0xFF for b in bridle.encode_body("enter_bootloader", {}))
+    _only_error(peer, raw(bridle.MSG_TYPE["enter_bootloader"], wrong_magic), "bad_length",
+                "an enter_bootloader with a wrong magic")
+    on = {"radio": index, "freq_hz": freq, "force": False}
+    _only_error(peer, command("rx_on", on), "not_configured", "rx_on before configuration")
+    _only_error(peer, command("get_rssi", {"radio": index}), "not_configured", "get_rssi before configuration")
+
+    params = next(v for v in _vectors() if v["name"] == PROFILE_SETUP_VECTOR[profile])["fields"]["params"]
+    ack, errors = peer.request("set_params", {"radio": index, "params": params}, "params_ack")
+    _require(ack is not None and not errors, f"radio {index} refuses the {profile} setup of its vector")
+    _only_error(peer, command("get_rssi", {"radio": index}), "not_receiving", "get_rssi on a radio that is not receiving")
+    done = "not_configured, not_receiving, "
+    for cap, (msg, fields) in _needs_cap(index, freq).items():
+        if not radio["caps"].get(cap):
+            _only_error(peer, command(msg, fields), "unsupported", f"{msg} without cap {cap}",
+                        detail=bridle.RADIO_CAPS_BITS.index(cap))
+            done += f"unsupported(cap {cap}), "
+            break
+    else:
+        done += "unsupported not run (the radio has every capability the check can ask for), "
+    too_long = {"radio": index, "freq_hz": freq, "then_rx": False, "payload": "00" * (radio["max_payload"] + 1)}
+    _only_error(peer, command("tx", too_long), "payload_too_long", f"a tx of {radio['max_payload'] + 1} bytes")
+    done += "payload_too_long, "
+    if radio["caps"].get("rx_scan"):
+        scan = {"radio": index, "dwell_us": 100, "hold_us": 0, "freqs_hz": [freq]}
+        _only_error(peer, command("rx_scan", scan), "param_range", "an rx_scan with a 100 µs dwell",
+                    detail=bridle.field_index("rx_scan", "dwell_us"))
+        done += "param_range, "
+    # Every accepted command gets exactly one reply: ack for rx_on, rx_scan and idle.
+    _only_reply(peer, command("rx_on", on), "ack", "rx_on")
+    if radio["caps"].get("rx_scan"):
+        _only_reply(peer, command("rx_scan", {"radio": index, "dwell_us": 1000, "hold_us": 0, "freqs_hz": [freq]}),
+                    "ack", "rx_scan")
+    _only_reply(peer, command("idle", {"radio": index}), "ack", "idle")
+    done += "ack for rx_on, rx_scan and idle, "
+    if profile == IEEE_154 and radio["caps"].get("strobe") and radio["caps"].get("scheduled_tx"):
+        done += _c17_transmit_rules(peer, index, freq)
+    return f"unknown_type, bad_length (short rx_on, wrong magic), {done}each alone"
+
+
+def _c17_transmit_rules(peer: Peer, index: int, freq: int) -> str:
+    """Two rules about a strobe (§2.2, §5): a radio param while the radio transmits is `busy`, nothing
+    of the `set_params` applies, and the transmission goes on to its `tx_done`; an `at_time` whose first strobe frame lies before the
+    command is `param_range` naming `t_main_us`."""
+    strobe = {**bridle.IO_WAKE_LONG, "count": 64}  # about 62 ms of strobe
+    tx = {"radio": index, "freq_hz": freq, "then_rx": False, "strobe": strobe, "payload": bridle.EXAMPLE_PSDU}
+    seq = peer.send("tx", tx)
+    param_seq = peer.send("set_params", {"radio": index, "params": [{"id": "tx_power_dbm", "value": 0}]})
+    heard, done = [], None
+    deadline = peer.clock() + BOOT_TIMEOUT_S
+    while done is None and (got := peer.receive(max(deadline - peer.clock(), 0))) is not None:
+        heard.append(got)
+        done = got if got.name == "tx_done" and got.fields["cmd_seq"] == seq else None
+    answered = [m for m in heard if m.fields.get("cmd_seq") == param_seq]
+    _require([(m.name, m.fields.get("code"), m.fields.get("detail")) for m in answered] == [("error", "busy", 0)],
+             f"a radio param during a transmission: expected error(busy, 0) alone (nothing applied, no params_ack), "
+             f"got {_describe(answered) or 'nothing'}")
+    _require(done is not None, "the transmission that a radio param arrived during got no tx_done")
+    # A train of 1.1 s that ends 300 ms from now must have begun 800 ms ago.
+    late = {**tx, "t_main_us": (done.fields["t_main_end_us"] + 300_000) % (1 << 32),
+            "strobe": {**bridle.IO_WAKE_LONG, "count": 1000, "period_ns": 1_100_000}}
+    field = bridle.field_index("tx", "t_main_us")
+    reply, errors = peer.request("tx", late, "tx_done")
+    _require(reply is None and [(e.fields["code"], e.fields["detail"]) for e in errors] == [("param_range", field)],
+             f"an at_time strobe that could not begin on time: expected error(param_range, {field}), got "
+             f"{[e.fields for e in errors] or 'a tx_done'}")
+    return "busy for a param during a transmission, param_range for a strobe that starts late, "
+
+
+def check_c12(_peer: Peer | None) -> str:
+    """Codec: the runner's own codec reproduces every vector (implementations check theirs in their
+    own unit tests, against the generated vector header)."""
+    errors = bridle.vector_errors(_vectors())
+    _require(not errors, "; ".join(errors[:3]))
+    return f"{len(_vectors())} vectors"
+
+
+# === Checks that need the air (README.md §11, §11.1) ===
+
+CH20, CH25, CH15 = bridle.CH20, bridle.CH25, bridle.CH15
+OTHER_SFD = 0xA7  # the standard 802.15.4 SFD, which a radio set to 0x56 must ignore
+SETTLE_US = 20_000  # how long a check lets the co-processor and the air run before it looks
+DRAIN_QUIET_US = 20_000
+DRAIN_MAX_US = 2_000_000
+FLOOD_MIN_FRAMES = 64  # C10 and C16 send at least this many frames, and four queues' worth
+FLOOD_SPACING_US = 1_000
+DEFAULT_QUEUE_DEPTH = 16  # `rx_queue_depth` when `ready` does not say (README.md §4)
+MAX_STROBE_JITTER_US = 50  # C5: the largest `strobe_jitter_us` a radio may advertise (in its radio descriptor)
+START_LATENCY_US = 1_000  # README.md §5
+TURNAROUND_US = profile_entry(IEEE_154)["-turnaround-us"]  # C6: the reply's start after the main frame's end
+SCAN_TRIALS = 30  # C13
+CCA_MARGIN_DB = 12  # C15: how far above the threshold the carrier is (the check asks for at least 10)
+CCA_FREQ_HZ = 2_440_000_000  # channel 18, not among the scan's frequencies
+F868_CH2 = bridle.F868_CH2  # the io 868 MHz command channel, where the gfsk_raw checks work
+F5_SYNC_TIMEOUT_US = 20_000  # F5: short, so the check does not wait for a long one
+F5_PREAMBLE_BYTES = 40  # F5: 8.3 ms at 38.4 kb/s: over before the timeout, so one abort follows
+F7_PREAMBLE_BYTES = 1024  # F7 and F4's wake-up: the long preamble of README.md §5
+F7_SYNC_TIMEOUT_US = 250_000  # F7: a 1024-byte preamble lasts 213 ms; a shorter timeout restarts the receiver inside it and may miss the sync word, which is not what the check is about
+F8_THRESHOLD_DBM = -90  # F8: the 868 MHz threshold of an io-homecontrol host (`lbt_rssi_threshold_dbm`)
+
+
+@dataclass
+class Bench:
+    """What a check that needs the air has: the co-processor's link, the reference radio, a second
+    link when there is one, and whether the co-processor is a release build."""
+    peer: Peer
+    air: air.AirDriver
+    peer2: Peer | None = None
+    release_build: bool = False
+
+    def settle(self, us: float | None = None, peer: Peer | None = None) -> list[Message]:
+        """Let `us` pass on the air (by default SETTLE_US, and the time a frame needs to get from the
+        reference radio's command to the air, and the links' latency) and return what `peer` (default: the first link) received
+        meanwhile; the other link's messages wait in its inbox."""
+        self.air.sleep_us(SETTLE_US + self.air.min_lead_us + self.air.latency_slack_us if us is None else us)
+        for link in (self.peer, self.peer2):
+            if link is not None:
+                link.poll()
+        return (peer or self.peer).take()
+
+    def drain(self) -> list[Message]:
+        """Let the co-processor finish writing what it queued: run until its link is quiet."""
+        events, waited = [], 0
+        while waited < DRAIN_MAX_US:
+            got = self.settle(DRAIN_QUIET_US)
+            waited += DRAIN_QUIET_US
+            events += got
+            if not got:
+                break
+        return events
+
+
+@dataclass
+class Radio154:
+    """The 802.15.4 radio a check works on, and what its `ready` said about the device."""
+    index: int
+    descriptor: dict
+    ready: Message
+
+    @property
+    def caps(self) -> dict:
+        return self.descriptor["caps"]
+
+    def info(self, iid: str, default=None):
+        return next((i["value"] for i in self.ready.fields["info"] if i["id"] == iid), default)
+
+    @property
+    def queue_depth(self) -> int:
+        return self.info("rx_queue_depth", DEFAULT_QUEUE_DEPTH)
+
+
+def _vector(name: str) -> dict:
+    return next(v for v in _vectors() if v["name"] == name)["fields"]
+
+
+# How long a radio gets to be listening after the `ack` of an `rx_on` or `rx_scan`: the largest `-rx-start-us` of a
+# profile (README.md §4) plus the link margin. The ack comes when the command passed its checks; a frame that starts
+# before the receiver has ramped up is not heard.
+LINK_MARGIN_S = 0.02  # what a real link and a reference radio add to the profile's own bound
+LISTEN_SETTLE_S = max(e["-rx-start-us"] for e in bridle._enum_entries("phy_profile").values()) / 1e6 + LINK_MARGIN_S
+
+
+def _start_receiving(peer: Peer, index: int, freq_hz: int) -> None:
+    """`rx_on` on `freq_hz`, which every co-processor answers `ack` (or refuses with an error), and a moment for the
+    receiver to be on."""
+    ack, errors = peer.request("rx_on", {"radio": index, "freq_hz": freq_hz, "force": False}, "ack")
+    _require(ack is not None and not errors,
+             f"rx_on refused: {errors[0].fields if errors else 'no ack'}")
+    peer.pause(LISTEN_SETTLE_S)
+
+
+def _configure_154(bench: Bench, peer: Peer, radio: Radio154, event_mask: tuple[str, ...]) -> None:
+    """Through `peer`: set the 802.15.4 radio up as an io-homecontrol host does (vector `set_params_io2g4`),
+    enable the `event_mask` bits, and start receiving on channel 20."""
+    params = _vector("set_params_io2g4")["params"]
+    ack, errors = peer.request("set_params", {"radio": radio.index, "params": params}, "params_ack")
+    _require(ack is not None and not errors, f"radio {radio.index} refuses the 802.15.4 setup of its vector")
+    mask = {"radio": bridle.DEVICE_SCOPE,
+            "params": [{"id": "event_mask", "value": {bit: True for bit in event_mask}}]}
+    ack, errors = peer.request("set_params", mask, "params_ack")
+    _require(ack is not None and not errors, f"event_mask {event_mask} refused")
+    _start_receiving(peer, radio.index, CH20)
+
+
+def _boot_154(bench: Bench, event_mask: tuple[str, ...] = ()) -> Radio154:
+    """Reboot the co-processor through the first link, configure its 802.15.4 radio and start receiving."""
+    peer = bench.peer
+    peer.drain()
+    peer.send("soft_reset", {})
+    boot = wait_boot_ready(peer, BOOT_TIMEOUT_S)
+    radios = _ready_ok(boot, "after soft_reset")
+    descriptor = next((r for r in radios if r["profiles"].get("ieee802154_oqpsk_250k")), None)
+    if descriptor is None:
+        raise Skip("no radio offers ieee802154_oqpsk_250k")
+    radio = Radio154(descriptor["radio"], descriptor, boot)
+    _configure_154(bench, peer, radio, event_mask)
+    bench.air.sync(peer, radio.index, CH20)  # its clock restarted with the reset
+    return radio
+
+
+def _rx_of(events: list[Message], freq_hz: int | None = None) -> list[Message]:
+    return [e for e in events if e.name == "rx" and (freq_hz is None or e.fields["freq_hz"] == freq_hz)]
+
+
+def _payload(psdu: bytes) -> str:
+    """The `rx` payload of a good frame carrying `psdu`: the PSDU and its FCS, in hex."""
+    return air.with_fcs(psdu).hex()
+
+
+EXAMPLE_PSDU = bytes.fromhex(bridle.EXAMPLE_PSDU)
+
+
+def check_c2(bench: Bench) -> str:
+    """Custom SFD: frames with SFD 0x56 are received, frames with 0xA7 are not even reported."""
+    _boot_154(bench, ("frame_start",))
+    heard = {}
+    for sfd in (air.IO_SFD, OTHER_SFD):
+        bench.air.send(CH20, EXAMPLE_PSDU, sfd=sfd)
+        heard[sfd] = [e for e in bench.settle() if e.name in ("rx", "frame_start")]
+    rx = _rx_of(heard[air.IO_SFD])
+    _require(len(rx) == 1 and rx[0].fields["payload"] == _payload(EXAMPLE_PSDU) and rx[0].fields["crc"] == "ok",
+             f"the frame with SFD 0x56 was not received once and intact: {[e.fields for e in heard[air.IO_SFD]]}")
+    _require(not heard[OTHER_SFD], f"a frame with SFD 0xA7 was reported: {[e.name for e in heard[OTHER_SFD]]}")
+    return "SFD 0x56 received, SFD 0xA7 not reported"
+
+
+def check_c3(bench: Bench) -> str:
+    """FCS: a corrupted FCS never yields crc `ok`; with crc errors enabled it arrives as crc `bad` (every 802.15.4 radio
+    reports `rx.bad`, the profile's `-events`)."""
+    _boot_154(bench, ("crc_error_rx",))
+    bench.air.send(CH20, EXAMPLE_PSDU)
+    good = _rx_of(bench.settle())
+    _require(len(good) == 1 and good[0].fields["crc"] == "ok", "a frame with a good FCS is not received with crc ok")
+    bench.air.send(CH20, EXAMPLE_PSDU, fcs_bad=True)
+    bad = _rx_of(bench.settle())
+    _require(all(e.fields["crc"] != "ok" for e in bad), "a frame with a corrupted FCS was reported with crc ok")
+    if "rx.bad" not in profile_entry(IEEE_154)["-events"]:
+        return "a corrupted FCS is never reported ok (the profile reports no rx.bad, so none is expected)"
+    _require(len(bad) == 1 and bad[0].fields["crc"] == "bad",
+             f"with crc_error_rx enabled the corrupted frame must arrive as crc bad, got {[e.fields['crc'] for e in bad]}")
+    return "a corrupted FCS is reported bad, never ok"
+
+
+def _transmit(bench: Bench, radio: Radio154, **fields) -> tuple[Message, float]:
+    """Send a `tx` on channel 20 and wait for its `tx_done`; returns it and the time the command went out."""
+    sent_at = bench.air.now_us()
+    done, errors = bench.peer.request("tx", {"radio": radio.index, "freq_hz": CH20, "then_rx": False, **fields},
+                                      "tx_done", BOOT_TIMEOUT_S * 2)
+    _require(done is not None, f"tx got no tx_done ({[e.fields for e in errors]})")
+    return done, sent_at
+
+
+def check_c4(bench: Bench) -> str:
+    """TX: the reference receiver sees exactly the payload, a correct FCS and the PHR."""
+    radio = _boot_154(bench)
+    since = bench.air.now_us()
+    _transmit(bench, radio, payload=EXAMPLE_PSDU.hex())
+    frames = bench.air.transmissions(since)
+    _require(len(frames) == 1, f"{len(frames)} frames on the air, expected 1")
+    frame = frames[0]
+    _require(frame.freq_hz == CH20 and frame.sfd == air.IO_SFD, f"sent on {frame.freq_hz} Hz with SFD {frame.sfd:#x}")
+    _require(frame.payload == EXAMPLE_PSDU, f"payload {frame.payload.hex()}, not {EXAMPLE_PSDU.hex()}")
+    _require(frame.fcs_ok, "the FCS is wrong")
+    _require(frame.phr == len(EXAMPLE_PSDU) + air.FCS_BYTES, f"PHR announces {frame.phr} bytes")
+    return f"{len(EXAMPLE_PSDU)}-byte payload, FCS and PHR as expected"
+
+
+def check_c5(bench: Bench) -> str:
+    """Strobe: vector `tx_io_wake_strobe` goes out as its 510 frames on the schedule of §5, no drift."""
+    radio = _boot_154(bench)
+    _require(radio.caps.get("strobe"), "the radio does not offer cap strobe")
+    jitter = radio.descriptor["strobe_jitter_us"]
+    _require(0 < jitter <= MAX_STROBE_JITTER_US,
+             f"strobe_jitter_us is {jitter}, not between 1 and {MAX_STROBE_JITTER_US}")
+    tx = {**_vector("tx_io_wake_strobe"), "radio": radio.index}
+    strobe = tx["strobe"]
+    since = bench.air.now_us()
+    done, _ = _transmit(bench, radio, **{k: v for k, v in tx.items() if k not in ("radio", "freq_hz")})
+    frames = bench.air.transmissions(since)
+    count, period_us = strobe["count"], strobe["period_ns"] / 1000
+    _require(len(frames) == count + 1, f"{len(frames)} frames on the air, expected {count} strobe frames and the main")
+    slots, main = frames[:count], frames[count]
+    template_len = len(strobe["template"]) // 2
+    offset, width = strobe["counter_offset"], strobe["counter_width"]
+    for k, frame in enumerate(slots):
+        _require(len(frame.payload) == template_len, f"strobe frame {k} is {len(frame.payload)} bytes long")
+        counter = int.from_bytes(frame.payload[offset:offset + width], "big")
+        _require(counter == count - 1 - k, f"strobe frame {k} counts {counter}, not {count - 1 - k}")
+        if k:
+            step = frame.start_us - slots[k - 1].start_us
+            _require(abs(step - period_us) <= jitter, f"frames {k - 1} and {k} start {step:.1f} µs apart, "
+                                                      f"not {period_us:.1f} ± {jitter}")
+    drift = slots[-1].start_us - (slots[0].start_us + (count - 1) * period_us)
+    _require(abs(drift) <= jitter, f"frame {count - 1} starts {drift:.1f} µs from its nominal time (drift)")
+    gap = main.start_us - slots[-1].start_us
+    _require(abs(gap - strobe["main_gap_ns"] / 1000) <= jitter,
+             f"the main frame starts {gap:.1f} µs after the last strobe frame, not {strobe['main_gap_ns'] / 1000}")
+    _require(main.payload.hex() == tx["payload"], "the main frame carries another payload")
+    _require((done.fields["strobe_sent"], done.fields["strobe_late"]) == (count, 0),
+             f"tx_done reports {done.fields['strobe_sent']} sent and {done.fields['strobe_late']} late")
+    return f"{count} frames every {period_us:.1f} µs, drift {drift:.1f} µs, main frame after {gap:.1f} µs"
+
+
+def check_c6(bench: Bench) -> str:
+    """Turnaround: with then_rx, a reply sent 300 µs after the main frame ends is received. The reply
+    is placed before the transmission it answers, which the transmission's `t_main_us` makes
+    possible: a reference radio behind a link cannot react to a `tx_done` in 300 µs."""
+    radio = _boot_154(bench)
+    start = bench.air.now_us() + bench.air.min_lead_us + SETTLE_US
+    end = air.frame_times(start, len(EXAMPLE_PSDU))[2]
+    reply = bytes.fromhex("01696f0a00aaaaaa55555500ffff")
+    bench.air.send(CH20, reply, at_us=end + TURNAROUND_US)
+    done, _ = _transmit(bench, radio, then_rx=True, payload=EXAMPLE_PSDU.hex(),
+                        t_main_us=bench.air.to_device_us(start))
+    off = bench.air.to_air_us(done.fields["t_main_end_us"]) - end
+    _require(abs(off) <= MAX_STROBE_JITTER_US, f"the main frame ended {off:.0f} µs from where `t_main_us` put it")
+    got = _rx_of(bench.settle())
+    _require([e.fields["payload"] for e in got] == [_payload(reply)],
+             f"the reply {TURNAROUND_US} µs after the main frame was not received: {[e.fields for e in got]}")
+    return f"a reply {TURNAROUND_US} µs after the main frame's end received"
+
+
+def check_c8(bench: Bench) -> str:
+    """Ordering: at 200 frames/s of background traffic, no rx follows the tx_done of a transmission it
+    preceded, and none is reported during the co-processor's own transmission (the session linter's
+    `ordering` rule over this run)."""
+    radio = _boot_154(bench)
+    mark = len(bench.peer.recording)
+    frames, sends, spacing_us = 60, 8, 5_000
+    base = bench.air.now_us() + bench.air.min_lead_us + 1_000
+    bench.air.send_series(CH20, [bytes([0x01, 0x69, 0x6F, frames - 1 - i]) for i in range(frames)],
+                          spacing_us=spacing_us, at_us=base)
+    for k in range(sends):
+        # Alternately just after a background frame ended (its rx must precede this tx_done), and
+        # just before the next one starts (which arrives during the transmission and must not be reported).
+        bench.air.sleep_us(base + k * 35_000 + (1_000 if k % 2 == 0 else 4_500) - bench.air.now_us())
+        bench.peer.send("tx", {"radio": radio.index, "freq_hz": CH20, "then_rx": True, "payload": EXAMPLE_PSDU.hex()})
+    events = bench.settle(max(base + frames * spacing_us - bench.air.now_us(), 0) + SETTLE_US)  # the air ends quiet
+    done = [e for e in events if e.name == "tx_done"]
+    received = _rx_of(events)
+    _require(len(done) == sends, f"{len(done)} tx_done for {sends} transmissions")
+    _require(len(received) >= frames // 3, f"only {len(received)} of {frames} background frames received")
+    violations = [v for v in session.check({"messages": bench.peer.recording[mark:]}) if v.rule == "ordering"]
+    _require(not violations, "; ".join(str(v) for v in violations[:3]))
+    return f"{sends} transmissions among {len(received)} received frames, no ordering violation"
+
+
+def _flood(bench: Bench, radio: Radio154) -> tuple[int, list[Message], int, int]:
+    """Stop the host draining, send a hello and a get_stats, put more frames on the air than the
+    queue holds, and resume: (frames sent, everything received, hello's seq, get_stats' seq)."""
+    frames = min(max(FLOOD_MIN_FRAMES, 4 * radio.queue_depth), 255)  # one counter byte per frame
+    bench.peer.link.hold(True)
+    hello = bench.peer.send("hello", {})
+    stats = bench.peer.send("get_stats", {"reset_after_read": False})
+    base = bench.air.now_us() + bench.air.min_lead_us + 1_000
+    bench.air.send_series(CH20, [bytes([0x01, 0x69, 0x6F, frames - 1 - i]) for i in range(frames)],
+                          spacing_us=FLOOD_SPACING_US, at_us=base)
+    bench.air.sleep_us(base + frames * FLOOD_SPACING_US + SETTLE_US - bench.air.now_us())
+    bench.peer.link.hold(False)
+    return frames, bench.drain(), hello, stats
+
+
+def _replies_once(events: list[Message], hello: int, stats: int) -> None:
+    for name, seq in (("ready", hello), ("stats", stats)):
+        got = [e for e in events if e.name == name and e.fields.get("cmd_seq") == seq]
+        _require(len(got) == 1, f"{len(got)} {name} answered the command sent while the host did not read, not 1")
+
+
+def check_c10(bench: Bench) -> str:
+    """Overflow: with the host not draining, rx_overflow is reported afterwards and every frame is
+    either delivered or counted; replies are never lost."""
+    radio = _boot_154(bench)
+    frames, events, hello, stats = _flood(bench, radio)
+    _replies_once(events, hello, stats)
+    delivered = len(_rx_of(events))
+    dropped = sum(e.fields["dropped"] for e in events if e.name == "rx_overflow")
+    _require(dropped > 0, f"no rx_overflow after {frames} frames with the host not reading")
+    _require(delivered + dropped == frames, f"{delivered} rx and {dropped} counted as dropped, not {frames} frames")
+    reported, _ = bench.peer.request("get_stats", {"reset_after_read": False}, "stats")
+    _require(reported is not None and reported.fields["rx_overflow"] == dropped,
+             f"stats.rx_overflow is {reported.fields['rx_overflow'] if reported else None}, not {dropped}")
+    return f"{frames} frames: {delivered} delivered, {dropped} counted; both replies arrived"
+
+
+def check_c13(bench: Bench) -> str:
+    """Scan: vector `rx_scan_io_idle` against an 8-frame train and its main frame on each listed
+    frequency in turn, at random phase: every main frame is received, no strobe frame after the first
+    received one is missed, and scanning resumes after the hold."""
+    radio = _boot_154(bench)
+    _require(radio.caps.get("rx_scan"), "the radio does not offer cap rx_scan")
+    scan = {**_vector("rx_scan_io_idle"), "radio": radio.index}
+    strobe = _vector("tx_io_short_wake_strobe")["strobe"]
+    freqs, dwell_us, hold_us = scan["freqs_hz"], scan["dwell_us"], scan["hold_us"]
+    period_us, gap_us, count = strobe["period_ns"] / 1000, strobe["main_gap_ns"] / 1000, strobe["count"]
+    seq = bench.peer.send("rx_scan", scan)
+    _require(not [e for e in bench.settle(1_000) if e.name == "error" and e.fields["cmd_seq"] == seq], "rx_scan refused")
+    rng = random.Random(0x5EED)
+    for trial in range(SCAN_TRIALS):
+        freq = freqs[trial % len(freqs)]
+        start = bench.air.now_us() + bench.air.min_lead_us + rng.uniform(0, dwell_us * len(freqs)) + 100
+        train = [bytes([0, (count - 1 - k) >> 8, (count - 1 - k) & 0xFF]) for k in range(count)] + [EXAMPLE_PSDU]
+        main_end = bench.air.send_series(freq, train, spacing_us=period_us, at_us=start, main_gap_us=gap_us)[-1][2]
+        bench.air.sleep_us(main_end - bench.air.now_us() + SETTLE_US)
+        got = _rx_of(bench.peer.take(), freq)
+        counters = [int.from_bytes(bytes.fromhex(e.fields["payload"])[1:3], "big") for e in got[:-1]]
+        _require(got and got[-1].fields["payload"] == _payload(EXAMPLE_PSDU),
+                 f"trial {trial} on {freq} Hz: the main frame was not received (heard {len(got)} frames)")
+        _require(not counters or counters == list(range(counters[0], -1, -1)),
+                 f"trial {trial}: strobe frames received {counters}, a frame after the first was missed")
+        bench.air.sleep_us(hold_us + (len(freqs) + 1) * dwell_us)  # the scan resumes by the next trial
+    return f"{SCAN_TRIALS} trains at random phase on {len(freqs)} frequencies, every main frame received"
+
+
+def _link_in_use(bench: Bench, host: Peer, other: Peer, radio: Radio154) -> None:
+    """`host` speaks first, so it is the host link: `other` gets error(link_in_use) and no events."""
+    _configure_154(bench, host, radio, ("frame_start",))
+    got, errors = other.request("hello", {}, "ready")
+    _require(got is None, "a command on the other link was answered as on the host link")
+    _require([e.fields["code"] for e in errors] == ["link_in_use"],
+             f"a command on the other link was answered {[e.fields for e in errors] or 'with nothing'}, not error(link_in_use)")
+    bench.air.send(CH20, EXAMPLE_PSDU)
+    bench.settle(peer=host)
+    _require(not other.take(), "events arrived on the link that is not the host link")
+
+
+def check_c14(bench: Bench) -> str:
+    """USB CDC-ACM binding: the first link with a valid command is the host link until the next
+    reset; a command on the other is answered error(link_in_use) and no events go there. Both ways
+    round."""
+    if bench.peer2 is None:
+        raise Skip("needs the co-processor's second link (the simulator's second link)")
+    first, second = bench.peer, bench.peer2
+    radio = _boot_154(bench)  # `first` spoke first
+    if not radio.ready.fields["caps"].get("usb_cdc"):
+        raise Skip("the device does not offer cap usb_cdc")
+    _link_in_use(bench, first, second, radio)
+    first.send("soft_reset", {})  # the reset releases the binding
+    bench.drain()
+    second.take()
+    _link_in_use(bench, second, first, radio)
+    second.send("soft_reset", {})  # leave the binding as later checks expect it: the first link speaks first
+    bench.drain()
+    second.take()
+    wait_boot_ready(first, BOOT_TIMEOUT_S)  # a USB port that reset is gone for seconds and may be deaf when it returns
+    reply, _ = first.request("hello", {}, "ready", BOOT_TIMEOUT_S)
+    _require(reply is not None, "the first link is not accepted after the binding was released")
+    return "the first link with a command is the host link, whichever link that is"
+
+
+def check_c15(bench: Bench) -> str:
+    """Clear-channel check: a carrier above the threshold gives error(channel_busy) with a plausible
+    level and nothing on the air; a quiet channel lets the frame out inside the start-latency bound;
+    the check measures freq_hz even while rx_scan has the radio elsewhere."""
+    radio = _boot_154(bench)
+    _require(radio.caps.get("cca"), "the radio does not offer cap cca")
+    threshold = _vector("tx_cca")["cca_threshold_dbm"]
+    fields = {"cca_threshold_dbm": threshold, "payload": EXAMPLE_PSDU.hex()}
+    carrier_dbm = threshold + CCA_MARGIN_DB
+
+    def attempt_busy(freq_hz: int, what: str) -> None:
+        # A reference radio's train has gaps (its transmitter ramps up between frames), so a channel check
+        # that happens to sample one finds the channel clear: a driver says how often to try (carrier_attempts).
+        for _ in range(bench.air.carrier_attempts):
+            since = bench.air.now_us()
+            carrier_end = bench.air.carrier(freq_hz, carrier_dbm, SETTLE_US + bench.air.latency_slack_us)  # on when the command arrives
+            done, errors = bench.peer.request("tx", {"radio": radio.index, "freq_hz": freq_hz, "then_rx": False,
+                                                     **fields}, "tx_done")
+            if done is None:
+                break
+            bench.air.sleep_us(carrier_end - bench.air.now_us())  # the frame went out in a gap of the train: let it end, try again
+        _require(done is None and [e.fields["code"] for e in errors] == ["channel_busy"],
+                 f"{what}: expected error(channel_busy), got {[e.fields for e in errors] or 'a tx_done'}")
+        level = errors[0].fields["detail"] - (1 << 16 if errors[0].fields["detail"] >= 1 << 15 else 0)
+        plausible = carrier_dbm + bench.air.power_overshoot_db + 10  # the radio's power step may exceed the request
+        _require(threshold <= level <= plausible, f"{what}: channel_busy reports {level} dBm for a {carrier_dbm} dBm "
+                                                  f"carrier ({bench.air.power_overshoot_db} dB over it)")
+        bench.air.sleep_us(carrier_end - bench.air.now_us())  # the carrier ends
+        bench.settle()  # and what the co-processor sent meanwhile has reached the PC
+        _require(not bench.air.transmissions(since), f"{what}: the co-processor transmitted on a busy channel")
+
+    attempt_busy(CH20, "carrier on freq_hz")
+    _, sent_at = _transmit(bench, radio, **fields)
+    frames = bench.air.transmissions(sent_at)
+    allowed = START_LATENCY_US + bench.air.latency_slack_us  # a real link adds its own latency to what the runner sees
+    _require(len(frames) == 1 and frames[0].start_us - sent_at <= allowed,
+             f"on a quiet channel the frame did not go out within {allowed:.0f} µs of the tx")
+    scan = {"radio": radio.index, "dwell_us": 1000, "hold_us": 0, "freqs_hz": [CH15, CH20, CH25]}
+    bench.peer.send("rx_scan", scan)
+    bench.settle(3_000)
+    attempt_busy(CCA_FREQ_HZ, "carrier on freq_hz while rx_scan listens elsewhere")
+    return f"busy at {carrier_dbm} dBm refused, quiet channel sent, busy refused during a scan"
+
+
+def check_c16(bench: Bench) -> str:
+    """Debug text: with log enabled and the host not draining, logs are dropped before any rx (as
+    many rx arrive as with log disabled), stats.log_dropped counts them, and every reply still
+    arrives; a release build sends only `error` and `warn`."""
+    baseline = len(_rx_of(_flood(bench, _boot_154(bench))[1]))  # the same flood with log disabled
+    radio = _boot_154(bench, ("log",))
+    frames, events, hello, stats = _flood(bench, radio)
+    bench.air.send(CH20, EXAMPLE_PSDU)  # one more frame with the host reading: a log that is not dropped
+    tail = bench.settle()
+    logs = [e for e in events + tail if e.name == "log"]
+    reported, _ = bench.peer.request("get_stats", {"reset_after_read": False}, "stats")
+    _require(reported is not None, "no stats after the flood")
+    dropped = reported.fields["log_dropped"]
+    if not logs and dropped == 0:
+        raise Skip("the build sent no log events for this traffic")
+    _replies_once(events, hello, stats)
+    _require(dropped > 0, f"no log was dropped (stats.log_dropped 0) with {frames} frames and the host not reading")
+    delivered = len(_rx_of(events))
+    lost = sum(e.fields["dropped"] for e in events if e.name == "rx_overflow")
+    _require(delivered + lost == frames, f"{delivered} rx and {lost} counted as dropped, not {frames} frames")
+    _require(delivered >= baseline,
+             f"{delivered} rx delivered with log enabled, {baseline} with it disabled: logs took their places")
+    if bench.release_build:
+        _require(all(e.fields["level"] in ("error", "warn") for e in logs),
+                 f"a release build sent {sorted({e.fields['level'] for e in logs})} logs")
+    return f"{dropped} log(s) dropped and counted, {delivered} rx kept, replies intact"
+
+
+# === gfsk_raw checks (README.md §11, F2 to F8) ===
+
+@dataclass
+class RadioGfsk(Radio154):
+    """The `gfsk_raw` radio a check works on, with the modem params of vector `set_params_io868` it was set to."""
+    bitrate_bps: int = 0
+    sync: bytes = b""
+    rx_len: int = 0
+    sync_timeout_us: int = 0
+    freq_hz: int = F868_CH2
+
+
+def _gfsk_params(sync_timeout_us: int | None = None) -> list[dict]:
+    """The params of vector `set_params_io868` (without `tx_power_dbm`, which a check sets as it needs),
+    with `sync_timeout_us` replaced when one is given."""
+    params = [dict(p) for p in _vector("set_params_io868")["params"] if p["id"] != "tx_power_dbm"]
+    for param in params:
+        if param["id"] == "sync_timeout_us" and sync_timeout_us is not None:
+            param["value"] = sync_timeout_us
+    return params
+
+
+def _boot_gfsk(bench: Bench, event_mask: tuple[str, ...] = (), sync_timeout_us: int | None = None) -> RadioGfsk:
+    """Reboot the co-processor through the first link, set its `gfsk_raw` radio up as an io-homecontrol host sets up an
+    868 MHz bridge (vector `set_params_io868`), enable the `event_mask` bits and start receiving on the command
+    channel."""
+    peer = bench.peer
+    peer.drain()
+    peer.send("soft_reset", {})
+    boot = wait_boot_ready(peer, BOOT_TIMEOUT_S)
+    descriptor = next((r for r in _ready_ok(boot, "after soft_reset") if r["profiles"].get("gfsk_raw")), None)
+    if descriptor is None:
+        raise Skip("no radio offers gfsk_raw")
+    params = _gfsk_params(sync_timeout_us)
+    values = {p["id"]: p["value"] for p in params}
+    radio = RadioGfsk(descriptor["radio"], descriptor, boot, values["bitrate_bps"], bytes.fromhex(values["sync_word"]),
+                      values["rx_len"], values["sync_timeout_us"])
+    ack, errors = peer.request("set_params", {"radio": radio.index, "params": params}, "params_ack")
+    _require(ack is not None and not errors, f"radio {radio.index} refuses the gfsk_raw setup of its vector")
+    mask = {"radio": bridle.DEVICE_SCOPE, "params": [{"id": "event_mask", "value": {bit: True for bit in event_mask}}]}
+    ack, errors = peer.request("set_params", mask, "params_ack")
+    _require(ack is not None and not errors, f"event_mask {event_mask} refused")
+    _start_receiving(peer, radio.index, radio.freq_hz)
+    bench.air.sync(peer, radio.index, radio.freq_hz)
+    return radio
+
+
+def _send_gfsk(bench: Bench, radio: RadioGfsk, payload: bytes, *, preamble_bytes: int = 8, sync: bytes | None = None,
+               freq_hz: int | None = None, level_dbm: int | None = None, at_us: float | None = None
+               ) -> tuple[float, float, float]:
+    """A frame from the reference radio at the radio's bit rate with its sync word (`sync` empty: a preamble
+    only). Returns its (start, sync word end, last bit) on the driver's clock."""
+    return bench.air.send_gfsk(freq_hz or radio.freq_hz, preamble_bytes=preamble_bytes,
+                               sync=radio.sync if sync is None else sync, payload=payload, bitrate_bps=radio.bitrate_bps,
+                               at_us=at_us, level_dbm=level_dbm)
+
+
+def _gfsk_capture_us(radio: RadioGfsk) -> float:
+    """How long after its sync word a frame is delivered: the radio captures `rx_len` bytes."""
+    return radio.rx_len * air.GFSK_BITS_PER_BYTE * 1e6 / radio.bitrate_bps
+
+
+def _wait_for_frame(bench: Bench, radio: RadioGfsk, last_bit_us: float) -> list[Message]:
+    """Let a frame that ends at `last_bit_us` be captured and reach the PC; what the first link received."""
+    bench.air.sleep_us(last_bit_us - bench.air.now_us() + _gfsk_capture_us(radio) + SETTLE_US + bench.air.min_lead_us
+                       + bench.air.latency_slack_us)
+    bench.peer.poll()
+    return bench.peer.take()
+
+
+def check_f2(bench: Bench) -> str:
+    """TX: the reference receiver sees the configured sync word followed by exactly the payload, at the
+    configured bit rate (a receiver cannot tell the deviation, which F1's echo covers)."""
+    radio = _boot_gfsk(bench)
+    payload = bytes.fromhex(bridle.EXAMPLE_GFSK_PAYLOAD)
+    since = bench.air.now_us()
+    _transmit(bench, radio, freq_hz=radio.freq_hz, payload=payload.hex())
+    frames = bench.air.gfsk_transmissions(since)
+    _require(len(frames) == 1, f"{len(frames)} gfsk_raw frames on the air, expected 1")
+    frame = frames[0]
+    _require(frame.freq_hz == radio.freq_hz, f"sent on {frame.freq_hz} Hz, not {radio.freq_hz}")
+    _require(frame.sync == radio.sync, f"sync word {frame.sync.hex()}, not {radio.sync.hex()}")
+    _require(frame.payload == payload, f"payload {frame.payload.hex()}, not {payload.hex()}")
+    _require(frame.bitrate_bps == radio.bitrate_bps, f"sent at {frame.bitrate_bps} b/s, not {radio.bitrate_bps}")
+    return f"sync word {radio.sync.hex()} and {len(payload)} payload bytes at {frame.bitrate_bps} b/s"
+
+
+def check_f3(bench: Bench) -> str:
+    """Preamble: `tx` with an explicit `preamble_bytes` 8 and 1024 (no param sets a default), and with 0 (the
+    profile's standard 8 bytes), is sent with a preamble within ±1 byte of what the radio was asked for."""
+    radio = _boot_gfsk(bench)
+    standard = profile_entry(GFSK)["-preamble"]["standard_bytes"]
+    longest = radio.descriptor["max_preamble_bytes"]
+    _require(longest >= standard, f"max_preamble_bytes {longest} is below the standard preamble of {standard} bytes")
+    long = min(F7_PREAMBLE_BYTES, longest)
+    measured = []
+    for asked, wanted in ((8, 8), (long, long), (0, standard)):
+        since = bench.air.now_us()
+        _transmit(bench, radio, freq_hz=radio.freq_hz, preamble_bytes=asked, payload=bridle.EXAMPLE_GFSK_PAYLOAD)
+        frames = bench.air.gfsk_transmissions(since)
+        _require(len(frames) == 1, f"preamble_bytes {asked}: {len(frames)} frames on the air, expected 1")
+        _require(frames[0].preamble_within(wanted),
+                 f"preamble_bytes {asked}: the preamble measures {frames[0].measured_preamble_bytes:.1f} bytes, not "
+                 f"{wanted} ± {air.GFSK_PREAMBLE_TOLERANCE_BYTES}")
+        measured.append(f"{frames[0].measured_preamble_bytes:.1f}")
+    return f"preambles of 8, {long} and the standard one (0) measure {', '.join(measured)} bytes"
+
+
+def check_f4(bench: Bench) -> str:
+    """RX: a frame sent by the reference radio arrives as `rx` with exactly `rx_len` bytes after the sync word and
+    CRC state `not_checked`, whatever its length: one that is shorter is followed by what else was on the air."""
+    radio = _boot_gfsk(bench)
+    full = bytes(range(0xA0, 0xA0 + radio.rx_len))
+    for what, payload in (("a frame of rx_len bytes", full), ("a shorter frame", full[:12])):
+        bench.peer.take()
+        last_bit = _send_gfsk(bench, radio, payload, at_us=bench.air.now_us() + bench.air.min_lead_us + 100)[2]
+        got = _rx_of(_wait_for_frame(bench, radio, last_bit), radio.freq_hz)
+        _require(len(got) == 1, f"{what}: {len(got)} rx events, expected 1")
+        rx, received = got[0], bytes.fromhex(got[0].fields["payload"])
+        _require(rx.fields["radio"] == radio.index, f"{what}: rx from radio {rx.fields['radio']}")
+        _require(rx.fields["crc"] == "not_checked", f"{what}: crc {rx.fields['crc']}, not not_checked")
+        _require(len(received) == radio.rx_len, f"{what}: rx carries {len(received)} bytes, not rx_len {radio.rx_len}")
+        _require(received[:len(payload)] == payload, f"{what}: the rx does not start with the frame's bytes")
+    return f"rx of exactly {radio.rx_len} bytes with crc not_checked, for a frame of {radio.rx_len} and of 12 bytes"
+
+
+def check_f5(bench: Bench) -> str:
+    """Preamble event and timeout: a preamble with no sync word gives `frame_start(stage preamble)`, then
+    `rx_abort(no_sync_after_preamble)` no sooner than `sync_timeout_us` after it, and nothing else."""
+    if "frame_start.preamble" not in profile_entry(GFSK)["-events"]:
+        raise Skip("the profile reports no preamble")
+    radio = _boot_gfsk(bench, ("frame_start", "rx_abort"), F5_SYNC_TIMEOUT_US)
+    last_bit = _send_gfsk(bench, radio, b"", preamble_bytes=F5_PREAMBLE_BYTES, sync=b"",
+                          at_us=bench.air.now_us() + bench.air.min_lead_us + 100)[2]
+    bench.air.sleep_us(last_bit - bench.air.now_us() + F5_SYNC_TIMEOUT_US + SETTLE_US + bench.air.latency_slack_us)
+    bench.peer.poll()
+    events = [e for e in bench.peer.take() if e.name in ("frame_start", "rx_abort", "rx")]
+    _require([e.name for e in events] == ["frame_start", "rx_abort"],
+             f"expected frame_start then rx_abort, got {[e.name for e in events]}")
+    start, abort = events
+    _require(start.fields["stage"] == "preamble", f"frame_start has stage {start.fields['stage']}, not preamble")
+    _require(abort.fields["reason"] == "no_sync_after_preamble", f"rx_abort reason {abort.fields['reason']}")
+    waited = (abort.fields["t_us"] - start.fields["t_us"]) % air.U32
+    _require(waited >= radio.sync_timeout_us - air.TIMESTAMP_RESOLUTION_US,
+             f"rx_abort {waited} µs after the preamble, before sync_timeout_us {radio.sync_timeout_us}")
+    return f"preamble reported, abort {waited} µs later (sync_timeout_us {radio.sync_timeout_us})"
+
+
+def check_f7(bench: Bench) -> str:
+    """Scan: vector `rx_scan_io868_idle` against a frame with a 1024-byte preamble on each listed frequency in
+    turn, at random phase: every frame is received."""
+    radio = _boot_gfsk(bench, sync_timeout_us=F7_SYNC_TIMEOUT_US)
+    _require(radio.caps.get("rx_scan"), "the radio does not offer cap rx_scan")
+    scan = {**_vector("rx_scan_io868_idle"), "radio": radio.index}
+    freqs, dwell_us, hold_us = scan["freqs_hz"], scan["dwell_us"], scan["hold_us"]
+    seq = bench.peer.send("rx_scan", scan)
+    _require(not [e for e in bench.settle(1_000) if e.name == "error" and e.fields["cmd_seq"] == seq], "rx_scan refused")
+    rng = random.Random(0x5EED)
+    payload = bytes(range(0xA0, 0xA0 + radio.rx_len))
+    for trial in range(SCAN_TRIALS * len(freqs)):
+        freq = freqs[trial % len(freqs)]
+        start = bench.air.now_us() + bench.air.min_lead_us + rng.uniform(0, dwell_us * len(freqs)) + 100
+        last_bit = _send_gfsk(bench, radio, payload, preamble_bytes=F7_PREAMBLE_BYTES, freq_hz=freq, at_us=start)[2]
+        got = _rx_of(_wait_for_frame(bench, radio, last_bit), freq)
+        _require(len(got) == 1 and got[0].fields["payload"] == payload.hex(),
+                 f"trial {trial} on {freq} Hz: the frame was not received (heard {len(got)} frames)")
+        bench.air.sleep_us(hold_us + (len(freqs) + 1) * dwell_us)  # the scan resumes by the next trial
+    return (f"{SCAN_TRIALS * len(freqs)} frames with a {F7_PREAMBLE_BYTES}-byte preamble at random phase on "
+            f"{len(freqs)} frequencies, every one received")
+
+
+def check_f8(bench: Bench) -> str:
+    """Clear-channel check: as C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference
+    radio. At or above the threshold `error(channel_busy)` with a plausible level and nothing on the air; on a
+    quiet channel the frame is sent. The start latency is recorded, not judged (README.md §5 and its scenario
+    `gfsk_cca_busy_and_clear` bound it for a simulator; a chip's own value is a measurement)."""
+    radio = _boot_gfsk(bench)
+    _require(radio.caps.get("cca"), "the radio does not offer cap cca")
+    carrier_dbm = F8_THRESHOLD_DBM + CCA_MARGIN_DB
+    fields = {"cca_threshold_dbm": F8_THRESHOLD_DBM, "payload": bridle.EXAMPLE_GFSK_PAYLOAD}
+    duration_us = SETTLE_US + bench.air.latency_slack_us
+    carrier_bytes = max(int(duration_us * radio.bitrate_bps / (air.GFSK_BITS_PER_BYTE * 1e6)) + 1, 1)
+    for _ in range(bench.air.carrier_attempts):
+        since = bench.air.now_us()
+        carrier_end = _send_gfsk(bench, radio, b"", preamble_bytes=carrier_bytes, sync=b"", level_dbm=carrier_dbm)[2]
+        done, errors = bench.peer.request("tx", {"radio": radio.index, "freq_hz": radio.freq_hz, "then_rx": False,
+                                                 **fields}, "tx_done")
+        if done is None:
+            break
+        bench.air.sleep_us(carrier_end - bench.air.now_us())  # the frame went out in a gap of the carrier: again
+    _require(done is None and [e.fields["code"] for e in errors] == ["channel_busy"],
+             f"expected error(channel_busy), got {[e.fields for e in errors] or 'a tx_done'}")
+    level = errors[0].fields["detail"] - (1 << 16 if errors[0].fields["detail"] >= 1 << 15 else 0)
+    plausible = carrier_dbm + bench.air.power_overshoot_db + 10
+    _require(F8_THRESHOLD_DBM <= level <= plausible,
+             f"channel_busy reports {level} dBm for a {carrier_dbm} dBm carrier ({bench.air.power_overshoot_db} dB over it)")
+    bench.air.sleep_us(carrier_end - bench.air.now_us())
+    bench.settle()
+    _require(not bench.air.gfsk_transmissions(since), "the co-processor transmitted on a busy channel")
+    _, sent_at = _transmit(bench, radio, freq_hz=radio.freq_hz, then_rx=False, **fields)
+    frames = bench.air.gfsk_transmissions(sent_at)
+    _require(len(frames) == 1, f"on a quiet channel {len(frames)} frames went out, expected 1")
+    latency = frames[0].start_us - sent_at
+    return f"busy at {carrier_dbm} dBm refused ({level} dBm reported), quiet channel sent after {latency:.0f} µs"
+
+
+def check_f9(bench: Bench) -> str:
+    """Turnaround: with `then_rx`, a reply that starts the profile's turnaround bound after the main frame's end
+    (as the co-processor reports it in `tx_done`) is received. The reply is placed from the observed `tx_done`, so a
+    prompt radio is held to the bound and not to the latest end the start latency allows; a `gfsk_raw` radio has no
+    `at_time` to place it ahead of time, which is why the check needs a lockstep simulator."""
+    if not getattr(bench.air, "lockstep", False):
+        raise Skip("the reply is placed from the observed tx_done, which needs a lockstep simulator; a real board's "
+                   "turnaround is measured on the bench")
+    radio = _boot_gfsk(bench)
+    turnaround = profile_entry(GFSK)["-turnaround-us"]
+    payload = bytes.fromhex(bridle.EXAMPLE_GFSK_PAYLOAD)
+    done, _ = _transmit(bench, radio, freq_hz=radio.freq_hz, then_rx=True, payload=payload.hex())
+    end = bench.air.to_air_us(done.fields["t_main_end_us"])
+    bench.peer.take()
+    _send_gfsk(bench, radio, payload, preamble_bytes=profile_entry(GFSK)["-preamble"]["standard_bytes"],
+               at_us=end + turnaround)
+    got = _rx_of(bench.settle(), radio.freq_hz)
+    _require([e.fields["payload"][:len(payload) * 2] for e in got] == [payload.hex()],
+             f"the reply {turnaround} µs after the main frame's end was not received: {[e.fields for e in got]}")
+    return f"a reply {turnaround} µs after the main frame's end received"
+
+
+LINK_CHECKS = {"C1": check_c1, "C9": check_c9, "C11": check_c11, "C17": check_c17, "F1": check_f1}
+AIR_CHECKS = {"C2": check_c2, "C3": check_c3, "C4": check_c4, "C5": check_c5, "C6": check_c6, "C8": check_c8,
+              "C10": check_c10, "C13": check_c13, "C14": check_c14, "C15": check_c15, "C16": check_c16,
+              "F2": check_f2, "F3": check_f3, "F4": check_f4, "F5": check_f5, "F7": check_f7, "F8": check_f8,
+              "F9": check_f9}
+OFFLINE_CHECKS = {"C12": check_c12}
+# Checks whose pass criterion is the scenarios that cover them (`covers` in scenarios.yaml): the
+# check passes when they all do. C7 is the retune and command-timing scenarios (F6 is the gfsk_raw retune one);
+# C18 is the single-radio-activity scenario, skipped on a co-processor with fewer than two radios.
+SCENARIO_CHECKS = {"C7", "C18", "F6"}
+# A check in none of these tables fails the runner's own tests, so a new check in conformance.yaml
+# cannot go unnoticed.
+
+
+def listed_checks() -> list[str]:
+    """Every check id of conformance.yaml, in table order."""
+    return [check["id"] for check in bridle.conformance_checks()]
+
+
+def _vectors() -> list[dict]:
+    return yaml.safe_load(data_path("vectors.yaml").read_text())["vectors"]
+
+
+# === Scenario player (README.md §12) ===
+
+def scenario_skip_reason(scenario: dict, air_driver: air.AirDriver | None) -> str | None:
+    """Why this runner cannot play a scenario, or None. A scenario with air frames or expected
+    transmissions needs a reference radio that can place them to the µs, which only a lockstep
+    simulator does."""
+    if any("air" in st or "expect_air" in st for st in scenario["steps"]) and not (air_driver and air_driver.lockstep):
+        return "needs a reference radio on the air that places frames to the µs (--sim)"
+    return None
+
+
+def _apply_setup(peer: Peer, scenario: dict) -> None:
+    """The scenario's setup commands, each answered as the spec requires."""
+    replies = bridle.command_replies()
+    for command in scenario["setup"]:
+        wanted = sorted(replies[command["msg_type"]] - {"error"})
+        got, errors = peer.request(command["msg_type"], command["fields"], wanted[0] if wanted else None)
+        _require(not errors and (got is not None or not wanted), f"setup {command['msg_type']} not accepted")
+        if command["msg_type"] in ("rx_on", "rx_scan"):
+            peer.pause(LISTEN_SETTLE_S)
+
+
+def play(peer: Peer, scenario: dict, slack_s: float) -> str:
+    """Apply the setup, then send each host step at its time and match every emitted event against
+    the expectations in order: fields as a subset, by the deadline plus `slack_s`, not before
+    `not_before_us`, `count` times. Any unlisted event fails the scenario. A scenario that resets the
+    co-processor cannot meet its deadlines on a port that went away at the reset (a USB co-processor
+    re-enumerates for seconds): it is skipped then, and C1 covers the boot on such a link."""
+    losses = peer.link.port_losses
+    try:
+        return _play(peer, scenario, slack_s)
+    except CheckFailed:
+        if peer.link.port_losses != losses and any("reset" in st for st in scenario["steps"]):
+            raise Skip("the port re-enumerated at the reset, past the scenario's deadlines (C1 covers the boot)") from None
+        raise
+
+
+def _play(peer: Peer, scenario: dict, slack_s: float) -> str:
+    _apply_setup(peer, scenario)
+    peer.drain()
+    start = peer.clock()
+    received: list[Message] = []
+    resets: set[int] = set()
+    steps = sorted((st for st in scenario["steps"] if "reset" in st or "host" in st), key=lambda st: st["t_us"])
+    expects = [st for st in scenario["steps"] if "expect" in st]
+    end = max((st.get("t_us", 0) for st in scenario["steps"]), default=0) / 1e6 + slack_s
+    while peer.clock() - start < end:
+        now = peer.clock() - start
+        while steps and steps[0]["t_us"] / 1e6 <= now:
+            st = steps.pop(0)
+            if "reset" in st:
+                resets.add(peer.send("soft_reset", {}))  # a stand-in for the reset line, so its ack is not an event
+            else:
+                peer.send(st["host"]["msg_type"], st["host"]["fields"], st["host"]["seq"])
+        wait = min([steps[0]["t_us"] / 1e6 - now] if steps else [end - now])
+        if (msg := peer.receive(max(wait, 0))) is not None:
+            if not (msg.name == "ack" and msg.fields["cmd_seq"] in resets):
+                received.append(msg)
+    return _match(expects, received, start, slack_s)
+
+
+def play_lockstep(peer: Peer, air_driver: air.AirDriver, scenario: dict) -> str:
+    """Play a scenario on a simulated co-processor whose time moves only here: reboot, apply the
+    setup, then at each step's time send the host command, pulse reset or put the air frame on the
+    air, and match the events and the co-processor's transmissions against the expectations with no
+    slack."""
+    peer.send("soft_reset", {})
+    _require(wait_boot_ready(peer, BOOT_TIMEOUT_S) is not None, "no ready after the reboot")
+    _apply_setup(peer, scenario)
+    peer.take()
+    start = air_driver.now_us()
+    stimuli = sorted((st for st in scenario["steps"] if "reset" in st or "host" in st or "air" in st),
+                     key=lambda st: st["t_us"])
+    for st in stimuli:
+        air_driver.sleep_us(start + st["t_us"] - air_driver.now_us())
+        peer.poll()
+        if "reset" in st:
+            air_driver.pulse_reset()
+        elif "host" in st:
+            peer.send(st["host"]["msg_type"], st["host"]["fields"], st["host"]["seq"])
+        else:
+            _put_on_air(air_driver, scenario, st, start)
+    end = max((st.get("t_us", 0) for st in scenario["steps"]), default=0)
+    air_driver.sleep_us(start + end - air_driver.now_us())
+    received = peer.take()
+    detail = _match([st for st in scenario["steps"] if "expect" in st], received, start / 1e6, 0.0)
+    expected_air = [st for st in scenario["steps"] if "expect_air" in st]
+    transmitted = air_driver.transmissions(start)
+    if any("preamble_bytes" in st["expect_air"] for st in expected_air):
+        transmitted += air_driver.gfsk_transmissions(start)
+    _match_air(expected_air, transmitted, start)
+    return detail + (f", {len(expected_air)} transmission(s)" if expected_air else "")
+
+
+def _put_on_air(air_driver: air.AirDriver, scenario: dict, step: dict, start_us: float) -> None:
+    """The `air` step of a scenario on the simulated air, after checking that the step's own `sync_us` and
+    `end_us` are what the profile's timing makes of the frame (README.md §12)."""
+    frame, t = step["air"], step["t_us"]
+    if "psdu_hex" in frame:
+        air_driver.send(frame["freq_hz"], bytes.fromhex(frame["psdu_hex"]), at_us=start_us + t,
+                        fcs_bad=frame.get("fcs") == "bad")
+        _require(air.frame_times(t, len(frame["psdu_hex"]) // 2)[1:] == (frame["sync_us"], frame["end_us"]),
+                 f"the air frame at {t} µs is timed {frame['sync_us']}/{frame['end_us']}, not as 802.15.4 times it")
+        return
+    bitrate = next(p["value"] for m in scenario["setup"] if m["msg_type"] == "set_params"
+                   for p in m["fields"]["params"] if p["id"] == "bitrate_bps")
+    sync, payload = bytes.fromhex(frame.get("sync_hex", "")), bytes.fromhex(frame.get("payload_hex", ""))
+    _, sync_us, end_us = air_driver.send_gfsk(frame["freq_hz"], preamble_bytes=frame["preamble_bytes"], sync=sync,
+                                              payload=payload, bitrate_bps=bitrate, at_us=start_us + t)
+    timed = (sync_us - start_us, end_us - start_us)  # on the scenario's clock, which starts at `start_us`
+    _require(abs(timed[1] - frame["end_us"]) <= 1 and ("sync_us" not in frame or abs(timed[0] - frame["sync_us"]) <= 1),
+             f"the air frame at {t} µs is timed {frame.get('sync_us')}/{frame['end_us']}, not as gfsk_raw at "
+             f"{bitrate} b/s times it ({timed[0]:.0f}/{timed[1]:.0f})")
+
+
+def _match(expects: list[dict], received: list[Message], start: float, slack_s: float) -> str:
+    pending = list(received)
+    for i, st in enumerate(expects):
+        expect = st["expect"]
+        count = expect.get("count", {"min": 1, "max": 1})
+        matched = 0
+        while pending and matched < count["max"]:
+            msg = pending[0]
+            if msg.name != expect["msg_type"] or bridle.field_mismatches(expect["fields"], msg.fields):
+                break
+            at_us = round((msg.at - start) * 1e6, 3)
+            _require(at_us <= st["t_us"] + slack_s * 1e6,
+                     f"step {i}: {msg.name} at {at_us:.0f} µs, after its deadline {st['t_us']} µs")
+            not_before = st.get("not_before_us", 0)
+            _require(at_us >= not_before - slack_s * 1e6, f"step {i}: {msg.name} at {at_us:.0f} µs, before {not_before} µs")
+            if "seq" in expect:
+                _require(msg.seq == expect["seq"], f"step {i}: {msg.name} carries seq {msg.seq}, not {expect['seq']}")
+            pending.pop(0)
+            matched += 1
+        if matched < count["min"]:
+            got = f"{pending[0].name} {pending[0].fields}" if pending else "nothing"
+            raise CheckFailed(f"step {i}: expected {expect['msg_type']} {expect['fields']}, got {got}")
+    _require(not pending, f"unexpected {pending[0].name} {pending[0].fields}" if pending else "")
+    return f"{len(received)} event(s) as expected"
+
+
+def _air_matches(frame, expect: dict) -> bool:
+    """Whether a transmitted frame (802.15.4 or gfsk_raw) is what an `expect_air` lists: on its frequency,
+    an 802.15.4 frame with the listed PSDU and a correct FCS, a gfsk_raw frame with the listed sync word and
+    payload and a preamble within ±1 byte of `preamble_bytes` (F3)."""
+    if frame.freq_hz != expect["freq_hz"]:
+        return False
+    if isinstance(frame, air.GfskAirFrame):
+        return ("preamble_bytes" in expect and frame.preamble_within(expect["preamble_bytes"])
+                and frame.sync.hex() == expect.get("sync_hex", frame.sync.hex())
+                and frame.payload.hex() == expect.get("payload_hex", frame.payload.hex()))
+    return (frame.fcs_ok and "preamble_bytes" not in expect
+            and ("psdu_hex" not in expect or frame.payload.hex() == expect["psdu_hex"]))
+
+
+def _match_air(steps: list[dict], frames: list, start_us: float) -> None:
+    """Every `expect_air` step against the co-processor's transmissions (`air.AirFrame` and
+    `air.GfskAirFrame`, see _air_matches()) that starts by the step's `t_us`, or within `tolerance_us` of
+    another step's actual start plus `offset_ns` (`at`). Frames no step lists are not checked."""
+    used: set[int] = set()
+    actual: dict[str, float] = {}
+
+    def take(step: dict, chosen) -> None:
+        expect = step["expect_air"]
+        for i, frame in enumerate(frames):
+            if i not in used and _air_matches(frame, expect) and chosen(frame):
+                used.add(i)
+                if "id" in step:
+                    actual[step["id"]] = frame.start_us
+                return
+        raise CheckFailed(f"no transmission matches {expect} ({step.get('t_us', step.get('at'))})")
+
+    for step in sorted((st for st in steps if "t_us" in st), key=lambda st: st["t_us"]):
+        take(step, lambda f, t=step["t_us"]: f.start_us - start_us <= t)
+    for step in (st for st in steps if "t_us" not in st):
+        ref = actual.get(step["at"]["step"])
+        _require(ref is not None, f"expect_air is relative to step {step['at']['step']!r}, which matched no frame")
+        nominal = ref + step["at"]["offset_ns"] / 1000
+        take(step, lambda f, n=nominal, tol=step["tolerance_us"]: abs(f.start_us - n) <= tol)
+
+
+# === Runner ===
+
+@dataclass
+class Result:
+    name: str
+    status: str  # PASS | FAIL | SKIP
+    detail: str
+    covers: list[str] = field(default_factory=list)  # the checks a scenario covers (scenarios.yaml)
+
+    def __str__(self) -> str:
+        return f"{self.name:<48} {self.status}  {self.detail}"
+
+
+def _run(name: str, fn, *args) -> Result:
+    try:
+        return Result(name, "PASS", fn(*args))
+    except CheckFailed as exc:
+        return Result(name, "FAIL", str(exc))
+    except Skip as exc:
+        return Result(name, "SKIP", str(exc))
+    except air.SimError as exc:
+        return Result(name, "FAIL", f"the simulator: {exc}")
+
+
+@dataclass
+class Offer:
+    """What the co-processor's `ready` says it offers: the profiles of each radio by radio index, and
+    its device capabilities (nothing, when it does not answer)."""
+    radios: dict[int, set[str]] = field(default_factory=dict)
+    caps: dict = field(default_factory=dict)
+
+    @property
+    def profiles(self) -> set[str]:
+        return set().union(*self.radios.values())
+
+
+def _offer(peer: Peer) -> Offer:
+    hello, _ = peer.request("hello", {}, "ready", BOOT_TIMEOUT_S)
+    if hello is None:
+        return Offer()
+    return Offer({item["value"]["radio"]: set(item["value"]["profiles"])
+                  for item in hello.fields["info"] if item["id"] == "radio"}, hello.fields["caps"])
+
+
+def _requirement_skip(scenario: dict, offer: Offer) -> str | None:
+    """Why a scenario that needs a profile, or two radios, cannot run on this co-processor, or None."""
+    if scenario["profile"] not in offer.profiles | {"any"}:
+        return f"no radio offers {scenario['profile']}"
+    for index, profile in enumerate(scenario.get("requires_profiles", [])):
+        if profile not in offer.radios.get(index, set()):
+            return f"radio {index} does not offer {profile}"
+    if scenario.get("requires_profiles") and offer.caps.get("concurrent_radios"):
+        return "the device has cap concurrent_radios: a command to one radio does not idle the other"
+    return None
+
+
+def _scenario_results(peer: Peer | None, air_driver: air.AirDriver | None, offer: Offer,
+                      scenarios: list[str] | None, slack_s: float) -> list[Result]:
+    results = []
+    for scenario in yaml.safe_load(data_path("scenarios.yaml").read_text())["scenarios"]:
+        name = f"scenario {scenario['name']}"
+        if scenarios is not None and scenario["name"] not in scenarios:
+            continue
+        reason = scenario_skip_reason(scenario, air_driver)
+        if reason is None and peer is None:
+            reason = "needs a co-processor (--port, --exec or --sim)"
+        elif reason is None:
+            reason = _requirement_skip(scenario, offer)
+        if reason:
+            result = Result(name, "SKIP", reason)
+        elif air_driver is not None and air_driver.lockstep:
+            result = _run(name, play_lockstep, peer, air_driver, scenario)
+        else:
+            result = _run(name, play, peer, scenario, slack_s)
+        result.covers = scenario["covers"]
+        results.append(result)
+    return results
+
+
+def _from_scenarios(check: str, scenario_results: list[Result]) -> Result:
+    """A check whose criterion is the scenarios covering it: PASS when all pass, else the first
+    non-pass result decides."""
+    covering = [r for r in scenario_results if check in r.covers]
+    if not covering:
+        return Result(check, "SKIP", "the scenarios that cover it were not selected")
+    for status in ("FAIL", "SKIP"):
+        first = next((r for r in covering if r.status == status), None)
+        if first is not None:
+            return Result(check, status, f"{first.name}: {first.detail}")
+    return Result(check, "PASS", "; ".join(r.name for r in covering))
+
+
+def run(peer: Peer | None, checks: list[str] | None = None, scenarios: list[str] | None = None,
+        slack_s: float = DEFAULT_SLACK_MS / 1000, air_driver: air.AirDriver | None = None,
+        peer2: Peer | None = None, release_build: bool = False) -> list[Result]:
+    """Every selected check and scenario; `peer` None runs only what needs no co-processor, and
+    `air_driver` None only what needs no air."""
+    offer = _offer(peer) if peer is not None else Offer()
+    scenario_results = _scenario_results(peer, air_driver, offer, scenarios, slack_s)
+    bench = Bench(peer, air_driver, peer2, release_build) if peer is not None and air_driver is not None else None
+    results = []
+    for check in listed_checks():
+        if checks is not None and check not in checks:
+            continue
+        if check in OFFLINE_CHECKS:
+            results.append(_run(check, OFFLINE_CHECKS[check], peer))
+        elif check in SCENARIO_CHECKS:
+            results.append(_from_scenarios(check, scenario_results))
+        elif check in LINK_CHECKS and peer is not None:
+            results.append(_run(check, LINK_CHECKS[check], peer))
+        elif check in AIR_CHECKS and bench is not None:
+            results.append(_run(check, AIR_CHECKS[check], bench))
+        else:
+            results.append(Result(check, "SKIP", "needs a co-processor (--port, --exec or --sim)" if peer is None
+                                  else "needs a reference radio on the air (--sim or --ref-port)"))
+    return results + scenario_results
+
+
+# === Expected results (--expect) ===
+
+def expected_differences(results: list[Result], expected_text: str) -> list[str]:
+    """How `results` differ from an expected-results file: one line per check or scenario, `NAME
+    STATUS` and, for a SKIP, the first words of its reason. A name may not go missing, appear
+    unlisted, or change status, so a check that quietly turns into a SKIP breaks the build."""
+    wanted = {}
+    for line in expected_text.splitlines():
+        if line.strip() and not line.startswith("#"):
+            parts = re.match(r"^(?P<name>.+?) (?P<status>PASS|SKIP|FAIL)(?: (?P<reason>.*))?$", line.strip())
+            wanted[parts["name"]] = (parts["status"], parts["reason"] or "")
+    got = {r.name: r for r in results}
+    out = [f"{name}: expected but not run" for name in wanted if name not in got]
+    for name, result in got.items():
+        if name not in wanted:
+            out.append(f"{name}: {result.status} {result.detail[:60]!r} is not in the expected results")
+            continue
+        status, reason = wanted[name]
+        if result.status != status:
+            out.append(f"{name}: expected {status}, got {result.status} ({result.detail})")
+        elif status == "SKIP" and not result.detail.startswith(reason):
+            out.append(f"{name}: SKIP for {result.detail!r}, expected a reason starting {reason!r}")
+    return out
+
+
+def main(argv: list[str]) -> int:
+    global BOOT_TIMEOUT_S
+    parser = argparse.ArgumentParser(prog="bridle-conformance", description=__doc__.split("\n\n")[0])
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--port", help="serial port of the co-processor")
+    target.add_argument("--exec", nargs=argparse.REMAINDER, dest="exec_argv", help="co-processor command line")
+    target.add_argument("--sim", nargs=argparse.REMAINDER, dest="sim_argv",
+                        help="simulated co-processor command line, run in lockstep")
+    target.add_argument("--offline", action="store_true", help="only the checks that need no co-processor")
+    parser.add_argument("--baud", type=int, default=1_000_000)
+    parser.add_argument("--boot-timeout-s", type=float, default=BOOT_TIMEOUT_S,
+                        help="how long a check waits for `ready` after a reset (check C1 allows 2 s; a USB co-processor "
+                             "also has to re-enumerate, which takes longer, so pass about 15 over USB)")
+    parser.add_argument("--ref-port", help="serial port of the reference radio, a second co-processor (with --port); "
+                                           "it needs the development build for check C3")
+    parser.add_argument("--port2", help="serial port of the co-processor's second link (with --port): check C14")
+    parser.add_argument("--path-loss-db", type=int, default=RefRadioAirDriver.DEFAULT_PATH_LOSS_DB,
+                        help="with --ref-port: the loss between the two radios in dB")
+    parser.add_argument("--frame-level-dbm", type=int, default=None,
+                        help="with --ref-port: the level frames are sent at when a check names none "
+                             "(default: as strong as the reference radio can make them)")
+    parser.add_argument("--checks", type=lambda s: s.split(","))
+    parser.add_argument("--scenarios", type=lambda s: s.split(","))
+    parser.add_argument("--slack-ms", type=float, default=None,
+                        help=f"default {DEFAULT_SLACK_MS}, 0 with --sim")
+    parser.add_argument("--expect", type=Path, help="expected results: fail on any difference")
+    parser.add_argument("--release-build", action="store_true")
+    args = parser.parse_args(argv[1:])
+    BOOT_TIMEOUT_S = args.boot_timeout_s  # the checks read it when they run
+    if (args.ref_port or args.port2) and not args.port:
+        parser.error("--ref-port and --port2 go with --port")
+
+    session_ = air_driver = peer2 = ref_link = None
+    if args.sim_argv:
+        session_ = air.SimSession(args.sim_argv)
+        air_driver = air.SimAirDriver(session_)
+        link, peer2 = SimLink(session_, 0), Peer(SimLink(session_, 1))
+    else:
+        link = (SerialLink(args.port, args.baud) if args.port else ProcessLink(args.exec_argv) if args.exec_argv
+                else None)
+        if args.ref_port:
+            ref_link = SerialLink(args.ref_port, args.baud)
+            air_driver = RefRadioAirDriver(Peer(ref_link), path_loss_db=args.path_loss_db, frame_level_dbm=args.frame_level_dbm)
+            try:
+                air_driver.configure()
+            except Skip as unusable:
+                print(f"bridle-conformance: the reference radio on {args.ref_port} cannot be used: {unusable}",
+                      file=sys.stderr)
+                link.close()
+                ref_link.close()
+                return 2
+            link = PumpedLink(link, air_driver)
+        if args.port2:
+            peer2 = Peer(SerialLink(args.port2, args.baud))
+    slack_ms = args.slack_ms if args.slack_ms is not None else (0.0 if args.sim_argv else DEFAULT_SLACK_MS)
+    try:
+        results = run(Peer(link) if link else None, args.checks, args.scenarios, slack_ms / 1000, air_driver,
+                      peer2, args.release_build)
+    finally:
+        if session_:
+            session_.close()
+        elif link:
+            link.close()
+        if ref_link:
+            ref_link.close()
+    for result in results:
+        print(result)
+    failed = sum(r.status == "FAIL" for r in results)
+    print(f"{len(results)} results: {sum(r.status == 'PASS' for r in results)} pass, {failed} fail, "
+          f"{sum(r.status == 'SKIP' for r in results)} skip")
+    differences = expected_differences(results, args.expect.read_text()) if args.expect else []
+    for line in differences:
+        print(f"differs from {args.expect}: {line}", file=sys.stderr)
+    return 1 if failed or differences else 0
+
+
+def cli() -> int:
+    """Console-script entry point."""
+    return main(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

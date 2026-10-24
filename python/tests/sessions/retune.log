@@ -1,0 +1,14 @@
+# Negative session fixture for rule `retune` (bridle-session check): retune_deferred_during_frame where the rx_on without force aborts the arriving frame.
+# Derived from the scenario's rendered trace (tests/scenario_traces.py); the linter must report
+# exactly this rule.
+[bridle] < 0 80000000050100010000000105302e322e3002187869616f2d6e726635323834302d77696f2d7378313236320318000100010000180d8fe0330794d8087d000002000f00000003180100010200c05570338025db33f71693ff1f00000c000000050100c24f
+[bridle] > 0 02c8000401000101560201089eee
+[bridle] < 0 8101c8000401000101560201087faa
+[bridle] > 0 02c9ff0301002b21
+[bridle] < 0 8102c9ff030100e338
+[bridle] > 0 03ca0080080892003ea1
+[bridle] < 0 8203ca6afa
+[bridle] > 0 031400c0808593001230
+[bridle] < 0 8204149188
+[bridle] < 1 c20500a00000008008089204b706
+[bridle] < 4 c106007c060000c0808593c400011001696f0a00fedcba1234560001046097ae56

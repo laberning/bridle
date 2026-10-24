@@ -1,0 +1,35 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+$id: https://laberning.github.io/bridle/conformance.schema.yaml
+title: Bridle conformance checks
+description: The check list of README.md section 11 (conformance.yaml). `bridle gen-docs` renders the tables from it
+  and the conformance runner runs these ids.
+type: object
+additionalProperties: false
+required: [checks]
+properties:
+  checks:
+    type: array
+    minItems: 1
+    items:
+      type: object
+      additionalProperties: false
+      required: [id, group, name, criterion, independent_confirmation]
+      properties:
+        id:
+          type: string
+          pattern: "^[CF][0-9]+$"
+          description: C for the common checks and the 802.15.4 profile, F for the gfsk_raw profile; unique.
+        group:
+          enum: [common, ieee802154_oqpsk_250k, gfsk_raw]
+          description: The table of section 11 the check belongs to.
+        name:
+          type: string
+          minLength: 1
+          description: The check's name, with the radios it applies to in parentheses where it does not apply to all.
+        criterion:
+          type: string
+          minLength: 1
+          description: What a conforming co-processor does (Markdown).
+        independent_confirmation:
+          type: boolean
+          description: The dagger of section 11. For the first port of a profile the check must also be confirmed with an independent receiver, so a shared bug cannot pass itself.

@@ -1,0 +1,1410 @@
+# Normative behaviour examples for the Bridle protocol (README.md §12). Hand-written, not
+# generated; tools/check_spec.py validates them against scenarios.schema.yaml, the reference codec
+# and the .ksy. Each scenario is a timeline on one clock (µs): what the host sends, what peers put
+# on the air, and exactly which events and transmissions a conforming co-processor produces.
+---
+protocol: '0.5'
+scenarios:
+  - name: boot_handshake
+    covers:
+      - C1
+    profile: any
+    setup: []
+    steps:
+      - t_us: 0
+        reset: {}
+      - t_us: 2000000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 0}
+      - t_us: 2100000
+        host:
+          msg_type: hello
+          seq: 1
+          fields: {}
+      - t_us: 4100000
+        expect:
+          msg_type: ready
+          fields: {cmd_seq: 1, proto_major: 0}
+      - t_us: 4200000
+        host:
+          msg_type: soft_reset
+          seq: 2
+          fields: {}
+      - t_us: 4700000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 2}
+      - t_us: 6200000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 0}
+  - name: ordering_around_tx
+    covers:
+      - C8
+      - C6
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 1000
+        host:
+          msg_type: tx
+          seq: 10
+          fields: {radio: 0, freq_hz: 2450000000, then_rx: true, payload: 01696f0a00fedcba123456000104}
+      - t_us: 1500
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00aaaaaa55555500ffff
+          fcs: good
+          sync_us: 1660
+          end_us: 2204
+      - t_us: 3100
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00123456fedcba000404
+          fcs: good
+          sync_us: 3260
+          end_us: 3804
+      - t_us: 2000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 4000
+        expect:
+          msg_type: tx_done
+          fields: {cmd_seq: 10, radio: 0, strobe_sent: 0}
+      - t_us: 6000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00123456fedcba000404b83b}
+  - name: retune_deferred_during_frame
+    covers:
+      - C7
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 300
+        host:
+          msg_type: rx_on
+          seq: 20
+          fields: {radio: 0, freq_hz: 2475000000, force: false}
+      - t_us: 1500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 1660
+          end_us: 2204
+      - t_us: 800
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 20}
+      - t_us: 1500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 4000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+  - name: retune_forced_during_frame
+    covers:
+      - C7
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {rx_abort: true}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 300
+        host:
+          msg_type: rx_on
+          seq: 21
+          fields: {radio: 0, freq_hz: 2475000000, force: true}
+      - t_us: 1500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 1660
+          end_us: 2204
+      - t_us: 800
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 21}
+      - t_us: 1000
+        expect:
+          msg_type: rx_abort
+          fields: {radio: 0, freq_hz: 2450000000, reason: forced_retune}
+      - t_us: 4000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+  - name: idle_drops_a_frame_in_progress
+    covers:
+      - C7
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {rx_abort: true}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 300
+        host:
+          msg_type: idle
+          seq: 24
+          fields: {radio: 0}
+      # A second frame after the idle: nothing listens, so it is not reported either.
+      - t_us: 2000
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 2160
+          end_us: 2704
+      - t_us: 800
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 24}
+  # The train is the short one of vector tx_io_short_wake_strobe. The hold is this scenario's own, short
+  # enough to see the scan resume within 26 ms; the vector rx_scan_io_idle holds for 8 ms.
+  - name: scan_catches_short_train_then_resumes
+    covers:
+      - C13
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+    steps:
+      - t_us: 0
+        host:
+          msg_type: rx_scan
+          seq: 30
+          fields:
+            radio: 0
+            dwell_us: 1000
+            hold_us: 2500
+            freqs_hz:
+              - 2425000000
+              - 2450000000
+              - 2475000000
+      - t_us: 500
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 30}
+      - t_us: 4200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000007'
+          fcs: good
+          sync_us: 4360
+          end_us: 4552
+      - t_us: 5200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000006'
+          fcs: good
+          sync_us: 5360
+          end_us: 5552
+      - t_us: 6200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000005'
+          fcs: good
+          sync_us: 6360
+          end_us: 6552
+      - t_us: 7200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000004'
+          fcs: good
+          sync_us: 7360
+          end_us: 7552
+      - t_us: 8200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000003'
+          fcs: good
+          sync_us: 8360
+          end_us: 8552
+      - t_us: 9200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000002'
+          fcs: good
+          sync_us: 9360
+          end_us: 9552
+      - t_us: 10200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000001'
+          fcs: good
+          sync_us: 10360
+          end_us: 10552
+      - t_us: 11200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000000'
+          fcs: good
+          sync_us: 11360
+          end_us: 11552
+      - t_us: 12236
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 12396
+          end_us: 12940
+      - t_us: 14380
+        expect:
+          msg_type: rx
+          count: {min: 1, max: 8}
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok}
+      - t_us: 14380
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 17000
+        air:
+          freq_hz: 2475000000
+          psdu_hex: '000100'
+          fcs: good
+          sync_us: 17160
+          end_us: 17352
+      - t_us: 17600
+        air:
+          freq_hz: 2475000000
+          psdu_hex: '000101'
+          fcs: good
+          sync_us: 17760
+          end_us: 17952
+      - t_us: 18200
+        air:
+          freq_hz: 2475000000
+          psdu_hex: '000102'
+          fcs: good
+          sync_us: 18360
+          end_us: 18552
+      - t_us: 18800
+        air:
+          freq_hz: 2475000000
+          psdu_hex: '000103'
+          fcs: good
+          sync_us: 18960
+          end_us: 19152
+      - t_us: 19400
+        air:
+          freq_hz: 2475000000
+          psdu_hex: '000104'
+          fcs: good
+          sync_us: 19560
+          end_us: 19752
+      - t_us: 20000
+        air:
+          freq_hz: 2475000000
+          psdu_hex: '000105'
+          fcs: good
+          sync_us: 20160
+          end_us: 20352
+      - t_us: 20600
+        air:
+          freq_hz: 2475000000
+          psdu_hex: '000106'
+          fcs: good
+          sync_us: 20760
+          end_us: 20952
+      - t_us: 21200
+        air:
+          freq_hz: 2475000000
+          psdu_hex: '000107'
+          fcs: good
+          sync_us: 21360
+          end_us: 21552
+      - t_us: 21800
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 000108
+          fcs: good
+          sync_us: 21960
+          end_us: 22152
+      - t_us: 22400
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 000109
+          fcs: good
+          sync_us: 22560
+          end_us: 22752
+      - t_us: 23000
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 00010a
+          fcs: good
+          sync_us: 23160
+          end_us: 23352
+      - t_us: 23600
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 00010b
+          fcs: good
+          sync_us: 23760
+          end_us: 23952
+      - t_us: 25600
+        expect:
+          msg_type: rx
+          count: {min: 1, max: 12}
+          fields: {radio: 0, freq_hz: 2475000000, crc: ok}
+  - name: short_strobe_slot_times
+    covers:
+      - C5
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+    steps:
+      - t_us: 0
+        host:
+          msg_type: tx
+          seq: 11
+          fields:
+            radio: 0
+            freq_hz: 2450000000
+            then_rx: true
+            strobe:
+              count: 8
+              period_ns: 1000000
+              main_gap_ns: 1036000
+              counter_offset: 1
+              counter_width: 2
+              counter_unit_ns: 1000000
+              counter_adjust: -1
+              template: '000000'
+            payload: 01696f0a00fedcba123456000104
+      - at: {step: main, offset_ns: -8036000}
+        tolerance_us: 50
+        expect_air: {freq_hz: 2450000000, psdu_hex: '000007'}
+      - at: {step: main, offset_ns: -7036000}
+        tolerance_us: 50
+        expect_air: {freq_hz: 2450000000, psdu_hex: '000006'}
+      - at: {step: main, offset_ns: -6036000}
+        tolerance_us: 50
+        expect_air: {freq_hz: 2450000000, psdu_hex: '000005'}
+      - at: {step: main, offset_ns: -5036000}
+        tolerance_us: 50
+        expect_air: {freq_hz: 2450000000, psdu_hex: '000004'}
+      - at: {step: main, offset_ns: -4036000}
+        tolerance_us: 50
+        expect_air: {freq_hz: 2450000000, psdu_hex: '000003'}
+      - at: {step: main, offset_ns: -3036000}
+        tolerance_us: 50
+        expect_air: {freq_hz: 2450000000, psdu_hex: '000002'}
+      - at: {step: main, offset_ns: -2036000}
+        tolerance_us: 50
+        expect_air: {freq_hz: 2450000000, psdu_hex: '000001'}
+      - at: {step: main, offset_ns: -1036000}
+        tolerance_us: 50
+        expect_air: {freq_hz: 2450000000, psdu_hex: '000000'}
+      - id: main
+        t_us: 20000
+        expect_air: {freq_hz: 2450000000, psdu_hex: 01696f0a00fedcba123456000104}
+      - t_us: 25000
+        expect:
+          msg_type: tx_done
+          fields: {cmd_seq: 11, radio: 0, strobe_sent: 8, strobe_late: 0}
+  - name: tx_while_transmitting_is_busy
+    covers:
+      - C17
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+    steps:
+      - t_us: 0
+        host:
+          msg_type: tx
+          seq: 12
+          fields:
+            radio: 0
+            freq_hz: 2450000000
+            then_rx: false
+            strobe:
+              count: 510
+              period_ns: 1000000
+              main_gap_ns: 1036000
+              counter_offset: 1
+              counter_width: 2
+              counter_unit_ns: 1000000
+              counter_adjust: -1
+              template: '000000'
+            payload: 01696f0a00fedcba123456000104
+      - t_us: 10000
+        host:
+          msg_type: tx
+          seq: 13
+          fields: {radio: 0, freq_hz: 2450000000, then_rx: false, payload: 01696f0a00fedcba123456000103}
+      - t_us: 400000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 13, code: busy}
+      - t_us: 600000
+        expect:
+          msg_type: tx_done
+          fields: {cmd_seq: 12, strobe_sent: 510}
+  # A peer frame on the air counts as energy above any cca threshold.
+  - name: tx_cca_busy_then_clear
+    covers:
+      - C15
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696fa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+          fcs: good
+          sync_us: 160
+          end_us: 3456
+      - t_us: 1000
+        host:
+          msg_type: tx
+          seq: 30
+          fields:
+            radio: 0
+            freq_hz: 2450000000
+            then_rx: false
+            cca_threshold_dbm: -75
+            payload: 01696f0a00fedcba123456000104
+      - t_us: 2000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 30, code: channel_busy}
+      - t_us: 5000
+        host:
+          msg_type: tx
+          seq: 31
+          fields:
+            radio: 0
+            freq_hz: 2450000000
+            then_rx: false
+            cca_threshold_dbm: -75
+            payload: 01696f0a00fedcba123456000104
+      - t_us: 6000
+        expect_air: {freq_hz: 2450000000, psdu_hex: 01696f0a00fedcba123456000104}
+      - t_us: 7000
+        expect:
+          msg_type: tx_done
+          fields: {cmd_seq: 31, radio: 0, strobe_sent: 0}
+  - name: liveness_stats_reply
+    covers:
+      - C1
+    profile: any
+    setup: []
+    steps:
+      - t_us: 0
+        host:
+          msg_type: get_stats
+          seq: 40
+          fields: {reset_after_read: false}
+      - t_us: 100000
+        expect:
+          msg_type: stats
+          fields: {cmd_seq: 40}
+  - name: gfsk_preamble_without_sync_times_out
+    covers:
+      - F5
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {frame_start: true, rx_abort: true}
+      - msg_type: rx_on
+        fields: {radio: 1, freq_hz: 868250000, force: false}
+    steps:
+      - t_us: 0
+        air: {freq_hz: 868250000, preamble_bytes: 480, end_us: 100000}
+      - t_us: 5000
+        expect:
+          msg_type: frame_start
+          fields: {radio: 1, freq_hz: 868250000, stage: preamble}
+      - t_us: 260000
+        not_before_us: 250000
+        expect:
+          msg_type: rx_abort
+          fields: {radio: 1, freq_hz: 868250000, reason: no_sync_after_preamble}
+  - name: gfsk_retune_waits_for_frame
+    covers:
+      - F6
+      - F4
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 1, freq_hz: 868950000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 1024
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 213958
+          end_us: 223958
+      - t_us: 100000
+        host:
+          msg_type: rx_on
+          seq: 50
+          fields: {radio: 1, freq_hz: 869850000, force: false}
+      - t_us: 243958
+        air:
+          freq_hz: 869850000
+          preamble_bytes: 8
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 246250
+          end_us: 256250
+      - t_us: 100500
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 50}
+      - t_us: 228958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 263958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 869850000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+  - name: gfsk_tx_long_preamble
+    covers:
+      - F2
+      - F3
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+    steps:
+      - t_us: 1000
+        host:
+          msg_type: tx
+          seq: 60
+          fields: {radio: 1, freq_hz: 868950000, then_rx: false, preamble_bytes: 1024, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 2000
+        expect_air: {freq_hz: 868950000, preamble_bytes: 1024, sync_hex: 57fd99, payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 220292
+        expect:
+          msg_type: tx_done
+          fields: {cmd_seq: 60, radio: 1, strobe_sent: 0}
+      - t_us: 300000
+        host:
+          msg_type: tx
+          seq: 61
+          fields: {radio: 1, freq_hz: 868950000, then_rx: false, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 301000
+        expect_air: {freq_hz: 868950000, preamble_bytes: 8, sync_hex: 57fd99, payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 307625
+        expect:
+          msg_type: tx_done
+          fields: {cmd_seq: 61, radio: 1, strobe_sent: 0}
+  - name: gfsk_scan_catches_long_preamble
+    covers:
+      - F7
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {frame_start: true}
+      - msg_type: rx_scan
+        fields: {radio: 1, dwell_us: 2700, hold_us: 0, freqs_hz: [868250000, 868950000, 869850000]}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 868250000
+          preamble_bytes: 1024
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 213958
+          end_us: 223958
+      - t_us: 250000
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 1024
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 463958
+          end_us: 473958
+      - t_us: 500000
+        air:
+          freq_hz: 869850000
+          preamble_bytes: 1024
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 713958
+          end_us: 723958
+      - t_us: 9000
+        expect:
+          msg_type: frame_start
+          fields: {radio: 1, freq_hz: 868250000, stage: preamble}
+      - t_us: 214958
+        not_before_us: 213958
+        expect:
+          msg_type: frame_start
+          fields: {radio: 1, freq_hz: 868250000, stage: sync}
+      - t_us: 228958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868250000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 259000
+        expect:
+          msg_type: frame_start
+          fields: {radio: 1, freq_hz: 868950000, stage: preamble}
+      - t_us: 464958
+        not_before_us: 463958
+        expect:
+          msg_type: frame_start
+          fields: {radio: 1, freq_hz: 868950000, stage: sync}
+      - t_us: 478958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 509000
+        expect:
+          msg_type: frame_start
+          fields: {radio: 1, freq_hz: 869850000, stage: preamble}
+      - t_us: 714958
+        not_before_us: 713958
+        expect:
+          msg_type: frame_start
+          fields: {radio: 1, freq_hz: 869850000, stage: sync}
+      - t_us: 728958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 869850000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+  - name: gfsk_cca_busy_and_clear
+    covers:
+      - F8
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+    steps:
+      - t_us: 0
+        air: {freq_hz: 868950000, preamble_bytes: 480, end_us: 100000}
+      - t_us: 1000
+        host:
+          msg_type: tx
+          seq: 70
+          fields: {radio: 1, freq_hz: 868950000, then_rx: false, cca_threshold_dbm: -90, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 6000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 70, code: channel_busy}
+      - t_us: 150000
+        host:
+          msg_type: tx
+          seq: 71
+          fields: {radio: 1, freq_hz: 868950000, then_rx: false, cca_threshold_dbm: -90, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 153000
+        expect_air: {freq_hz: 868950000, preamble_bytes: 8, sync_hex: 57fd99, payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 159625
+        expect:
+          msg_type: tx_done
+          fields: {cmd_seq: 71, radio: 1, strobe_sent: 0}
+  - name: single_radio_activity
+    covers:
+      - C18
+    profile: any
+    requires_profiles: [ieee802154_oqpsk_250k, gfsk_raw]
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 3000
+        host:
+          msg_type: rx_on
+          seq: 80
+          fields: {radio: 1, freq_hz: 868950000, force: false}
+      - t_us: 5000
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00aaaaaa55555500ffff
+          fcs: good
+          sync_us: 5160
+          end_us: 5704
+      - t_us: 6000
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 8
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 8292
+          end_us: 18292
+      - t_us: 25000
+        host:
+          msg_type: rx_on
+          seq: 81
+          fields: {radio: 0, freq_hz: 2450000000, force: false}
+      - t_us: 27000
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 8
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 29292
+          end_us: 39292
+      - t_us: 30000
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00123456fedcba000404
+          fcs: good
+          sync_us: 30160
+          end_us: 30704
+      - t_us: 2000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 3500
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 80}
+      - t_us: 20000
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 25500
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 81}
+      - t_us: 32000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00123456fedcba000404b83b}
+  - name: newer_rx_on_replaces_a_pending_retune
+    covers:
+      - C7
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 300
+        host:
+          msg_type: rx_on
+          seq: 22
+          fields: {radio: 0, freq_hz: 2475000000, force: false}
+      - t_us: 400
+        host:
+          msg_type: rx_on
+          seq: 23
+          fields: {radio: 0, freq_hz: 2425000000, force: false}
+      - t_us: 1500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 1660
+          end_us: 2204
+      - t_us: 2500
+        air:
+          freq_hz: 2425000000
+          psdu_hex: 01696f0a00fedcba123456000105
+          fcs: good
+          sync_us: 2660
+          end_us: 3204
+      - t_us: 900
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 22}
+      - t_us: 1000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 23}
+      - t_us: 1500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 4000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+  - name: rx_on_to_the_current_frequency_cancels_a_pending_retune
+    covers:
+      - C7
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 300
+        host:
+          msg_type: rx_on
+          seq: 24
+          fields: {radio: 0, freq_hz: 2475000000, force: false}
+      - t_us: 400
+        host:
+          msg_type: rx_on
+          seq: 25
+          fields: {radio: 0, freq_hz: 2450000000, force: false}
+      - t_us: 1500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 1660
+          end_us: 2204
+      - t_us: 2500
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000105
+          fcs: good
+          sync_us: 2660
+          end_us: 3204
+      - t_us: 900
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 24}
+      - t_us: 1000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 25}
+      - t_us: 1500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 4000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+  - name: rx_scan_refused_keeps_receive_state
+    covers:
+      - C17
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 2000
+        host:
+          msg_type: rx_scan
+          seq: 31
+          fields: {radio: 0, dwell_us: 100, hold_us: 0, freqs_hz: [2475000000]}
+      - t_us: 3000
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 3160
+          end_us: 3704
+      - t_us: 1500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 2500
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 31, code: param_range, detail: 1}
+      - t_us: 4500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+  - name: commands_during_a_transmission_are_acked_at_once_and_applied_after_it
+    covers:
+      - C7
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 1000
+        host:
+          msg_type: tx
+          seq: 60
+          fields: {radio: 0, freq_hz: 2450000000, then_rx: false, payload: 01696f0a00fedcba123456000103}
+      - t_us: 1100
+        host:
+          msg_type: rx_on
+          seq: 61
+          fields: {radio: 0, freq_hz: 2475000000, force: false}
+      - t_us: 4000
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 4160
+          end_us: 4704
+      - t_us: 5000
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000105
+          fcs: good
+          sync_us: 5160
+          end_us: 5704
+      - t_us: 8000
+        host:
+          msg_type: tx
+          seq: 62
+          fields: {radio: 0, freq_hz: 2450000000, then_rx: true, payload: 01696f0a00fedcba123456000103}
+      - t_us: 8100
+        host:
+          msg_type: idle
+          seq: 63
+          fields: {radio: 0}
+      - t_us: 11000
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000106
+          fcs: good
+          sync_us: 11160
+          end_us: 11704
+      - t_us: 13000
+        host:
+          msg_type: tx
+          seq: 64
+          fields: {radio: 0, freq_hz: 2450000000, then_rx: false, payload: 01696f0a00fedcba123456000103}
+      - t_us: 13100
+        host:
+          msg_type: rx_scan
+          seq: 65
+          fields: {radio: 0, dwell_us: 1500, hold_us: 0, freqs_hz: [2425000000]}
+      - t_us: 16000
+        air:
+          freq_hz: 2425000000
+          psdu_hex: 01696f0a00fedcba123456000105
+          fcs: good
+          sync_us: 16160
+          end_us: 16704
+      - t_us: 1700
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 61}
+      - t_us: 3000
+        expect:
+          msg_type: tx_done
+          fields: {cmd_seq: 60, radio: 0, strobe_sent: 0}
+      - t_us: 6000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+      - t_us: 8700
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 63}
+      - t_us: 10000
+        expect:
+          msg_type: tx_done
+          fields: {cmd_seq: 62, radio: 0, strobe_sent: 0}
+      - t_us: 13700
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 65}
+      - t_us: 15000
+        expect:
+          msg_type: tx_done
+          fields: {cmd_seq: 64, radio: 0, strobe_sent: 0}
+      - t_us: 18000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+  - name: rx_on_listens_within_the_start_bound
+    covers:
+      - C7
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+    steps:
+      - t_us: 0
+        host:
+          msg_type: rx_on
+          seq: 40
+          fields: {radio: 0, freq_hz: 2450000000, force: false}
+      - t_us: 1001
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 1161
+          end_us: 1705
+      - t_us: 600
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 40}
+      - t_us: 3000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+  - name: gfsk_rx_on_listens_within_the_start_bound
+    covers:
+      - F6
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+    steps:
+      - t_us: 0
+        host:
+          msg_type: rx_on
+          seq: 51
+          fields: {radio: 1, freq_hz: 868950000, force: false}
+      - t_us: 3001
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 8
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 5293
+          end_us: 15293
+      - t_us: 600
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 51}
+      - t_us: 22000
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}

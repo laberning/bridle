@@ -1,0 +1,141 @@
+# The conformance checks of README.md section 11: what a co-processor implementation must pass. This file is
+# the single source of the check list: `bridle gen-docs` renders the three tables of section 11 from it, and the
+# conformance runner (python/bridle/conformance.py) runs exactly these ids. A check whose `independent_confirmation`
+# is true must, for the first port of a profile, also be confirmed with an independent receiver (README.md
+# section 11). Order is the order of the tables.
+checks:
+  - id: C1
+    group: common
+    name: Boot handshake
+    criterion: '`ready` within 2 s of reset, valid fields, every required info TLV (§4), one `radio` TLV per radio with the descriptor fields of §4, `fw_version` and `board` within their bounds (§4); `hello` answered with `cmd_seq`'
+    independent_confirmation: false
+  - id: C8
+    group: common
+    name: Ordering
+    criterion: At 200 frames/s of background traffic, no `rx` follows the `tx_done` of a transmission it preceded
+    independent_confirmation: false
+  - id: C9
+    group: common
+    name: Robustness
+    criterion: Invalid vectors, random bytes and oversize frames never hang the firmware; `link_err` counts them
+    independent_confirmation: false
+  - id: C10
+    group: common
+    name: Overflow
+    criterion: 'With the host not draining: `rx_overflow` is reported afterwards; replies are never lost'
+    independent_confirmation: false
+  - id: C11
+    group: common
+    name: Params
+    criterion: An unknown TLV → one `error(unsupported)` naming it, nothing applied; on a configured radio, `set_params(phy_profile, <bad TLV>)` → one `error` naming the bad TLV and no `params_ack`, after which `rx_on` is answered `ack`, not `not_configured` (the profile reset did not apply); an out-of-range TX power is clamped and echoed; a bad radio index → `no_such_radio`
+    independent_confirmation: false
+  - id: C12
+    group: common
+    name: Codec
+    criterion: Every valid vector in `vectors.yaml` decodes to its fields and encodes to its bytes; every invalid vector is rejected
+    independent_confirmation: false
+  - id: C14
+    group: common
+    name: USB CDC-ACM binding (only with device cap `usb_cdc`)
+    criterion: After the port opens, `hello` is answered with `ready`; `soft_reset` reboots and a following `hello` is answered; with a command first received on UART, a command on USB gets `error(link_in_use)` and no events arrive there, and vice versa
+    independent_confirmation: false
+  - id: C16
+    group: common
+    name: Debug text
+    criterion: 'With `log` enabled and the host not draining: `log` events are dropped before any `rx`, `stats.log_dropped` counts them, and every reply still arrives; a release build sends no `info` or `debug` level'
+    independent_confirmation: false
+  - id: C17
+    group: common
+    name: Command errors
+    criterion: 'Each answered with exactly the error §2.2 names: an undefined `msg_type` at the top of the command range → `unknown_type`; an `rx_on` two bytes short → `bad_length`; type `0x0B` → `unknown_type`; an `enter_bootloader` with a wrong magic → `bad_length` and no reboot; `rx_on` and `get_rssi` to an unconfigured radio → `not_configured`; `get_rssi` to a configured radio that is idle → `not_receiving`; an `ack` for `idle`, `rx_on` and `rx_scan`; `unsupported` naming the missing capability''s bit (reported as not run when the radio has every capability the check can ask for); on a configured radio, a `tx` one byte over `max_payload` → `payload_too_long` with nothing sent, and (radio cap `rx_scan`) an `rx_scan` with a 100 µs dwell → `param_range`; and (802.15.4 with caps `strobe` and `scheduled_tx`) a `set_params` during a strobe → `busy`, nothing applied, and the `tx` still gets its `tx_done`, and a `tx` with `at_time` and a strobe whose first frame would lie before the command → `param_range` naming `t_main_us`; and (scenario `tx_while_transmitting_is_busy`) a `tx` during a transmission → `busy`, with the first `tx` still getting its `tx_done`'
+    independent_confirmation: false
+  - id: C18
+    group: common
+    name: Single-radio activity (only with two radios and no device cap `concurrent_radios`)
+    criterion: 'Scenario `single_radio_activity`: after `rx_on` to radio 1, radio 0 reports no frame; after `rx_on` to radio 0, radio 1 reports none; the radio addressed last receives'
+    independent_confirmation: false
+  - id: C2
+    group: ieee802154_oqpsk_250k
+    name: Custom SFD (every 802.15.4 radio)
+    criterion: Receives frames sent with SFD `0x56`; does **not** report frames sent with `0xA7`
+    independent_confirmation: true
+  - id: C3
+    group: ieee802154_oqpsk_250k
+    name: FCS (every 802.15.4 radio)
+    criterion: A corrupted FCS never yields CRC state `ok`
+    independent_confirmation: false
+  - id: C4
+    group: ieee802154_oqpsk_250k
+    name: TX
+    criterion: The reference receiver sees exactly the payload + a correct FCS and PHR
+    independent_confirmation: true
+  - id: C5
+    group: ieee802154_oqpsk_250k
+    name: Strobe
+    criterion: 'Vector `tx_io_wake_strobe`: 510 frames, start-to-start 1 000 µs ± `strobe_jitter_us` (≤ 50 µs) with no accumulated drift (frame 509 within `strobe_jitter_us` of its nominal time), counters 509 … 0, main frame `main_gap_ns` after the last strobe frame''s start, `strobe_late = 0`'
+    independent_confirmation: true
+  - id: C6
+    group: ieee802154_oqpsk_250k
+    name: Turnaround
+    criterion: With `then_rx`, a reply that starts the profile's turnaround bound (§4 table) after the main frame ends is received
+    independent_confirmation: false
+  - id: C7
+    group: ieee802154_oqpsk_250k
+    name: Retune guard and command timing
+    criterion: '`rx_on` to another frequency during a reception is acked at once and applied after the frame; a newer `rx_on` replaces the pending retune and one to the current frequency cancels it; with `force` the retune is immediate and the frame is `rx_abort(forced_retune)`; `idle` during a reception is acked and drops the frame with neither `rx` nor `rx_abort`; `rx_on`, `idle` and `rx_scan` during a transmission are acked at once and applied after it; a frame that starts just after the profile''s `rx_on` start latency is received'
+    independent_confirmation: false
+  - id: C13
+    group: ieee802154_oqpsk_250k
+    name: Scan
+    criterion: Vector `rx_scan_io_idle`. A reference radio sends an 8-frame train (vector `tx_io_short_wake_strobe`) and its main frame, on each listed frequency in turn, 30 times at random phase. Every main frame is received, no strobe frame after the first received one is missed, and scanning resumes after `hold_us`
+    independent_confirmation: false
+  - id: C15
+    group: ieee802154_oqpsk_250k
+    name: Clear-channel check (only with radio cap `cca`)
+    criterion: 'Vector `tx_cca`. With the reference radio sending a continuous frame train on `freq_hz` at least 10 dB above the threshold: `error(channel_busy)` with a plausible level, and nothing on the air. With the channel quiet: the frame is sent within the start-latency bound. While `rx_scan` has the radio on another frequency, the check still measures `freq_hz`'
+    independent_confirmation: false
+  - id: F1
+    group: gfsk_raw
+    name: Modem params
+    criterion: Vector `set_params_io868` is accepted; `params_ack` echoes every value, `rx_bw_hz` as the applied bandwidth
+    independent_confirmation: false
+  - id: F2
+    group: gfsk_raw
+    name: TX
+    criterion: The reference receiver sees the configured sync word followed by exactly the payload, at the configured bit rate and deviation
+    independent_confirmation: true
+  - id: F3
+    group: gfsk_raw
+    name: Preamble
+    criterion: '`tx` with an explicit `preamble_bytes` 8 and 1024, and with 0 (the profile''s standard preamble): measured preamble within ±1 byte of the request'
+    independent_confirmation: true
+  - id: F4
+    group: gfsk_raw
+    name: RX
+    criterion: A frame sent by the reference radio arrives as `rx` with exactly `rx_len` bytes after the sync word, CRC state `not_checked`
+    independent_confirmation: false
+  - id: F5
+    group: gfsk_raw
+    name: Preamble event and timeout (every `gfsk_raw` radio)
+    criterion: A preamble with no sync word gives `frame_start(stage preamble)` and then `rx_abort(no_sync_after_preamble)` no sooner than `sync_timeout_us` after it, and no other event
+    independent_confirmation: false
+  - id: F6
+    group: gfsk_raw
+    name: Retune guard and start latency
+    criterion: '`rx_on` to another frequency while a preamble is being received is acked at once and applied when the frame ends or aborts; a frame that starts just after the profile''s `rx_on` start latency is received'
+    independent_confirmation: false
+  - id: F7
+    group: gfsk_raw
+    name: Scan
+    criterion: 'Vector `rx_scan_io868_idle`: a frame with a 1024-byte preamble on each listed frequency in turn is received every time'
+    independent_confirmation: false
+  - id: F8
+    group: gfsk_raw
+    name: Clear-channel check (only with radio cap `cca`)
+    criterion: 'As C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio. The runner reports the start latency and does not judge it: a chip''s own figure is a measurement, and scenario `gfsk_cca_busy_and_clear` is where a simulator is held to the bound of §5'
+    independent_confirmation: false
+  - id: F9
+    group: gfsk_raw
+    name: Turnaround (needs a lockstep simulator)
+    criterion: With `then_rx`, a reply that starts the profile's turnaround bound (§4 table) after the main frame's end as `tx_done` reports it is received; the reply is placed from the observed `tx_done`, so a prompt radio is held to the bound
+    independent_confirmation: false

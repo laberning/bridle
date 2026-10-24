@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    tags: ["bridle-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # The tag names the release: bridle-v<major.minor.patch> of pyproject.toml.
+      - name: The tag equals the release version
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "$GITHUB_REF_NAME" != "bridle-v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the release version $version of pyproject.toml"
+            exit 1
+          fi
+      - run: java -version
+      - run: sudo apt-get update && sudo apt-get install -y graphviz yamllint
+      - run: make check
+      # Fails unless the build equals the sums committed with the tag: the files attached below are the
+      # files consumers pinned.
+      - run: make release-check
+      - name: Attach the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#bridle-v}"
+          gh release create "$GITHUB_REF_NAME" dist/bridle-cpp-*.zip dist/bridle_protocol-*.whl dist/SHA256SUMS \
+            --title "$GITHUB_REF_NAME" --notes "Bridle $version (protocol ${version%.*}). Sums: SHA256SUMS."

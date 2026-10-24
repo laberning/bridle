@@ -1,0 +1,202 @@
+# JSON Schema (draft 2020-12) for scenarios.yaml, written in YAML.
+---
+$schema: https://json-schema.org/draft/2020-12/schema
+$id: https://laberning.github.io/bridle/scenarios.schema.yaml
+title: Bridle protocol behaviour scenarios
+description: Timed examples of host commands and air traffic, with the exact event stream and the
+  transmissions a conforming co-processor produces. Semantics are in README.md §12. Message field
+  names and enum names follow bridle.ksy.
+type: object
+required: [protocol, scenarios]
+additionalProperties: false
+properties:
+  protocol:
+    type: string
+    pattern: ^[0-9]+\.[0-9]+$
+  scenarios:
+    type: array
+    minItems: 1
+    items:
+      type: object
+      required: [name, covers, profile, setup, steps]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          pattern: ^[a-z0-9_]+$
+        description:
+          description: Free text for readers, saying what the scenario shows. Ignored by every implementation and by
+            tools/wire_guard.py, so editing it is not a wire change.
+          type: string
+        covers:
+          description: Conformance checks (README.md §11) this scenario exercises.
+          type: array
+          minItems: 1
+          items:
+            type: string
+            pattern: ^[CF][0-9]+$
+        profile:
+          enum: [any, ieee802154_oqpsk_250k, gfsk_raw]
+        requires_profiles:
+          description: Profiles the co-processor must offer, each on a radio of its own, for the
+            scenario to be played, for a scenario that addresses two radios. Radio 0 is the first
+            profile listed and radio 1 the second, as in vector `ready_dual_band`; a co-processor
+            that numbers its radios otherwise, or has fewer, skips the scenario.
+          type: array
+          minItems: 2
+          items:
+            enum: [ieee802154_oqpsk_250k, gfsk_raw]
+        setup:
+          description: Commands applied before t = 0, each answered as the spec requires; the
+            replies are not part of the scenario.
+          type: array
+          items:
+            $ref: '#/$defs/message'
+        steps:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/$defs/step'
+$defs:
+  message:
+    type: object
+    required: [msg_type, fields]
+    additionalProperties: false
+    properties:
+      msg_type:
+        type: string
+      seq:
+        type: integer
+        minimum: 0
+        maximum: 255
+      fields:
+        type: object
+  step:
+    type: object
+    additionalProperties: false
+    properties:
+      id:
+        type: string
+      t_us:
+        description: Stimulus time, or the deadline of an expectation.
+        type: integer
+        minimum: 0
+      at:
+        description: Nominal time of an expect_air, relative to another step's actual time.
+        type: object
+        required: [step, offset_ns]
+        additionalProperties: false
+        properties:
+          step:
+            type: string
+          offset_ns:
+            type: integer
+      tolerance_us:
+        type: integer
+        minimum: 0
+      not_before_us:
+        type: integer
+        minimum: 0
+      reset:
+        description: The host pulses the reset line; t_us is the release.
+        type: object
+        maxProperties: 0
+      host:
+        $ref: '#/$defs/host_message'
+      air:
+        $ref: '#/$defs/air_frame'
+      expect:
+        $ref: '#/$defs/expected_event'
+      expect_air:
+        $ref: '#/$defs/expected_air'
+    oneOf:
+      - required: [reset, t_us]
+      - required: [host, t_us]
+      - required: [air, t_us]
+      - required: [expect, t_us]
+      - anyOf:
+          - required: [expect_air, t_us]
+          - required: [expect_air, at, tolerance_us]
+  host_message:
+    allOf:
+      - $ref: '#/$defs/message'
+      - required: [seq]
+        properties:
+          seq:
+            minimum: 1
+  expected_event:
+    type: object
+    required: [msg_type, fields]
+    additionalProperties: false
+    properties:
+      msg_type:
+        type: string
+      seq:
+        type: integer
+      count:
+        description: How many consecutive matching events; default exactly 1.
+        type: object
+        required: [min, max]
+        additionalProperties: false
+        properties:
+          min:
+            type: integer
+            minimum: 0
+          max:
+            type: integer
+            minimum: 1
+      fields:
+        description: Subset match against the event's fields.
+        type: object
+  air_frame:
+    description: A frame a peer puts on the air; the step's t_us is the start of its preamble.
+    type: object
+    required: [freq_hz, end_us]
+    additionalProperties: false
+    properties:
+      freq_hz:
+        type: integer
+      psdu_hex:
+        description: 802.15.4 PSDU without FCS; the peer appends the FCS.
+        type: string
+        pattern: ^([0-9a-f]{2})+$
+      fcs:
+        enum: [good, bad]
+      preamble_bytes:
+        type: integer
+        minimum: 1
+      sync_hex:
+        type: string
+        pattern: ^([0-9a-f]{2})+$
+      payload_hex:
+        description: gfsk_raw bytes sent after the sync word.
+        type: string
+        pattern: ^([0-9a-f]{2})+$
+      sync_us:
+        description: End of the SFD or sync word; absent for a preamble without a sync word.
+        type: integer
+      end_us:
+        type: integer
+  expected_air:
+    description: A frame the co-processor transmits.
+    type: object
+    required: [freq_hz]
+    additionalProperties: false
+    properties:
+      freq_hz:
+        type: integer
+      psdu_hex:
+        type: string
+        pattern: ^([0-9a-f]{2})+$
+      payload_hex:
+        type: string
+        pattern: ^([0-9a-f]{2})+$
+      preamble_bytes:
+        description: gfsk_raw preamble length; the frame's preamble is measured within ±1 byte of it
+          (README.md §11, F3).
+        type: integer
+        minimum: 1
+      sync_hex:
+        description: gfsk_raw sync word, as sent.
+        type: string
+        pattern: ^([0-9a-f]{2})+$

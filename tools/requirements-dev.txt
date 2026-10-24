@@ -1,0 +1,20 @@
+# Python dependencies of the repository's checks and of the release build, pinned so every checkout
+# checks and builds the package with the same code. The package's own runtime dependencies are in
+# pyproject.toml; they are repeated here so the checks run from a checkout without installing it.
+# kaitaistruct must match the Kaitai Struct compiler version (0.11, the Java release).
+kaitaistruct==0.11
+jsonschema==4.26.0
+PyYAML==6.0.3
+pyserial==3.5
+# The release build (tools/release.py) and the site (docs/build_site.py).
+hatchling==1.27.0
+Markdown==3.9
+# Transitive dependencies, pinned so the venv is the same everywhere.
+attrs==26.1.0
+jsonschema-specifications==2025.9.1
+packaging==26.3
+pathspec==1.1.1
+pluggy==1.7.0
+referencing==0.37.0
+rpds-py==2026.9.1
+trove-classifiers==2026.9.21.13
