@@ -125,6 +125,57 @@ class Boot(unittest.TestCase):
             benchkit.radio_of(ready)
 
 
+class Version(unittest.TestCase):
+    def _ready(self, major: int, minor: int) -> conformance.Message:
+        return conformance.Message("ready", 0, {"proto_major": major, "proto_minor": minor}, 0.0)
+
+    def test_the_package_accepts_its_own_version_and_refuses_others_naming_both(self):
+        benchkit.check_version(self._ready(bridle.PROTO_MAJOR, bridle.PROTO_MINOR))
+        for theirs in ((bridle.PROTO_MAJOR, bridle.PROTO_MINOR + 1), (bridle.PROTO_MAJOR + 1, 0)):
+            with self.subTest(theirs), self.assertRaisesRegex(
+                    benchkit.BenchError, rf"speaks protocol {theirs[0]}\.{theirs[1]}, this tool {bridle.PROTO_VERSION}"):
+                benchkit.check_version(self._ready(*theirs))
+
+    def test_boot_refuses_a_co_processor_of_another_version(self):
+        class Other(fake_world.FakeCoproc):
+            def emit(self, msg, fields):
+                if msg == "ready":
+                    fields = {**fields, "proto_minor": bridle.PROTO_MINOR + 1}
+                super().emit(msg, fields)
+        world = fake_world.World()
+        world.dut = Other(world, "device", epoch_us=0)
+        with self.assertRaisesRegex(benchkit.BenchError, "this tool"):
+            benchkit.boot_ready(conformance.Peer(world.dut))
+
+
+class KeepAlive(unittest.TestCase):
+    """A long listen sends a command before the 30 s that would let another host take the board (spec §2.1, §7)."""
+
+    def _peer(self) -> tuple[conformance.Peer, fake_world.World]:
+        world = fake_world.World()
+        peer = conformance.Peer(world.dut)
+        benchkit.boot_ready(peer)
+        return peer, world
+
+    def test_nothing_is_sent_while_commands_are_recent(self):
+        peer, _ = self._peer()
+        self.assertFalse(benchkit.keep_alive(peer))
+
+    def test_a_get_stats_goes_out_once_the_interval_has_passed_and_then_not_again(self):
+        peer, world = self._peer()
+        peer.last_command_at -= benchkit.KEEP_ALIVE_S + 1
+        self.assertTrue(benchkit.keep_alive(peer))
+        self.assertFalse(benchkit.keep_alive(peer))
+        self.assertEqual(world.dut.received[-1][0], "get_stats")
+
+    def test_the_interval_stays_inside_the_limit_of_the_spec(self):
+        self.assertLess(benchkit.KEEP_ALIVE_S, 30.0)
+
+    def test_a_peer_that_never_sent_anything_sends_one(self):
+        world = fake_world.World()
+        self.assertTrue(benchkit.keep_alive(conformance.Peer(world.dut)))
+
+
 class SetUp(unittest.TestCase):
     def test_the_radio_gets_the_io_profile_with_the_sfd_asked_for_and_listens(self):
         world = fake_world.World()

@@ -51,6 +51,23 @@ PROTO_VERSION = str(KSY["meta"]["-protocol-version"])
 PROTO_MAJOR, PROTO_MINOR = (int(part) for part in PROTO_VERSION.split("."))
 
 
+def version_accepted(host: tuple[int, int], coproc: tuple[int, int]) -> bool:
+    """True when a host speaking protocol `host` ("major", "minor") accepts a co-processor that reports `coproc`
+    in its `ready` (README.md §10.2). While the major version is 0 both numbers must be equal; from 1 on the
+    majors must be equal and any minor, older or newer, is accepted. Pure: the versions are passed in, so the
+    1.x rule is testable before a 1.0 exists."""
+    if host[0] != coproc[0]:
+        return False
+    return host[1] == coproc[1] if host[0] == 0 else True
+
+
+def coproc_supports(coproc: tuple[int, int], since: tuple[int, int]) -> bool:
+    """True when a co-processor reporting `coproc` defines what was added in `since` (a `-since` of the .ksy,
+    README.md §10.2): the same major and a minor that is not older. A host asks this before it sends a param or a
+    message that has a `-since`."""
+    return coproc[0] == since[0] and coproc[1] >= since[1]
+
+
 def _enum_entries(name: str) -> dict[int, dict]:
     """{value: {"id": ..., "doc": ..., "-key": ...}} for one .ksy enum, short and long form alike."""
     return {int(k): (v if isinstance(v, dict) else {"id": v}) for k, v in KSY["enums"][name].items()}

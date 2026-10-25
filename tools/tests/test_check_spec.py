@@ -95,6 +95,64 @@ class Versioning(unittest.TestCase):
         self.assertEqual(self._errors_with_release_version(f"{bridle.PROTO_VERSION}.7"), [])
 
 
+class Migration(unittest.TestCase):
+    """Every protocol release ships its migration step, or declares that none is possible (README.md §10.5)."""
+
+    def _errors(self, meta: dict | None = None, steps: dict | None = None) -> list[str]:
+        from bridle import migrate
+
+        ksy = copy.deepcopy(bridle.KSY)
+        ksy["meta"].update(meta or {})
+        for key in [k for k, v in (meta or {}).items() if v is None]:
+            del ksy["meta"][key]
+        errors: list[str] = []
+        with mock.patch.object(bridle, "KSY", ksy), mock.patch.object(migrate, "STEPS", steps or migrate.STEPS):
+            check_spec.check_migration(errors)
+        return errors
+
+    def _fn(self, recording):
+        pass
+
+    def test_the_package_passes(self):
+        self.assertEqual(self._errors(), [])
+
+    def test_neither_key_is_caught(self):
+        self.assertTrue(any("exactly one" in e for e in self._errors({"-migration-from": None})))
+
+    def test_both_keys_are_caught(self):
+        self.assertTrue(any("exactly one" in e for e in self._errors({"-migration": "none"})))
+
+    def test_a_declared_step_that_is_not_registered_is_caught(self):
+        errors = self._errors({"-migration-from": "0.4"})
+        self.assertTrue(any("needs exactly the step 0.4->" in e for e in errors), errors)
+
+    def test_a_registered_step_the_meta_does_not_name_is_caught(self):
+        version = bridle.PROTO_VERSION
+        steps = {("0.4", version): self._fn, ("0.5", version): self._fn}
+        self.assertTrue(any("needs exactly the step" in e for e in self._errors(steps=steps)))
+
+    def test_none_needs_a_reason_and_no_step(self):
+        meta = {"-migration-from": None, "-migration": "none"}
+        errors = self._errors(meta)
+        self.assertTrue(any("-migration-reason" in e for e in errors), errors)
+        self.assertTrue(any("registers a step" in e for e in errors), errors)
+        steps = {("0.1", "0.2"): self._fn}
+        self.assertEqual(self._errors({**meta, "-migration-reason": "the layout of 0.5 cannot be mapped"}, steps), [])
+
+    def test_a_step_that_goes_backwards_or_past_the_protocol_is_caught(self):
+        version = bridle.PROTO_VERSION
+        major, minor = version.split(".")
+        for pair in ((version, f"{major}.{int(minor) - 1}"), ("0.1", f"{major}.{int(minor) + 1}")):
+            steps = {(f"{major}.{int(minor) - 1}", version): self._fn, pair: self._fn}
+            self.assertTrue(any("must go forward" in e for e in self._errors(steps=steps)), pair)
+
+    def test_a_rule_newer_than_the_protocol_is_caught(self):
+        from bridle import session
+
+        with mock.patch.dict(session.RULE_SINCE, {"heartbeat": "9.9"}):
+            self.assertTrue(any("heartbeat is since 9.9" in e for e in self._errors()))
+
+
 class ConformanceList(unittest.TestCase):
     def _errors(self, data: dict) -> list[str]:
         errors: list[str] = []

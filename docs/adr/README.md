@@ -9,3 +9,5 @@ latest release.
 - [0003: A profile states what every radio of it does](0003-a-profile-states-what-every-radio-of-it-does.md)
 - [0004: The .ksy is the single source](0004-the-ksy-is-the-single-source.md)
 - [0005: The specification is released from its own repository](0005-the-specification-is-released-from-its-own-repository.md)
+- [0006: A host link claim expires](0006-a-host-link-claim-expires.md)
+- [0007: Recordings are migrated, not re-recorded](0007-recordings-are-migrated-not-re-recorded.md)

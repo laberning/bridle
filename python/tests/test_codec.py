@@ -54,5 +54,30 @@ class DecodeRejects(unittest.TestCase):
         self.assertEqual(fields, {})
 
 
+class VersionRule(unittest.TestCase):
+    """The host's rule of README.md §10.2, with the versions passed in."""
+
+    def test_while_the_major_is_0_both_numbers_must_match(self):
+        self.assertTrue(bridle.version_accepted((0, 6), (0, 6)))
+        for theirs in ((0, 5), (0, 7), (1, 6)):
+            self.assertFalse(bridle.version_accepted((0, 6), theirs), theirs)
+
+    def test_from_1_0_any_minor_of_the_same_major_is_accepted(self):
+        for theirs in ((1, 0), (1, 2), (1, 3), (1, 99)):
+            self.assertTrue(bridle.version_accepted((1, 2), theirs), theirs)
+        for theirs in ((2, 0), (0, 2), (0, 9)):
+            self.assertFalse(bridle.version_accepted((1, 2), theirs), theirs)
+
+    def test_this_package_accepts_its_own_version(self):
+        self.assertTrue(bridle.version_accepted((bridle.PROTO_MAJOR, bridle.PROTO_MINOR),
+                                                (bridle.PROTO_MAJOR, bridle.PROTO_MINOR)))
+
+    def test_supports_asks_for_the_minor_that_defined_it(self):
+        self.assertTrue(bridle.coproc_supports((1, 3), (1, 3)))
+        self.assertTrue(bridle.coproc_supports((1, 4), (1, 3)))
+        self.assertFalse(bridle.coproc_supports((1, 2), (1, 3)))
+        self.assertFalse(bridle.coproc_supports((2, 9), (1, 3)))
+
+
 if __name__ == "__main__":
     unittest.main()

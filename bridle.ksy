@@ -5,7 +5,8 @@ meta:
   endian: le
   bit-endian: le
   ks-version: '0.11'
-  -protocol-version: '0.5'
+  -protocol-version: '0.6'
+  -migration-from: '0.5'
   -ranges:
     command: [0x01, 0x7f]
     reply: [0x80, 0xbf]
@@ -735,7 +736,7 @@ enums:
     0x05:
       id: reset_cause
       -required: "always"
-      doc: "u8: 0 power-on, 1 pin, 2 watchdog, 3 soft, 4 brown-out"
+      doc: "u8: 0 power-on, 1 pin, 2 watchdog, 3 soft, 4 brown-out, 5 link takeover"
   phy_profile:
     0:
       id: ieee802154_oqpsk_250k
@@ -834,6 +835,7 @@ enums:
     2: watchdog
     3: soft
     4: brown_out
+    5: link_takeover
   log_level:
     1: error
     2: warn

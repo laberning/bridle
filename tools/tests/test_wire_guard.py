@@ -30,6 +30,10 @@ class WireGuard(unittest.TestCase):
         self.repo = Path(self._tmp.name)
         for name in wire_guard.INPUTS:
             shutil.copy(ROOT / name, self.repo / name)
+        # The tag is the tree's own protocol version, so these tests hold for every release.
+        self.version = str(yaml.safe_load((ROOT / "bridle.ksy").read_text())["meta"]["-protocol-version"])
+        major, minor = self.version.split(".")
+        self.next_version = f"{major}.{int(minor) + 1}"
         git(self.repo, "init", "-q", "-b", "main")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "release")
@@ -38,7 +42,7 @@ class WireGuard(unittest.TestCase):
         self._tmp.cleanup()
 
     def tag(self):
-        git(self.repo, "tag", "-a", "bridle-v0.5.0", "-m", "Bridle 0.5.0")
+        git(self.repo, "tag", "-a", f"bridle-v{self.version}.0", "-m", f"Bridle {self.version}.0")
 
     def run_guard(self) -> tuple[int, str]:
         out = io.StringIO()
@@ -166,7 +170,7 @@ class WireGuard(unittest.TestCase):
         self.tag()
 
         def change(data):
-            data["meta"]["-protocol-version"] = "0.6"
+            data["meta"]["-protocol-version"] = self.next_version
             data["enums"]["error_code"][99] = {"id": "added_with_the_bump", "doc": "x"}
 
         self.edit("bridle.ksy", change)
@@ -261,14 +265,14 @@ class WireGuard(unittest.TestCase):
     # === unreadable inputs ===
 
     def test_inputs_the_generators_cannot_read_fail_with_that_message(self):
-        (self.repo / "bridle.ksy").write_text("meta: {-protocol-version: '0.5'}\nenums: not-a-mapping\n")
+        (self.repo / "bridle.ksy").write_text(f"meta: {{-protocol-version: '{self.version}'}}\nenums: not-a-mapping\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "broken")
         self.tag()
         shutil.copy(ROOT / "bridle.ksy", self.repo / "bridle.ksy")
         code, out = self.run_guard()
         self.assertEqual(code, 1, out)
-        self.assertIn("cannot read the inputs of bridle-v0.5.0", out)
+        self.assertIn(f"cannot read the inputs of bridle-v{self.version}.0", out)
 
 
 if __name__ == "__main__":

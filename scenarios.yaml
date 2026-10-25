@@ -3,7 +3,7 @@
 # and the .ksy. Each scenario is a timeline on one clock (µs): what the host sends, what peers put
 # on the air, and exactly which events and transmissions a conforming co-processor produces.
 ---
-protocol: '0.5'
+protocol: '0.6'
 scenarios:
   - name: boot_handshake
     covers:

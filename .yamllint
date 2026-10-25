@@ -1,7 +1,14 @@
 ---
 extends: default
 
-ignore-from-file: .gitignore
+ignore: |
+  __pycache__/
+  *.pyc
+  build/
+  dist/
+  *.egg-info/
+  # Session recordings as `bridle-session` writes them (PyYAML's own indentation).
+  python/tests/migrate/
 
 rules:
   document-start: disable

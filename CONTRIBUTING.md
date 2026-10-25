@@ -33,7 +33,11 @@ check catches it.
 In this order, because a tag whose release job fails is used up (a tag never moves):
 
 1. Set the release version in `pyproject.toml` (`major.minor.patch`); for a new protocol version also set
-   `-protocol-version` in `bridle.ksy` and `protocol` in `scenarios.yaml`, then `make gen`.
+   `-protocol-version` in `bridle.ksy` and `protocol` in `scenarios.yaml`, then `make gen`. A new protocol version
+   also ships the step that migrates session recordings into it: register it in `python/bridle/migrate.py` and name
+   its origin in the `.ksy` meta (`-migration-from`), or declare there (`-migration: none` with a
+   `-migration-reason`) that none is possible; `make check` fails otherwise. A linter rule added in the version
+   carries its `Since` in `python/bridle/session.py`.
 2. `make release`, then copy `dist/SHA256SUMS` to `release/SHA256SUMS`.
 3. Commit.
 4. `make check` and `make release-check`.

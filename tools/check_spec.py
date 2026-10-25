@@ -26,6 +26,10 @@ Proves that the three machine-readable parts agree with each other:
    once (the ``.ksy`` meta) and the scenarios agree with it, and the release version of ``pyproject.toml``
    (major.minor.patch) starts with it; a development version
    (0.y) carries no ``-since``/``-deprecated`` markers, and no ``-since`` is newer than the protocol.
+8. Recordings across versions (README.md §10.5, §12.1): the ``.ksy`` meta either names the version a migration
+   step comes from (``-migration-from``) and ``python/bridle/migrate.py`` registers exactly that step into the
+   current version, or says ``-migration: none`` with a ``-migration-reason`` and no step into it exists; no
+   linter rule is newer than the protocol.
 
 Usage:
     check_spec.py                    generates the Python parser with ``kaitai-struct-compiler``
@@ -228,6 +232,8 @@ def check_versioning(errors: list[str]) -> None:
         errors.append(f"pyproject.toml version {package_version} must start with the protocol version {version} "
                       "(the patch number is free)")
 
+    check_migration(errors)
+
     markers = [f"{where}.{e['id']}" for where, entries in _all_entries() for e in entries
                if "-since" in e or "-deprecated" in e]
     if bridle.PROTO_MAJOR == 0 and markers:
@@ -237,6 +243,38 @@ def check_versioning(errors: list[str]) -> None:
             since = e.get("-since")
             if since is not None and tuple(map(int, str(since).split("."))) > (bridle.PROTO_MAJOR, bridle.PROTO_MINOR):
                 errors.append(f"{where}.{e['id']}: -since {since} is newer than the protocol ({version})")
+
+
+def check_migration(errors: list[str]) -> None:
+    """Every protocol release ships the step into it, or declares that none is possible (README.md §10.5)."""
+    from bridle import migrate, session
+
+    meta, version = bridle.KSY["meta"], bridle.PROTO_VERSION
+    frm, none, reason = meta.get("-migration-from"), meta.get("-migration"), meta.get("-migration-reason")
+    steps_in = sorted(pair for pair in migrate.STEPS if pair[1] == version)
+    if (frm is None) == (none is None):
+        errors.append("meta: give exactly one of -migration-from (the version the migration step into this "
+                      "version comes from) and -migration: none (with -migration-reason)")
+    elif frm is not None:
+        if steps_in != [(str(frm), version)]:
+            errors.append(f"meta: -migration-from {frm} needs exactly the step {frm}->{version} in migrate.py, "
+                          f"which registers {[f'{a}->{b}' for a, b in steps_in] or 'none'} into {version}")
+    else:
+        if none != "none":
+            errors.append(f"meta: -migration must be 'none', not {none!r}")
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append("meta: -migration: none needs a -migration-reason")
+        if steps_in:
+            errors.append(f"meta: -migration: none, but migrate.py registers a step into {version}")
+    for a, b in migrate.STEPS:
+        if not (migrate.VERSION_RE.match(a) and migrate.VERSION_RE.match(b)):
+            errors.append(f"migrate.py: step {a}->{b} is not major.minor")
+        elif session.version_tuple(a) >= session.version_tuple(b) or \
+                session.version_tuple(b) > (bridle.PROTO_MAJOR, bridle.PROTO_MINOR):
+            errors.append(f"migrate.py: step {a}->{b} must go forward and stop at or before {version}")
+    for rule, since in session.RULE_SINCE.items():
+        if session.version_tuple(since) > (bridle.PROTO_MAJOR, bridle.PROTO_MINOR):
+            errors.append(f"session.py: rule {rule} is since {since}, newer than the protocol ({version})")
 
 
 # `ready` carries one radio descriptor per radio; the size bound below is checked for a board with this many

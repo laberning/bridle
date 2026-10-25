@@ -20,6 +20,7 @@ from . import conformance
 BOOT_TIMEOUT_S = 20.0  # a USB co-processor that resets re-enumerates first: seconds, and more under WSL2's usbipd
 TRACE_PART_HEX = 256  # spec §12.1: a message longer than 128 bytes is split into parts of this many hex digits
 DEFAULT_BAUD = 1_000_000
+KEEP_ALIVE_S = 25.0  # a command at least this often keeps the host link (spec §2.1, §7: the limit is 30 s)
 
 
 class BenchError(Exception):
@@ -90,10 +91,34 @@ def describe_ready(ready: conformance.Message) -> str:
             f"protocol {ready.fields['proto_major']}.{ready.fields['proto_minor']}, reset cause {info.get('reset_cause')}")
 
 
+def check_version(ready: conformance.Message) -> None:
+    """Raise BenchError naming both versions when the host rule of spec §10.2 does not accept the `ready`."""
+    theirs = (ready.fields["proto_major"], ready.fields["proto_minor"])
+    if not bridle.version_accepted((bridle.PROTO_MAJOR, bridle.PROTO_MINOR), theirs):
+        raise BenchError(f"the co-processor speaks protocol {theirs[0]}.{theirs[1]}, this tool {bridle.PROTO_VERSION}: "
+                         "use the tool of the co-processor's release, or update the firmware")
+
+
+def keep_alive(peer: conformance.Peer) -> bool:
+    """Call it from a long wait (a listen loop): sends `get_stats` when no command has gone out for KEEP_ALIVE_S,
+    so the co-processor's host link is not taken over by another host (spec §2.1, §7). True when it sent one; the
+    `stats` reply arrives like any other message."""
+    now = peer.clock()
+    if peer.last_command_at is not None and now - peer.last_command_at < KEEP_ALIVE_S:
+        return False
+    peer.send("get_stats", {"reset_after_read": False})
+    return True
+
+
 def boot_ready(peer: conformance.Peer, reset: bool = True, timeout_s: float = BOOT_TIMEOUT_S) -> conformance.Message:
     """Reset the co-processor (or, without `reset`, only ask it `hello`) and return the `ready` it answers
     with. Raises BenchError when none arrives, or when the one that arrives is not the reset's."""
     peer.drain()
+    if reset:
+        try:
+            conformance.claim_link(peer)  # only a `hello` takes a co-processor another tool has let go of (spec §2.1)
+        except conformance.LinkInUse as in_use:
+            raise BenchError(str(in_use)) from None
     peer.send("soft_reset" if reset else "hello", {})
     try:
         ready = (conformance.wait_boot_ready(peer, timeout_s) if reset
@@ -102,6 +127,7 @@ def boot_ready(peer: conformance.Peer, reset: bool = True, timeout_s: float = BO
         raise BenchError(str(failed)) from None
     if ready is None:
         raise BenchError(f"no ready within {timeout_s:.0f} s of the {'reset' if reset else 'hello'}")
+    check_version(ready)
     return ready
 
 

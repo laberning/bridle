@@ -83,10 +83,19 @@ class Link:
     settle_s = 0.05  # how long Peer.drain waits for stragglers; a lockstep link has none
     held = False     # the host is not reading (hold())
     can_reopen = False  # reopen() works: a port that went deaf can be opened again
+    can_close_port = False  # close_port()/open_port() work: the host can drop DTR and raise it again (spec §2.1)
     port_losses = 0     # how often the port went away on its own (a USB co-processor that resets re-enumerates)
 
     def reopen(self) -> None:
         """Close and open the link again (only where can_reopen)."""
+        raise NotImplementedError
+
+    def close_port(self) -> None:
+        """The host closes the port, as a PC tool does when it exits (only where can_close_port)."""
+        raise NotImplementedError
+
+    def open_port(self) -> None:
+        """The host opens the port again (only where can_close_port)."""
         raise NotImplementedError
 
     def write(self, data: bytes) -> None:
@@ -130,10 +139,12 @@ class SerialLink(Link):
     RESUME_PAUSE_S = 0.5  # after DTR is raised again by hold(False): a co-processor may wait up to 300 ms before it writes
     can_reopen = True
 
-    def __init__(self, port: str, baud: int, reconnect_s: float = 30.0):
+    def __init__(self, port: str, baud: int, reconnect_s: float = 30.0, usb: bool = True):
+        """`usb`: the co-processor's side of the port is its USB binding, not a UART behind an adapter."""
         import serial  # only --port needs pyserial
         self._serial = serial
-        self.name, self.baud, self.reconnect_s = port, baud, reconnect_s
+        self.name, self.baud, self.reconnect_s, self.usb = port, baud, reconnect_s, usb
+        self.closed_by_host = False  # close_port() was called and open_port() not yet
         self.port = serial.Serial(port, baud, timeout=0)
 
     def _reconnect(self) -> None:
@@ -166,6 +177,8 @@ class SerialLink(Link):
         self._reconnect()
 
     def write(self, data: bytes) -> None:
+        if self.closed_by_host:
+            raise RuntimeError(f"{self.name} is closed (close_port()); open_port() first")
         try:
             self.port.write(data)
         except (self._serial.SerialException, OSError):
@@ -175,6 +188,9 @@ class SerialLink(Link):
 
     def read(self, timeout_s: float) -> bytes:
         deadline = time.monotonic() + timeout_s
+        if self.closed_by_host:  # a closed port is not reopened behind the caller's back
+            time.sleep(max(timeout_s, 0))
+            return b""
         while True:
             try:
                 data = self.port.read(4096)
@@ -188,11 +204,13 @@ class SerialLink(Link):
 
     def hold(self, on: bool) -> None:
         """The host stops (or resumes) draining the link. Not reading is not enough for a real port: the
-        operating system goes on taking what the co-processor writes. DTR low is what tells a USB
-        co-processor that nobody listens, so its output queues up (checks C10, C16); a UART has no such
-        line, and the checks that need it cannot run on one."""
+        operating system goes on taking what the co-processor writes. DTR low with RTS high is what tells a USB
+        co-processor that nobody listens, so its output queues up (checks C10, C16); both low would be a close,
+        which releases the host link (spec §2.1). A UART has no such lines, and the checks that need them cannot run
+        on one."""
         super().hold(on)
         try:
+            self.port.rts = True
             self.port.dtr = not on
         except (self._serial.SerialException, OSError):
             return
@@ -201,6 +219,18 @@ class SerialLink(Link):
 
     def close(self) -> None:
         self.port.close()
+
+    def close_port(self) -> None:
+        self.port.close()  # DTR and RTS drop with the close
+        self.closed_by_host = True
+
+    def open_port(self) -> None:
+        self.port = self._serial.Serial(self.name, self.baud, timeout=0)
+        self.closed_by_host = False
+
+    @property
+    def can_close_port(self) -> bool:  # only a close of the co-processor's USB port is a signal it sees
+        return self.usb
 
 
 class ProcessLink(Link):
@@ -250,6 +280,16 @@ class SimLink(Link):
     def hold(self, on: bool) -> None:
         self.sim.hold(self.index, on)
 
+    @property
+    def can_close_port(self) -> bool:
+        return self.index == 1  # the simulator's link 1 is USB-like (README.md §11.1)
+
+    def close_port(self) -> None:
+        self.sim.link_close(self.index)
+
+    def open_port(self) -> None:
+        self.sim.link_open(self.index)
+
 
 @dataclass
 class Message:
@@ -272,6 +312,7 @@ class Peer:
         self.recording: list[dict] = []
         self.next_seq = 1
         self.bad_frames = 0
+        self.last_command_at: float | None = None  # the link's clock when the last command went out (README.md §7)
 
     def _record(self, direction: str, decoded: bytes, msg: str | int, seq: int, fields: dict, at: float) -> None:
         if isinstance(msg, str):
@@ -283,7 +324,8 @@ class Peer:
         if seq is None:
             seq, self.next_seq = self.next_seq, self.next_seq % 255 + 1
         decoded, wire = bridle.frame(bridle.MSG_TYPE[msg], seq, bridle.encode_body(msg, fields))
-        self._record("host_to_coproc", decoded, msg, seq, fields, self.clock())
+        self.last_command_at = self.clock()
+        self._record("host_to_coproc", decoded, msg, seq, fields, self.last_command_at)
         self.link.write(wire)
         return seq
 
@@ -376,6 +418,17 @@ def _reset_cause(ready: Message) -> str | None:
     return next((item["value"] for item in ready.fields["info"] if item["id"] == "reset_cause"), None)
 
 
+def claim_link(peer: Peer) -> None:
+    """Say `hello` before any other command on a port just opened, as spec §2.1 asks of a host: after a USB host
+    closed its port, or after the host link fell silent for 60 s, only a `hello` takes the co-processor, and a
+    `soft_reset` sent first would be refused. Raises LinkInUse when another link holds it. No answer at all is left
+    to the caller: a port that is deaf after opening is reopened by wait_boot_ready()."""
+    reply, errors = peer.request("hello", {}, "ready")
+    if reply is None and [e.fields["code"] for e in errors] == ["link_in_use"]:
+        raise LinkInUse("the co-processor is in use on another link (error link_in_use): it is freed when that "
+                        "link's USB port closes, when that link sends no command for 60 s, or by a reset")
+
+
 def wait_boot_ready(peer: Peer, timeout_s: float, accepted_causes: tuple[str, ...] = (RESET_CAUSE_SOFT,)):
     """The boot `ready` of a co-processor that was just sent `soft_reset`, waiting at most `timeout_s`.
 
@@ -429,6 +482,10 @@ def _link_answers(peer: Peer) -> bool:
 
 class CheckFailed(Exception):
     pass
+
+
+class LinkInUse(CheckFailed):
+    """The co-processor answers `hello` with error(link_in_use): another link holds it (spec §2.1)."""
 
 
 class Skip(Exception):
@@ -682,6 +739,10 @@ class RefRadioAirDriver(air.AirDriver):
         """Boot the reference radio and set it up: 802.15.4, the I/O SFD, every frame reported, receiving
         on channel 20. Raises AirLimit when it cannot do what the driver needs."""
         self.ref.drain()
+        try:
+            claim_link(self.ref)
+        except LinkInUse as in_use:
+            raise AirLimit(f"the reference radio: {in_use}") from None
         self.ref.send("soft_reset", {})
         boot = wait_boot_ready(self.ref, BOOT_TIMEOUT_S)
         try:
@@ -978,6 +1039,16 @@ class PumpedLink(Link):
 
     def reopen(self) -> None:
         self.inner.reopen()
+
+    @property
+    def can_close_port(self) -> bool:
+        return self.inner.can_close_port
+
+    def close_port(self) -> None:
+        self.inner.close_port()
+
+    def open_port(self) -> None:
+        self.inner.open_port()
 
     def close(self) -> None:
         self.inner.close()
@@ -1633,10 +1704,97 @@ def _link_in_use(bench: Bench, host: Peer, other: Peer, radio: Radio154) -> None
     _require(not other.take(), "events arrived on the link that is not the host link")
 
 
+CLAIM_EXPIRY_S = 60  # README.md §2.1: a host link expires after 60 s without a valid command
+RELEASE_SETTLE_US = 50_000  # what a close may still take to stop a transmission, plus the links' latency
+FIRST_HALF_S = CLAIM_EXPIRY_S // 2  # silence after which a `hello` on the other link must still be refused
+
+
+def _expect_link_in_use(peer: Peer, msg: str, what: str) -> None:
+    """`msg` on `peer` is answered error(link_in_use) and nothing else."""
+    reply, errors = peer.request(msg, {} if msg == "hello" else {"reset_after_read": False},
+                                 "ready" if msg == "hello" else "stats")
+    _require(reply is None and [e.fields["code"] for e in errors] == ["link_in_use"],
+             f"{what}: answered {[e.fields for e in errors] or 'with its reply'}, not error(link_in_use)")
+
+
+def _take_over(bench: Bench, taker: Peer, old: Peer | None, radio: Radio154) -> None:
+    """`taker` says `hello` to a released or expired claim: the `ready` reports `reset_cause` link_takeover with event
+    counter 0, the radio is unconfigured, and `old` (unless its port is closed) gets link_in_use."""
+    bench.drain()
+    taker.take()
+    seq = taker.send("hello", {})
+    got = taker.wait_for(ANSWER_TIMEOUT_S, lambda m: m.name == "ready" and m.fields["cmd_seq"] == seq)
+    _require(got is not None, "`hello` on a released or expired claim was not answered with a `ready`")
+    _require(_reset_cause(got) == "link_takeover",
+             f"the `ready` of a takeover says reset_cause {_reset_cause(got)}, not link_takeover")
+    _require(got.seq == 0, f"the `ready` of a takeover carries event counter {got.seq}, not 0")
+    ack, errors = taker.request("rx_on", {"radio": radio.index, "freq_hz": CH20, "force": False}, "ack")
+    _require(ack is None and [e.fields["code"] for e in errors] == ["not_configured"],
+             "after a takeover the radio is still configured: `rx_on` before `set_params` was "
+             f"{'acked' if ack else [e.fields for e in errors]}, not error(not_configured)")
+    if old is not None:
+        _expect_link_in_use(old, "get_stats", "the previous host link after a takeover")
+
+
+def _reset_then_speak(bench: Bench, resetter: Peer, speaker: Peer) -> None:
+    """`resetter` (the current host link) resets the co-processor, and `speaker` speaks first, so it is the host link."""
+    resetter.send("soft_reset", {})
+    bench.drain()
+    for peer in (bench.peer, bench.peer2):
+        peer.take()
+    reply, _ = speaker.request("hello", {}, "ready", BOOT_TIMEOUT_S)
+    _require(reply is not None, "the link that speaks first after a reset is not accepted")
+
+
+def _usb_close_releases(bench: Bench, usb: Peer, uart: Peer, host: Peer, radio: Radio154) -> None:
+    """The host on `usb` closes its port: a transmission in progress stops at once, the claim is released, only a
+    `hello` takes it, and the port reopened afterwards is an ordinary other link. `host` is the host link before;
+    `uart` is the host link after."""
+    _reset_then_speak(bench, host, usb)
+    _configure_154(bench, usb, radio, ())
+    strobe = radio.caps.get("strobe")
+    if strobe:  # a transmission that lasts, so that its stopping can be seen on the air
+        tx = _vector("tx_io_wake_strobe")
+        since = bench.air.now_us()
+        usb.send("tx", {"radio": radio.index, "freq_hz": CH20, "then_rx": False,
+                        **{k: v for k, v in tx.items() if k not in ("radio", "freq_hz")}})
+        bench.air.sleep_us(100_000)
+    usb.link.close_port()
+    bench.air.sleep_us(RELEASE_SETTLE_US)
+    if strobe:
+        sent = len(bench.air.transmissions(since))
+        _require(sent < tx["strobe"]["count"] + 1, "the strobe was over before the port was closed: nothing was shown")
+        bench.air.sleep_us(300_000)
+        _require(len(bench.air.transmissions(since)) == sent,
+                 "the co-processor went on transmitting after the host closed the USB port")
+    _expect_link_in_use(uart, "get_stats", "after the USB port closed, a command other than `hello`")
+    _take_over(bench, uart, None, radio)
+    usb.link.open_port()  # a PC tool opens the port again: an ordinary other link now
+    usb.drain()
+    _expect_link_in_use(usb, "get_stats", "the reopened USB port")
+
+
+def _expiry_takeover(bench: Bench, host: Peer, other: Peer, radio: Radio154) -> None:
+    """`host` falls silent: for 60 s nothing on `other` takes the claim, and it keeps working; after 60 more `hello`
+    on `other` takes it."""
+    _reset_then_speak(bench, host, host)
+    _configure_154(bench, host, radio, ())
+    bench.air.sleep_us(FIRST_HALF_S * 1e6)
+    _expect_link_in_use(other, "hello", f"`hello` after {FIRST_HALF_S} s of silence, before the claim expired")
+    bench.air.sleep_us((CLAIM_EXPIRY_S - FIRST_HALF_S + 1) * 1e6)
+    _expect_link_in_use(other, "get_stats", f"a command other than `hello` after {CLAIM_EXPIRY_S} s of silence")
+    still, _ = host.request("get_stats", {"reset_after_read": False}, "stats")
+    _require(still is not None, f"a host link silent for more than {CLAIM_EXPIRY_S} s stopped working although "
+                                "no other link had said `hello`")
+    bench.air.sleep_us((CLAIM_EXPIRY_S + 1) * 1e6)
+    _take_over(bench, other, host, radio)
+
+
 def check_c14(bench: Bench) -> str:
-    """USB CDC-ACM binding: the first link with a valid command is the host link until the next
-    reset; a command on the other is answered error(link_in_use) and no events go there. Both ways
-    round."""
+    """USB CDC-ACM binding and host link: the first link with a valid command is the host link until the next
+    reset; a command on the other is answered error(link_in_use) and no events go there, both ways round. Closing the
+    USB port releases the claim and stops the radios; a host link silent for 60 s keeps working until another link
+    says `hello`, which takes it over (radios unconfigured, reset_cause link_takeover, counter 0)."""
     if bench.peer2 is None:
         raise Skip("needs the co-processor's second link (the simulator's second link)")
     first, second = bench.peer, bench.peer2
@@ -1654,7 +1812,15 @@ def check_c14(bench: Bench) -> str:
     wait_boot_ready(first, BOOT_TIMEOUT_S)  # a USB port that reset is gone for seconds and may be deaf when it returns
     reply, _ = first.request("hello", {}, "ready", BOOT_TIMEOUT_S)
     _require(reply is not None, "the first link is not accepted after the binding was released")
-    return "the first link with a command is the host link, whichever link that is"
+    note = "the first link with a command is the host link, whichever link that is"
+    usb = second if second.link.can_close_port else first if first.link.can_close_port else None
+    if usb is None:
+        return note
+    uart = first if usb is second else second
+    _usb_close_releases(bench, usb, uart, first, radio)  # `first` is the host link now; `uart` is after this
+    _expiry_takeover(bench, uart, usb, radio)  # `usb` is the host link after this
+    _reset_then_speak(bench, usb, first)  # leave the binding as later checks expect it: the first link speaks first
+    return f"{note}; a closed USB port releases it, {CLAIM_EXPIRY_S} s of silence lets a `hello` on the other link take it"
 
 
 def check_c15(bench: Bench) -> str:
@@ -2320,6 +2486,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--ref-port", help="serial port of the reference radio, a second co-processor (with --port); "
                                            "it needs the development build for check C3")
     parser.add_argument("--port2", help="serial port of the co-processor's second link (with --port): check C14")
+    parser.add_argument("--usb-port", choices=("port", "port2"), default="port",
+                        help="with --port2: which of the two is the co-processor's USB port (the other is its UART "
+                             "behind an adapter); check C14 closes it")
     parser.add_argument("--path-loss-db", type=int, default=RefRadioAirDriver.DEFAULT_PATH_LOSS_DB,
                         help="with --ref-port: the loss between the two radios in dB")
     parser.add_argument("--frame-level-dbm", type=int, default=None,
@@ -2342,7 +2511,7 @@ def main(argv: list[str]) -> int:
         air_driver = air.SimAirDriver(session_)
         link, peer2 = SimLink(session_, 0), Peer(SimLink(session_, 1))
     else:
-        link = (SerialLink(args.port, args.baud) if args.port else ProcessLink(args.exec_argv) if args.exec_argv
+        link = (SerialLink(args.port, args.baud, usb=args.usb_port == "port") if args.port else ProcessLink(args.exec_argv) if args.exec_argv
                 else None)
         if args.ref_port:
             ref_link = SerialLink(args.ref_port, args.baud)
@@ -2357,7 +2526,7 @@ def main(argv: list[str]) -> int:
                 return 2
             link = PumpedLink(link, air_driver)
         if args.port2:
-            peer2 = Peer(SerialLink(args.port2, args.baud))
+            peer2 = Peer(SerialLink(args.port2, args.baud, usb=args.usb_port == "port2"))
     slack_ms = args.slack_ms if args.slack_ms is not None else (0.0 if args.sim_argv else DEFAULT_SLACK_MS)
     try:
         results = run(Peer(link) if link else None, args.checks, args.scenarios, slack_ms / 1000, air_driver,

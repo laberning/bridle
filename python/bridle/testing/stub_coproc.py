@@ -47,6 +47,10 @@ The lockstep form has one bug per air-side check:
 - `overflow-silent` (C10): dropped frames are not counted
 - `scan-no-hold` (C13): the scan hops on after a frame instead of holding
 - `both-links` (C14): both links are accepted as host link
+- `no-release-on-close` (C14): closing the USB port neither releases the claim nor idles the radios
+- `takeover-by-any` (C14): after 60 s of silence any command on the other link takes the claim, not only `hello`
+- `takeover-keeps-radios` (C14): a takeover leaves the radios configured and receiving
+- `no-expiry` (C14): the claim never expires
 - `cca-ignored` (C15): the clear-channel check never finds the channel busy
 - `logs-first` (C16): logs keep their queue slots and `rx` events are dropped instead
 - `param-during-tx` (C17): a radio param is applied while the radio transmits, not answered `busy`
@@ -220,6 +224,7 @@ def sim_ready(cause: str, cmd_seq: int = 0) -> dict:
     return {**SIM_READY, "info": [*info, {"id": "reset_cause", "value": cause}], "cmd_seq": cmd_seq}
 
 
+CLAIM_EXPIRY_US = 60_000_000  # README.md §2.1: a host link expires after 60 s without a valid command
 RAMP_US = 40
 LEAD_US = 60  # a tx with no time given starts this long after its command
 EVENT_KINDS = ("frame_start", "rx", "rx_abort", "log")  # what the queue may drop, in the sense of spec §6
@@ -608,13 +613,25 @@ class SimStub:
     # === Boot and output ===
 
     def boot(self, cause: str) -> None:
-        self.epoch = getattr(self, "epoch", 0) + 1  # a reboot cancels what the previous life scheduled
         self.seq = [0, 0]
         self.host: int | None = None
+        self.cause = cause           # the `reset_cause` every `ready` reports: link_takeover after a takeover
+        self.released = False        # the claim was released by a USB close: only a `hello` takes it
+        self.last_command = 0        # when the host link last sent a valid command (µs)
+        self.dtr = [True, True]      # link 1 is USB-like; link 0 has no DTR (README.md §11.1)
         self.held = [False, False]
+        self.stats = {"rx_ok": 0, "rx_crc_err": 0, "rx_overflow": 0, "tx_ok": 0, "link_err": 0, "log_dropped": 0}
+        self.reset_protocol_state()
+        for link in (0, 1):
+            self.write(link, "ready", sim_ready(cause))
+
+    def reset_protocol_state(self) -> None:
+        """What a boot, a takeover and a USB close share (README.md §2.1): a transmission stopped without `tx_done`,
+        every radio idle and unconfigured, the event queue emptied and `event_mask` back at its boot value. Stats,
+        the host link and the counters are the caller's."""
+        self.epoch = getattr(self, "epoch", 0) + 1  # cancels what the previous life scheduled, a transmission included
         self.queue: list[dict] = []
         self.overflow = 0
-        self.stats = {"rx_ok": 0, "rx_crc_err": 0, "rx_overflow": 0, "tx_ok": 0, "link_err": 0, "log_dropped": 0}
         self.sfd = self.profile_set = None
         self.mask: set[str] = set()
         self.mode, self.freq, self.ready_at = "idle", 0, 0
@@ -627,10 +644,37 @@ class SimStub:
         self.tx_busy = False
         self.power = 8
         self.g.reset()
-        for link in (0, 1):
-            self.write(link, "ready", sim_ready(cause))
+
+    def take_over(self, link: int, seq: int) -> None:
+        """`hello` on `link` takes a released or expired claim: the protocol state restarts without a reboot and
+        the `ready` that answers carries event counter 0 and `reset_cause` link_takeover."""
+        if self.bug != "takeover-keeps-radios":
+            self.reset_protocol_state()
+        self.host, self.released, self.cause, self.last_command = link, False, "link_takeover", self.now
+        self.seq[link] = 0
+        self.reply(link, "ready", sim_ready(self.cause, seq))
+
+    def close_link(self, link: int) -> None:
+        """The host closes the port of `link` (DTR low): only link 1 has a DTR. The claim of a closed host link is
+        released and the radios go idle at once."""
+        if link != 1:
+            raise ValueError("link 0 is UART-like and has no DTR")
+        self.dtr[1] = False
+        if self.host == 1 and self.bug != "no-release-on-close":
+            self.reset_protocol_state()
+            self.host, self.released = None, True
+
+    def open_link(self, link: int) -> None:
+        """The host opens the port of `link` again (DTR high); with no host link chosen yet it gets the boot `ready`."""
+        if link != 1:
+            raise ValueError("link 0 is UART-like and has no DTR")
+        self.dtr[1] = True
+        if self.host is None and not self.released:
+            self.write(1, "ready", sim_ready(self.cause))
 
     def write(self, link: int, msg: str, fields: dict) -> None:
+        if not self.dtr[link]:
+            return  # nobody has the port open
         decoded, _ = bridle.frame(bridle.MSG_TYPE[msg], self.seq[link], bridle.encode_body(msg, fields))
         self.seq[link] = (self.seq[link] + 1) % 256
         self.out.append((link, self.now, decoded))
@@ -704,11 +748,17 @@ class SimStub:
         except ValueError:
             self.reply(link, "error", {"cmd_seq": seq, "code": "bad_length", "detail": 0})
             return
-        if self.host is None or self.bug == "both-links":
-            self.host = link if self.host is None else self.host
-        elif link != self.host:
+        if self.host is None and not self.released:
+            self.host = link  # after a reset the first valid command takes the claim
+        elif self.host is None or (link != self.host and self.bug != "both-links"):
+            expired = self.host is not None and self.now - self.last_command >= CLAIM_EXPIRY_US \
+                and self.bug != "no-expiry"
+            taker = msg == "hello" or self.bug == "takeover-by-any"
+            if (self.host is None or expired) and taker:
+                return self.take_over(link, seq)
             self.reply(link, "error", {"cmd_seq": seq, "code": "link_in_use", "detail": 0})
             return
+        self.last_command = self.now
         self.command(link, msg, seq, fields)
 
     def error(self, link: int, seq: int, code: str, detail: int = 0) -> None:
@@ -750,7 +800,7 @@ class SimStub:
         if msg in ("rx_on", "idle", "rx_scan") and self.tx_busy:
             return self.during_tx(link, msg, seq, f)
         if msg == "hello":
-            self.reply(link, "ready", {**SIM_READY, "cmd_seq": seq})
+            self.reply(link, "ready", sim_ready(self.cause, seq))
         elif msg == "soft_reset":
             self.reply(link, "ack", {"cmd_seq": seq})
             self.boot("soft")
@@ -1078,6 +1128,8 @@ class SimStub:
         elif cmd == "hold":
             parts = rest.split()
             self.hold(int(parts[0]), parts[1] == "on")
+        elif cmd in ("link_close", "link_open"):
+            (self.close_link if cmd == "link_close" else self.open_link)(int(rest))
         elif cmd == "air":
             f = json.loads(rest)
             if "psdu_hex" not in f:
@@ -1132,7 +1184,8 @@ if __name__ == "__main__":
             "gfsk-no-timeout", "gfsk-retune-cuts-frame", "gfsk-scan-hops-in-preamble", "gfsk-cca-ignored",
             "both-radios-active", "ack-after-retune", "gfsk-slow-turnaround", "refused-scan-idles", "no-ack-for-idle", "set-params-partial",
             "retune-keeps-first", "cancel-ignored", "tx-defers-ack", "tx-drops-commands", "slow-listen",
-            "gfsk-slow-listen", "idle-aborts-frame", "idle-delivers-frame"]
+            "gfsk-slow-listen", "idle-aborts-frame", "idle-delivers-frame", "no-release-on-close", "takeover-by-any",
+            "takeover-keeps-radios", "no-expiry"]
     parser.add_argument("--bug", choices=bugs)
     parser.add_argument("--control-fd-in", type=int)
     parser.add_argument("--control-fd-out", type=int)

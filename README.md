@@ -4,7 +4,7 @@
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](https://github.com/laberning/bridle/blob/main/LICENSE)
 
 <!-- generated from bridle.ksy by bridle gen-docs: version -->
-**Protocol version 0.5 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
+**Protocol version 0.6 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
 <!-- /generated -->
 
 This protocol connects a host, typically an ESP32, to a radio co-processor over a UART
@@ -31,8 +31,9 @@ offers works with a host that needs those profiles, whichever chip it runs on.
 | [`conformance.yaml`](conformance.yaml), [`conformance.schema.yaml`](conformance.schema.yaml) | **The conformance checks** of §11 (id, name, pass criterion, the dagger) and their JSON Schema; §11's tables are rendered from it and the conformance runner runs exactly these checks |
 | [`python/bridle/bridle.py`](https://github.com/laberning/bridle/blob/main/python/bridle/bridle.py) | Reference codec in Python, both ways (`encode_body`, `decode_message`); reads its enums from the `.ksy`, generates `vectors.yaml` (and a JSON copy on request) and the code tables on this page |
 | [`python/bridle/conformance.py`](https://github.com/laberning/bridle/blob/main/python/bridle/conformance.py), [`python/bridle/air.py`](https://github.com/laberning/bridle/blob/main/python/bridle/air.py) | Conformance runner (§11, §12): the checks and scenarios a link can drive, against a co-processor on a serial port or a simulated one, and, against a simulator that lets it drive the air (§11.1), every air-side check and scenario |
-| [`python/bridle/benchkit.py`](https://github.com/laberning/bridle/blob/main/python/bridle/benchkit.py) | The start of a hand-driven bench tool: open a link, reset and boot a co-processor, set its 802.15.4 radio up as a host does, and keep the conversation as a trace (§12.1) |
-| [`python/bridle/session.py`](https://github.com/laberning/bridle/blob/main/python/bridle/session.py) | Session recordings (§12.1): `from-log` turns a host's trace into a recording, `check` lints a recording or a trace against the spec, `validate` tests recordings against the schema, `gen-cpp` renders them as a C++ table |
+| [`python/bridle/benchkit.py`](https://github.com/laberning/bridle/blob/main/python/bridle/benchkit.py) | The start of a hand-driven bench tool: open a link, reset and boot a co-processor, set its 802.15.4 radio up as a host does, refuse a protocol version the host rule does not accept (§10.2), keep the host link alive during a long wait (§7), and keep the conversation as a trace (§12.1) |
+| [`python/bridle/session.py`](https://github.com/laberning/bridle/blob/main/python/bridle/session.py) | Session recordings (§12.1): `from-log` turns a host's trace into a recording, `check` lints a recording or a trace against the spec, `validate` tests recordings against the schema, `gen-cpp` renders them as a C++ table, `migrate` rewrites a recording for a later protocol version (§12.1) |
+| [`python/bridle/migrate.py`](https://github.com/laberning/bridle/blob/main/python/bridle/migrate.py) | The migration steps from one protocol version to the next, one per protocol release (§10.5, §12.1) |
 | [`session.schema.yaml`](session.schema.yaml) | JSON Schema for session recordings |
 | [`python/bridle/cpp_gen.py`](https://github.com/laberning/bridle/blob/main/python/bridle/cpp_gen.py) | C++ headers for implementations, published with each release (namespace `bridle`): `bridle gen-cpp-enums OUT.h` writes every `.ksy` enum, bit mask and the protocol version; `bridle gen-cpp-vectors OUT.h` writes every vector as a `constexpr` table; `bridle gen-cpp-scenarios OUT.h` writes the co-processor's side of every 802.15.4 scenario as fully encoded messages, each with its due time and the host step it answers |
 | [`tools/check_spec.py`](https://github.com/laberning/bridle/blob/main/tools/check_spec.py) | Proves `.ksy`, vectors, scenarios, schemas, reference codec and the tables on this page agree, and enforces the single-source rule below |
@@ -139,16 +140,38 @@ the UART binding through a USB-UART adapter.
 
 | Item | UART (required) | USB CDC-ACM (optional) |
 |---|---|---|
-| Signalling | 1 000 000 baud, 8N1, no flow control, 3.3 V logic. A port may offer 115 200, 230 400, 460 800 or 921 600 as a build option; host and co-processor are then set to the same rate, which the protocol cannot negotiate. | USB full speed; the line coding is ignored, except the 1200-baud rule below |
-| Reset | Host GPIO to the co-processor's reset input, active low, one pulse of 10 ms. The host never pulses twice within 1 s: several bootloaders treat a double reset as "stay in bootloader". | No reset line: the host uses `soft_reset`. The host never sets the line coding to 1200 baud, because UF2 bootloaders treat that as "enter bootloader". |
+| Signalling | 1 000 000 baud, 8N1, no flow control, 3.3 V logic. A port may offer 115 200, 230 400, 460 800 or 921 600 as a build option; host and co-processor are then set to the same rate, which the protocol cannot negotiate. A host that receives with `ieee802154_oqpsk_250k` uses 460 800 baud or more: another transmitter's strobe (§5) can put a frame on the air every millisecond, each reaches the host as a `frame_start` and an `rx`, and a slower link cannot carry them, so the event queue overflows. | USB full speed; the line coding is ignored, except the 1200-baud rule below |
+| Reset | Host GPIO to the co-processor's reset input, active low, one pulse of 10 ms. The host never pulses twice within 1 s: several bootloaders treat a double reset as "stay in bootloader". A reset also clears the host link claim (below). | No reset line: the host uses `soft_reset`, which also clears the claim; it says `hello` first, because only a `hello` takes a claim another host released or let expire. The host never sets the line coding to 1200 baud, because UF2 bootloaders treat that as "enter bootloader". |
 | After boot | The co-processor sends an unsolicited `ready` | The unsolicited `ready` is usually lost while the port enumerates, so the host sends `hello` after opening the port |
+| Closing | No signal: the co-processor cannot tell that the host is gone | The host closing the port drops DTR and RTS together, a signal the co-processor sees. DTR low with RTS high is a host that keeps the port open but does not read; it is not a close |
 | Latency | The wire time of the bytes | Up to 1 ms per direction (USB frame timing). Nothing in this protocol depends on it: strobe timing, turnaround and scanning run on the co-processor. |
 
-**One host link at a time.** A co-processor that offers both bindings takes the first link on which
-it receives a valid command as the host link, until its next reset. On the other link it answers
-every command with `error(link_in_use)` and sends no events. It may send implementation-defined
-text there, such as debug output; a host discards bytes it cannot deframe, as for any invalid
-frame. A host that gets only `link_in_use` for its start-up `hello` reports that the co-processor is in use on another link, not that it is silent.
+**One host link at a time.** A co-processor that offers both bindings has at most one *host link*, the
+link that commands it. On the other link it answers every command with `error(link_in_use)` and sends no
+events. It may send implementation-defined text there, such as debug output; a host discards bytes it cannot
+deframe, as for any invalid frame.
+
+- **Taking the claim after a reset.** After a reset, and as long as no host link has been chosen, the first link
+  on which the co-processor receives a valid command becomes the host link. A reopened USB port is then sent the
+  boot `ready` again.
+- **Release.** When the host closes a USB port (DTR and RTS both go low), the claim is released at once and every radio goes
+  idle, so nothing keeps running for a host that has gone. The UART binding has no such signal.
+- **Expiry.** Any host link expires after 60 s without a valid command on it. An expired link is not released:
+  it stays the host link and keeps working until another link takes over, so a host that only listens loses
+  nothing while nobody else talks.
+- **Takeover.** Only a valid `hello` takes a released or expired claim: on any link after a release (the reopened
+  USB port included), on another link after an expiry. Every other command there still gets `error(link_in_use)`,
+  so stray bytes or a half-open tool never take the board. A takeover resets the protocol state without a reboot:
+  a transmission in progress is stopped and gets no `tx_done`, every radio is idle and unconfigured, the event
+  queue is emptied (the previous host's unsent replies are lost), `event_mask` is back at its boot value and the
+  new link's event counter restarts at 0 with the `ready` that answers the `hello`. That `ready` reports
+  `reset_cause` `link_takeover`, and so does every later `ready` until the next reboot. The `stats` counters
+  count since boot and are kept. The previous host link is now an ordinary other link and gets `link_in_use`.
+
+A running host never reaches 60 s of silence, because it sends a command at least every 30 s (§7); so a
+takeover only happens to a host that is gone. A host that gets only `link_in_use` for its start-up `hello`
+reports that the co-processor is in use on another link, not that it is silent; the claim is freed when that
+link's USB port closes or when it stays silent for 60 s.
 
 ### 2.2 Framing
 
@@ -166,7 +189,7 @@ frame. A host that gets only `link_in_use` for its start-up `hello` reports that
 
 - **Host → co-processor:** a command id chosen by the host, never 0.
 - **Co-processor → host:** a message counter. It is 0 in the first message after boot (the boot
-  `ready`), increases by 1 per message, replies and events alike, and wraps from 255 to 0, so the
+  `ready`) and after a link takeover (§2.1; the `ready` that answers the `hello`), increases by 1 per message, replies and events alike, and wraps from 255 to 0, so the
   host can detect lost messages.
 - Every reply's first body byte is `cmd_seq`, the `seq` of the command it answers. Events have no
   `cmd_seq`. `cmd_seq` 0 answers no command; two replies carry it: the boot `ready`, and
@@ -338,6 +361,13 @@ Events (`0xC0–0xFF`) carry no `cmd_seq`:
 | `0xC3` | `rx_overflow` | Received frames dropped because the host did not drain the event queue |
 | `0xC4` | `log` | Debug text with a level (only if enabled in `event_mask`). Diagnostic only: the host never acts on its content. Lowest priority, dropped first (§6). |
 <!-- /generated -->
+
+**Times.** `t_us` (§2.2) of `frame_start` and `rx` is the hardware time of the end of the frame's sync word or SFD;
+it is the only time an `rx` carries, and the frame's end follows from `t_us`, the length and the profile's bit
+rate. In `tx_done`, `t_main_end_us` is the measured end of the main frame's last bit, and `t_main_start_us` is
+the time its first preamble bit went on the air: measured, or the hardware time of the transmit trigger plus
+the chip's start latency as calibrated by the port, which documents the calibration. Conformance holds
+`t_main_end_us` to the air (C6); no check judges `t_main_start_us`.
 
 An unsolicited `error(radio_fault)` leaves the radio idle; a host treats it as a lost radio and
 resyncs with a hardware reset.
@@ -533,7 +563,7 @@ co-processor whose `ready` lacks one.
 | `0x02` | `board` | no | ASCII, at most 32 bytes |
 | `0x03` | `radio` | always, one per radio | Radio descriptor, one TLV per radio (layout in the table above) |
 | `0x04` | `rx_queue_depth` | no | u8, the event entries the co-processor keeps for `frame_start`, `rx`, `rx_abort`, `log` and `rx_overflow`; replies use entries reserved besides |
-| `0x05` | `reset_cause` | always | u8: 0 power-on, 1 pin, 2 watchdog, 3 soft, 4 brown-out |
+| `0x05` | `reset_cause` | always | u8: 0 power-on, 1 pin, 2 watchdog, 3 soft, 4 brown-out, 5 link takeover |
 <!-- /generated -->
 
 ## 5. `tx`, preamble and the strobe
@@ -562,6 +592,8 @@ co-processor whose `ready` lacks one.
   The check and the start of the transmission follow each other directly, so the channel has no
   time to fill up between them. What happens after `channel_busy` (wait and retry, or send
   without a check) is the host's decision; the co-processor does no backoff of its own.
+
+**Times in `tx_done`** are defined in §3.2.
 
 **Start latency.** Without a strobe and without `at_time`, the main frame starts no later than the
 profile's `tx` latency after the `tx` command has arrived (§4 table); with `cca` the longer figure
@@ -635,13 +667,18 @@ takes the place of an `rx`.
 
 ## 7. Liveness and recovery
 
-- The host sends `get_stats` after 30 s without any co-processor traffic. A missing reply within
-  100 ms is a lost link.
+- The host sends a command at least every 30 s: after 30 s without a command sent it sends `get_stats`, also
+  while the co-processor's events keep arriving, because the co-processor counts only commands (§2.1). A
+  missing reply within 100 ms is a lost link.
+- A `link_in_use` in answer to a command mid-session means another host has taken the co-processor: the host
+  treats it as a lost link.
 - On a lost link, a missing `tx_done` or `ack` (a command unanswered for 2 s), an unsolicited
   `error(radio_fault)`, `error(not_configured)` to a command that follows a configuration, or repeated message-counter gaps, the host resets the
-  co-processor (reset line on UART, `soft_reset` on USB CDC-ACM, §2.1) and repeats the handshake.
+  co-processor (reset line on UART, `soft_reset` on USB CDC-ACM, §2.1) and repeats the handshake. A reset takes the
+  claim back at once; a host without a reset line keeps retrying its `hello` (every 60 s, say) until the link is free.
 - An unsolicited `ready` means the co-processor rebooted. Its `reset_cause` says why, and the host
-  reconfigures every radio it uses.
+  reconfigures every radio it uses. The same holds for the `ready` that answers a `hello` with
+  `reset_cause` `link_takeover`: the radios are unconfigured.
 
 ## 8. Sequences
 
@@ -733,6 +770,31 @@ sequenceDiagram
   Note over C: retunes to 869.85 MHz
 ```
 
+### 8.6 Taking over the host link
+
+```mermaid
+sequenceDiagram
+  participant A as Host A
+  participant B as Host B
+  participant C as Co-processor
+  A->>C: set_params, rx_on (host A is the host link)
+  C-->>A: params_ack, ack
+  Note over A: host A goes silent
+  B->>C: hello (before 60 s)
+  C-->>B: error(link_in_use)
+  Note over C: 60 s without a command from host A
+  B->>C: hello
+  Note over C: takeover: radios idle and unconfigured, queue emptied, event_mask at boot value, counter 0
+  C-->>B: ready(cmd_seq=hello, reset_cause=link_takeover)
+  B->>C: rx_on before set_params
+  C-->>B: error(not_configured)
+  A->>C: get_stats
+  C-->>A: error(link_in_use)
+```
+
+After a USB port is closed the claim is released at once, and the first `hello` on any link takes it the same
+way, without the wait.
+
 ## 9. Radio state machine
 
 Each radio has its own state; without `concurrent_radios`, entering `Rx`, `Scan` or `Tx` on one
@@ -793,7 +855,9 @@ rules in §10.2 apply yet. One rule does: retired codes (below). Version 1.0 is 
 
 ### 10.2 Released versions (1.0 and later)
 
-- `proto_major` must match exactly; the host refuses a mismatch with a message naming both versions.
+- `proto_major` must match exactly; the host refuses a mismatch with a message naming both versions. A host
+  accepts every `proto_minor` of its major, older or newer, and gates what it sends on the minor the
+  co-processor reports (below). While the version is 0.y both numbers must match.
 - `proto_minor` increases for additive changes only:
   - new message types;
   - new capability bits;
@@ -844,7 +908,10 @@ release version of `pyproject.toml`. A tag never moves.
   nearest tag: the generated headers, the vectors and the scenarios, free text aside, must not change. A consumer may
   skip a patch release.
 - A **protocol release** (0.5.x to 0.6.0) changes `-protocol-version`. Changes to the normative prose of this page
-  that change what a co-processor must do belong to it as well, although no check catches them.
+  that change what a co-processor must do belong to it as well, although no check catches them. A protocol
+  release also ships the migration step into it (`python/bridle/migrate.py`, §12.1), or declares in the `.ksy`
+  `meta` (`-migration: none` with a `-migration-reason`) that no step is possible and why;
+  `tools/check_spec.py` fails otherwise.
 
 A release attaches three files, built byte-reproducibly from the tagged commit:
 
@@ -906,8 +973,8 @@ comes back, so a serial link reopens its port (twice: the first open after a re-
 sometimes deaf), a link that stays silent after a reset is reopened, `--boot-timeout-s` lengthens
 the wait for the boot `ready` (re-enumeration takes seconds, so C1's 2 s only means something over a
 UART; its result line says how long it allowed, and a scenario that resets the co-processor in real
-time is skipped, not failed, when the port went away at the reset), and holding the host's reading (C10, C16) drops DTR, because not reading does not stop the
-operating system draining the port. A UART has no such line, so those two checks run over USB. C7 passes when the retune and
+time is skipped, not failed, when the port went away at the reset), and holding the host's reading (C10, C16) drops DTR and keeps RTS high, because not reading does not stop the
+operating system draining the port, and a port with both lines low is closed (§2.1). A UART has no such line, so those two checks run over USB. C7 passes when the retune and
 command-timing scenarios do; each is one of its rules. Each check's pass criterion is written once, in the
 runner, for every co-processor and every kind of air, so the check that qualifies a simulator is
 the one that qualifies a board. C16 needs a co-processor that sends `log` events (a development
@@ -929,7 +996,7 @@ build.
 | C10 | Overflow | With the host not draining: `rx_overflow` is reported afterwards; replies are never lost |
 | C11 | Params | An unknown TLV → one `error(unsupported)` naming it, nothing applied; on a configured radio, `set_params(phy_profile, <bad TLV>)` → one `error` naming the bad TLV and no `params_ack`, after which `rx_on` is answered `ack`, not `not_configured` (the profile reset did not apply); an out-of-range TX power is clamped and echoed; a bad radio index → `no_such_radio` |
 | C12 | Codec | Every valid vector in `vectors.yaml` decodes to its fields and encodes to its bytes; every invalid vector is rejected |
-| C14 | USB CDC-ACM binding (only with device cap `usb_cdc`) | After the port opens, `hello` is answered with `ready`; `soft_reset` reboots and a following `hello` is answered; with a command first received on UART, a command on USB gets `error(link_in_use)` and no events arrive there, and vice versa |
+| C14 | USB CDC-ACM binding and host link (only with device cap `usb_cdc`) | After the port opens, `hello` is answered with `ready`; `soft_reset` reboots and a following `hello` is answered; with a command first received on UART, a command on USB gets `error(link_in_use)` and no events arrive there, and vice versa. Closing the USB port releases the claim and idles the radios at once. After 60 s without a command, a non-`hello` command on the other link is still refused; its `hello` takes over and is answered with `ready` (`reset_cause` `link_takeover`, counter 0), the radios are unconfigured, and the old link gets `link_in_use`. A host link silent for more than 60 s keeps working while the other link stays quiet |
 | C16 | Debug text | With `log` enabled and the host not draining: `log` events are dropped before any `rx`, `stats.log_dropped` counts them, and every reply still arrives; a release build sends no `info` or `debug` level |
 | C17 | Command errors | Each answered with exactly the error §2.2 names: an undefined `msg_type` at the top of the command range → `unknown_type`; an `rx_on` two bytes short → `bad_length`; type `0x0B` → `unknown_type`; an `enter_bootloader` with a wrong magic → `bad_length` and no reboot; `rx_on` and `get_rssi` to an unconfigured radio → `not_configured`; `get_rssi` to a configured radio that is idle → `not_receiving`; an `ack` for `idle`, `rx_on` and `rx_scan`; `unsupported` naming the missing capability's bit (reported as not run when the radio has every capability the check can ask for); on a configured radio, a `tx` one byte over `max_payload` → `payload_too_long` with nothing sent, and (radio cap `rx_scan`) an `rx_scan` with a 100 µs dwell → `param_range`; and (802.15.4 with caps `strobe` and `scheduled_tx`) a `set_params` during a strobe → `busy`, nothing applied, and the `tx` still gets its `tx_done`, and a `tx` with `at_time` and a strobe whose first frame would lie before the command → `param_range` naming `t_main_us`; and (scenario `tx_while_transmitting_is_busy`) a `tx` during a transmission → `busy`, with the first `tx` still getting its `tx_done` |
 | C18 | Single-radio activity (only with two radios and no device cap `concurrent_radios`) | Scenario `single_radio_activity`: after `rx_on` to radio 1, radio 0 reports no frame; after `rx_on` to radio 0, radio 1 reports none; the radio addressed last receives |
@@ -974,7 +1041,7 @@ deterministic and a six-second boot scenario takes milliseconds.
 
 The runner starts the simulator with the arguments `--control-fd-in N --control-fd-out M` and,
 for check C14, `--link2-fd-in K`: file descriptors of three pipes, opened before it starts. Bridle
-messages to the co-processor arrive as bytes on **stdin** (link 0) and on `--link2-fd-in` (link 1),
+messages to the co-processor arrive as bytes on **stdin** (link 0, UART-like: no DTR or RTS) and on `--link2-fd-in` (link 1, USB-like: it has both),
 as they would on a serial port. What the co-processor writes to a link is not a stream: it returns on
 the control channel, as `frame` lines stamped with the simulated time it was written at, so the
 runner sees each message when it happened rather than when it read it.
@@ -992,6 +1059,8 @@ simulator's time: a host step at time t is an `advance` to t, the write, and the
 | `reset` | Pulse the reset line: the co-processor boots with reset cause `pin` | none |
 | `hold LINK on [BYTES]` | The host stops reading `LINK`; the co-processor's outbound buffer holds `BYTES` bytes (default 0), and writes beyond that are refused | none |
 | `hold LINK off` | The host reads again; what was buffered reaches it at this time | none |
+| `link_close LINK` | The host closes the port of `LINK`: DTR and RTS go low (§2.1). Only a USB-like link has one; on a UART-like link the answer is `error ...` | none |
+| `link_open LINK` | The host opens the port of `LINK` again: DTR and RTS go high. A co-processor that has not yet chosen a host link sends the boot `ready` on it again | none |
 | `air JSON` | A peer puts a frame on the air. `freq_hz` and `t_us` (the start of the preamble) are required. An 802.15.4 frame has `psdu_hex` (without FCS) and optionally `fcs` (`good` or `bad`) and `sfd` (default 86, `0x56`). A `gfsk_raw` frame has `preamble_bytes`, `bitrate_bps`, and optionally `sync_hex` (absent: a preamble only, as a carrier or a wake-up whose sync word never comes) and `payload_hex` (the bytes after the sync word; the radio that receives it reads `rx_len` bytes, so a shorter payload is followed by whatever else is on the air). `level_dbm` (default −60) is optional | none |
 | `air_log` | The frames the co-processor has transmitted since the simulator started | `tx FREQ_HZ START SYNC END SFD PSDU_HEX` per 802.15.4 frame, with the FCS in the PSDU; `txg FREQ_HZ START SYNC END BITRATE_BPS PREAMBLE_BYTES SYNC_HEX PAYLOAD_HEX` per `gfsk_raw` frame, `-` for an empty sync word or payload |
 
@@ -1092,13 +1161,36 @@ them as a C++ table for a host's playback tests.
 `bridle-session check` then tests a recording (or a trace directly) against every rule a trace
 can show, and prints one line per violation:
 
-| Rule | Violation |
-|---|---|
-| `counter` | The co-processor's event counter skips or repeats a value (§2.2), except at a boot `ready` |
-| `unanswered` | A command gets no reply within 2 s, and the co-processor did not reboot |
-| `cmd_seq` | A reply names a command that was never sent, whose type is not among the command's replies (§3.1) or `error`, or that was answered already (every command gets exactly one reply); a reply carries `cmd_seq` 0 other than the boot `ready` and `error(radio_fault)`; a command uses `seq` 0 |
-| `ordering` | An `rx` of a frame that arrived before a transmission follows that transmission's `tx_done`, or a radio reports a frame during its own transmission (§6) |
-| `t_us` | A radio's event times run backwards, except across a boot. Only events less than 30 minutes apart by the host's clock are compared (`t_us` is for differences between nearby events, §2), and `ordering` stops applying to a transmission once a later frame has been seen on that radio |
-| `strobe` | `tx_done` accounts for a different number of strobe frames than the `tx` asked for (§5) |
-| `retune` | `rx_abort(forced_retune)` without an `rx_on` with `force` on that radio (§3.1) |
+| Rule | Since | Violation |
+|---|---|---|
+| `counter` | 0.5 | The co-processor's event counter skips or repeats a value (§2.2), except at a boot `ready` and at the `ready` of a link takeover (§2.1), where it restarts at 0 |
+| `unanswered` | 0.5 | A command gets no reply within 2 s, and the co-processor did not reboot |
+| `cmd_seq` | 0.5 | A reply names a command that was never sent, whose type is not among the command's replies (§3.1) or `error`, or that was answered already (every command gets exactly one reply); a reply carries `cmd_seq` 0 other than the boot `ready` and `error(radio_fault)`; a command uses `seq` 0 |
+| `ordering` | 0.5 | An `rx` of a frame that arrived before a transmission follows that transmission's `tx_done`, or a radio reports a frame during its own transmission (§6) |
+| `t_us` | 0.5 | A radio's event times run backwards, except across a boot. Only events less than 30 minutes apart by the host's clock are compared (`t_us` is for differences between nearby events, §2), and `ordering` stops applying to a transmission once a later frame has been seen on that radio |
+| `strobe` | 0.5 | `tx_done` accounts for a different number of strobe frames than the `tx` asked for (§5) |
+| `retune` | 0.5 | `rx_abort(forced_retune)` without an `rx_on` with `force` on that radio (§3.1) |
+| `heartbeat` | 0.6 | The host sends no command for more than 30 s plus a 2 s margin while the link is up (§7); a boot `ready` starts the count again, and the last message of a recording ends it |
 
+A rule's *Since* is the first protocol version it applies to. A recording migrated from an earlier version is
+checked against the rules that existed at the version it was recorded at (`migrated.from`, below), because its
+host could not have known the later ones; a trace and a recording that was never migrated are checked against
+every rule.
+
+**Recordings across versions.** A recording of a real co-processor shows what it did, and cannot be taken again; a
+protocol release should not cost it. So a recording is migrated, not re-recorded:
+
+- `bridle-session migrate IN [-o OUT] [--to X.Y]` rewrites a recording one protocol version at a time, one step per
+  release (0.5 to 0.6, 0.6 to 0.7, and so on), re-encoding `hex` and CRC from the migrated fields, and validates the
+  result. A recording already at the target is left alone, so the command may run over a whole directory.
+- A step lists what it cannot translate mechanically and refuses a recording that contains it, naming the message.
+  Such a recording is re-recorded, or retired with a note on what it pinned.
+- The migrated recording keeps its `source` and gains a `migrated` block: the version it was made at (`from`), the
+  `steps` applied, the `tool` and the SHA-256 of the original file, which stays in version control.
+  `protocol` is the version the recording is now encoded in.
+- **Traces.** `bridle-session from-log` decodes a trace with the spec of its own release only, so a trace becomes a
+  recording with the package of the release it was taken with, and is migrated afterwards.
+- Every protocol release ships its step, or declares in the `.ksy` why none is possible (§10.5). Synthetic recordings
+  are regenerated by the tests that write them instead.
+- From 1.0 a recording of an older minor version plays unchanged (§10.2) and tests that a host still serves older
+  co-processors. A new major version (§10.4) is played as the old major while a host supports it.

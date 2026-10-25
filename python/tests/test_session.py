@@ -244,7 +244,8 @@ class WrappedClock(unittest.TestCase):
         return (host_ms, "rx", {"t_us": t_us})
 
     def _rules(self, *events) -> list[str]:
-        return [v.rule for v in session.check(self._events(*events))]
+        # These recordings have no host commands to speak of; the heartbeat rule has its own tests.
+        return [v.rule for v in session.check(self._events(*events)) if v.rule != "heartbeat"]
 
     def test_an_rx_forty_minutes_after_the_last_tx_done_is_clean(self):
         # 3_000_000_000 µs is more than half a clock period past 1_200_000: a wrapped difference reads as "before".
@@ -267,6 +268,120 @@ class WrappedClock(unittest.TestCase):
         # The old frame after it is time running back, which the t_us rule reports, not the ordering rule.
         self.assertEqual(self._rules(self._tx_done(1000, 1_000_000, 1_200_000), self._rx(1100, 2_000_000),
                                      self._rx(1200, 500_000)), ["t_us"])
+
+
+def _line(direction: str, ms: int, msg: str, seq: int, fields: dict) -> str:
+    decoded, _ = bridle.frame(bridle.MSG_TYPE[msg], seq, bridle.encode_body(msg, fields))
+    return f"[bridle] {direction} {ms} {decoded.hex()}"
+
+
+def _ready(ms: int, seq: int, cmd_seq: int, cause: str) -> str:
+    ready = {**next(v for v in bridle.POSITIVE if v[0] == "ready_nrf52840_boot")[4], "cmd_seq": cmd_seq}
+    ready["info"] = [i for i in ready["info"] if i["id"] != "reset_cause"] + [{"id": "reset_cause", "value": cause}]
+    return _line("<", ms, "ready", seq, ready)
+
+
+def _stats(ms: int, seq: int, cmd_seq: int) -> str:
+    return _line("<", ms, "stats", seq, {"cmd_seq": cmd_seq, **{n: 0 for n in bridle.STATS_FIELDS}, "uptime_ms": ms})
+
+
+def _get_stats(ms: int, seq: int) -> str:
+    return _line(">", ms, "get_stats", seq, {"reset_after_read": False})
+
+
+class Heartbeat(unittest.TestCase):
+    """The host sends a command at least every 30 s (README.md §7); 2 s of margin."""
+
+    def _rules(self, *lines: str) -> list[str]:
+        return [v.rule for v in session.check(session.from_log("\n".join(lines) + "\n"))]
+
+    def test_a_command_every_thirty_seconds_is_clean(self):
+        lines = [_ready(0, 0, 0, "pin")]
+        for k in range(1, 6):
+            lines += [_get_stats(k * 30_000, k), _stats(k * 30_000 + 5, k, k)]
+        self.assertEqual(self._rules(*lines), [])
+
+    def test_events_do_not_count_as_commands(self):
+        lines = [_ready(0, 0, 0, "pin"), _get_stats(100, 1), _stats(105, 1, 1)]
+        lines += [_line("<", 2000 * k, "rx_overflow", k + 1, {"dropped": 1}) for k in range(1, 30)]
+        lines += [_get_stats(60_000, 2), _stats(60_005, 31, 2)]
+        self.assertEqual(self._rules(*lines), ["heartbeat"])
+
+    def test_the_boundary_is_thirty_two_seconds_between_commands(self):
+        base = [_ready(0, 0, 0, "pin"), _get_stats(100, 1), _stats(105, 1, 1)]
+        ok = base + [_get_stats(100 + session.HEARTBEAT_MS, 2), _stats(100 + session.HEARTBEAT_MS + 5, 2, 2)]
+        late = base + [_get_stats(101 + session.HEARTBEAT_MS, 2), _stats(101 + session.HEARTBEAT_MS + 5, 2, 2)]
+        self.assertEqual(self._rules(*ok), [])
+        self.assertEqual(self._rules(*late), ["heartbeat"])
+
+    def test_a_recording_that_ends_in_host_silence_is_reported_once(self):
+        lines = [_ready(0, 0, 0, "pin"), _get_stats(100, 1), _stats(105, 1, 1),
+                 _line("<", 90_000, "rx_overflow", 2, {"dropped": 1})]
+        self.assertEqual(self._rules(*lines), ["heartbeat"])
+
+    def test_a_boot_starts_the_count_again(self):
+        lines = [_ready(0, 0, 0, "pin"), _get_stats(100, 1), _stats(105, 1, 1), _ready(50_000, 0, 0, "watchdog"),
+                 _get_stats(60_000, 2), _stats(60_005, 1, 2)]
+        self.assertEqual(self._rules(*lines), [])
+
+
+class Takeover(unittest.TestCase):
+    """The `ready` that answers a taking `hello` restarts the event counter at 0 and is not a boot (README.md §2.1)."""
+
+    def _lines(self, counter: int) -> list[str]:
+        return [_ready(0, 0, 0, "pin"), _get_stats(100, 1), _stats(105, 1, 1),
+                _line(">", 61_000, "hello", 2, {}), _ready(61_005, counter, 2, "link_takeover"),
+                _get_stats(62_000, 3), _stats(62_005, counter + 1, 3)]
+
+    def test_a_takeover_ready_with_counter_zero_is_not_a_counter_violation(self):
+        # The previous host's last command was 61 s ago; this is another host, with its own trace.
+        self.assertEqual([v.rule for v in session.check(session.from_log("\n".join(self._lines(0)) + "\n"))],
+                         ["heartbeat"], "the first host's silence is the only thing reported")
+
+    def test_a_takeover_ready_that_neither_restarts_nor_continues_the_counter_is_reported(self):
+        rules = [v.rule for v in session.check(session.from_log("\n".join(self._lines(5)) + "\n"))]
+        self.assertIn("counter", rules)
+
+    def test_a_later_hello_after_a_takeover_continues_the_counter(self):
+        # Every `ready` until the next reboot says link_takeover; one that answers a later `hello` is no takeover.
+        lines = self._lines(0) + [_line(">", 63_000, "hello", 4, {}), _ready(63_005, 2, 4, "link_takeover"),
+                                  _get_stats(64_000, 5), _stats(64_005, 3, 5)]
+        self.assertEqual([v.rule for v in session.check(session.from_log("\n".join(lines) + "\n"))], ["heartbeat"])
+
+    def test_the_takeover_cause_decodes_by_name(self):
+        recording = session.from_log("\n".join(self._lines(0)) + "\n")
+        ready = [m for m in recording["messages"] if m["msg_type"] == "ready"][1]
+        self.assertEqual(next(i["value"] for i in ready["fields"]["info"] if i["id"] == "reset_cause"), "link_takeover")
+
+
+class SinceFilter(unittest.TestCase):
+    """A recording migrated from an earlier version is checked against the rules of that version only."""
+
+    def _recording(self, **extra) -> dict:
+        recording = session.from_log((SESSIONS / "heartbeat.log").read_text())
+        return {**recording, **extra}
+
+    def test_a_trace_and_an_unmigrated_recording_fail_the_new_rule(self):
+        self.assertEqual({v.rule for v in session.check(self._recording())}, {"heartbeat"})
+
+    def test_a_recording_migrated_from_0_5_passes_it(self):
+        recording = self._recording(migrated={"from": "0.5", "steps": ["0.5->0.6"], "tool": "t",
+                                              "original_sha256": "0" * 64})
+        self.assertEqual(session.check(recording), [])
+
+    def test_a_recording_migrated_from_0_6_fails_it(self):
+        recording = self._recording(migrated={"from": "0.6", "steps": ["0.6->0.7"], "tool": "t",
+                                              "original_sha256": "0" * 64})
+        self.assertEqual({v.rule for v in session.check(recording)}, {"heartbeat"})
+
+    def test_older_rules_still_apply_to_a_migrated_recording(self):
+        recording = session.from_log((SESSIONS / "strobe.log").read_text())
+        recording["migrated"] = {"from": "0.5", "steps": ["0.5->0.6"], "tool": "t", "original_sha256": "0" * 64}
+        self.assertEqual({v.rule for v in session.check(recording)}, {"strobe"})
+
+    def test_the_readme_table_states_the_same_since_as_the_linter(self):
+        rows = dict(re.findall(r"^\| `([a-z_]+)` \| ([0-9.]+) \| ", _readme_section_12_1(), re.M))
+        self.assertEqual(rows, session.RULE_SINCE)
 
 
 class CommandLine(unittest.TestCase):

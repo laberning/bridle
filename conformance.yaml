@@ -36,8 +36,8 @@ checks:
     independent_confirmation: false
   - id: C14
     group: common
-    name: USB CDC-ACM binding (only with device cap `usb_cdc`)
-    criterion: After the port opens, `hello` is answered with `ready`; `soft_reset` reboots and a following `hello` is answered; with a command first received on UART, a command on USB gets `error(link_in_use)` and no events arrive there, and vice versa
+    name: USB CDC-ACM binding and host link (only with device cap `usb_cdc`)
+    criterion: After the port opens, `hello` is answered with `ready`; `soft_reset` reboots and a following `hello` is answered; with a command first received on UART, a command on USB gets `error(link_in_use)` and no events arrive there, and vice versa. Closing the USB port releases the claim and idles the radios at once. After 60 s without a command, a non-`hello` command on the other link is still refused; its `hello` takes over and is answered with `ready` (`reset_cause` `link_takeover`, counter 0), the radios are unconfigured, and the old link gets `link_in_use`. A host link silent for more than 60 s keeps working while the other link stays quiet
     independent_confirmation: false
   - id: C16
     group: common

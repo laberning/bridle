@@ -295,6 +295,14 @@ class SimSession:
         """The host stops (`on`, with an outbound buffer of `capacity` bytes) or resumes draining."""
         self._take_frames(self.request(f"hold {link} on {capacity}" if on else f"hold {link} off"))
 
+    def link_close(self, link: int) -> None:
+        """The host closes the port of `link` (the simulated DTR goes low); raises SimError on a link without one."""
+        self._take_frames(self.request(f"link_close {link}"))
+
+    def link_open(self, link: int) -> None:
+        """The host opens the port of `link` again (DTR high)."""
+        self._take_frames(self.request(f"link_open {link}"))
+
     def air(self, frame: dict) -> None:
         self.request("air " + json.dumps(frame, separators=(",", ":")))
 

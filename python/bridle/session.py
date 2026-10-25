@@ -14,8 +14,12 @@
         Render recordings as a constexpr C++ table (cpp_gen.py) for a host's playback tests.
     bridle-session check FILE
         The session linter: test a recording, or a trace log directly, against every rule of the
-        spec a trace can show (README.md §12.1). Prints one line per violation; exit 0 when there
-        is none, 1 otherwise.
+        spec a trace can show (README.md §12.1). A migrated recording is tested against the rules
+        of the version it was recorded at. Prints one line per violation; exit 0 when there is
+        none, 1 otherwise.
+    bridle-session migrate IN [-o OUT] [--to X.Y]
+        Rewrite a recording for a later protocol version, one version at a time (migrate.py,
+        README.md §12.1), and validate the result.
 
 Everything about the bytes (framing, CRC, field layout, codes) and the replies each command needs
 (bridle.command_replies(), from the .ksy) comes from bridle.py, so this module holds only the trace
@@ -40,6 +44,12 @@ _TRACE_RE = re.compile(r"\[bridle\] (?P<dir>[<>]) (?P<ms>\d+) (?:(?P<part>\d+)/(
 _DIRS = {">": "host_to_coproc", "<": "coproc_to_host"}
 PART_HEX_DIGITS = 256  # README.md §12.1: a part carries at most 128 bytes
 REPLY_DEADLINE_MS = 2000  # the longest a command may wait for its reply (a boot `ready`, check C1)
+HEARTBEAT_MS = 30_000 + 2_000  # README.md §7: a host sends a command at least every 30 s; the margin is host jitter
+
+# The first protocol version each linter rule applies to (README.md §12.1). A recording migrated from an
+# earlier version is checked only against the rules that existed then: its host could not have known the later ones.
+RULE_SINCE = {"counter": "0.5", "unanswered": "0.5", "cmd_seq": "0.5", "ordering": "0.5", "t_us": "0.5",
+              "strobe": "0.5", "retune": "0.5", "heartbeat": "0.6"}
 
 
 class TraceError(ValueError):
@@ -159,9 +169,19 @@ class _Command:
     replies: set = field(default_factory=set)
 
 
+def version_tuple(text: str) -> tuple[int, int]:
+    """("major.minor") as a comparable pair."""
+    major, minor = text.split(".")
+    return int(major), int(minor)
+
+
 class _Linter:
-    def __init__(self, messages: list[dict]):
+    def __init__(self, messages: list[dict], recorded_at: str | None = None):
         self.messages = messages
+        # A rule newer than the version the recording was made at is not applied (RULE_SINCE).
+        self.applies = {rule: recorded_at is None or version_tuple(since) <= version_tuple(recorded_at)
+                        for rule, since in RULE_SINCE.items()}
+        self.last_command_ms: int | None = None  # the host's last command (or the last boot): the heartbeat rule
         self.violations: list[Violation] = []
         self.replies = bridle.command_replies()
         self.commands: dict[int, _Command] = {}  # by seq, the latest command with that seq
@@ -171,6 +191,8 @@ class _Linter:
         self.forced_retune: set[int] = set()  # radios with a forced rx_on since their last frame event
 
     def flag(self, index: int, rule: str, text: str) -> None:
+        if not self.applies[rule]:
+            return
         self.violations.append(Violation(index, self.messages[index]["host_ms"], rule, text))
 
     def run(self) -> list[Violation]:
@@ -179,10 +201,23 @@ class _Linter:
                 self.command(index, msg)
             else:
                 self.event(index, msg)
+        if self.messages:
+            self.heartbeat(len(self.messages) - 1)  # a recording that ends in host silence
         self.unanswered()
         return sorted(self.violations, key=lambda v: v.index)
 
+    def heartbeat(self, index: int) -> None:
+        """Flag the host's silence up to message `index`: no command for longer than HEARTBEAT_MS since the
+        last command or boot, the link being up (§7)."""
+        now = self.messages[index]["host_ms"]
+        if self.last_command_ms is not None and now - self.last_command_ms > HEARTBEAT_MS:
+            self.flag(index, "heartbeat", f"the host sent no command for {now - self.last_command_ms} ms "
+                                          f"(at most {HEARTBEAT_MS - 2000} ms plus a margin)")
+            self.last_command_ms = now  # one report per gap
+
     def command(self, index: int, msg: dict) -> None:
+        self.heartbeat(index)
+        self.last_command_ms = msg["host_ms"]
         if msg["seq"] == 0:
             self.flag(index, "cmd_seq", f"{msg['msg_type']} uses seq 0, which marks unsolicited events")
         self.commands[msg["seq"]] = _Command(index, msg)
@@ -192,7 +227,10 @@ class _Linter:
     def event(self, index: int, msg: dict) -> None:
         name, f = msg["msg_type"], msg["fields"]
         boot = name == "ready" and f.get("cmd_seq") == 0
-        if boot:
+        # A takeover restarts the protocol state and the counter like a boot (§2.1). Every later `ready` until the next
+        # reboot reports the same cause, but continues the counter: only a `ready` at 0 is the takeover itself.
+        takeover = name == "ready" and not boot and _reset_cause(f) == "link_takeover" and msg["seq"] == 0
+        if boot or takeover:
             self.boot(index, msg)
         elif self.last_event_seq is not None and msg["seq"] != (self.last_event_seq + 1) % 256:
             self.flag(index, "counter", f"event counter goes from {self.last_event_seq} to {msg['seq']}")
@@ -216,6 +254,8 @@ class _Linter:
     def boot(self, index: int, msg: dict) -> None:
         if msg["seq"] != 0:
             self.flag(index, "counter", f"a boot ready carries event counter {msg['seq']}, not 0")
+        if self.messages[index]["fields"].get("cmd_seq") == 0:
+            self.last_command_ms = msg["host_ms"]  # the host starts over after a boot
         for command in self.commands.values():
             command.answered = True  # a reboot drops what was pending; the boot itself is visible
         self.last_t.clear()
@@ -296,9 +336,15 @@ class _Linter:
                                        f"{late} late")
 
 
+def _reset_cause(ready_fields: dict) -> str | int | None:
+    """The `reset_cause` info of decoded `ready` fields, None when it carries none."""
+    return next((item["value"] for item in ready_fields.get("info", []) if item["id"] == "reset_cause"), None)
+
+
 def check(recording: dict) -> list[Violation]:
-    """Every rule violation in a session recording, in message order."""
-    return _Linter(recording["messages"]).run()
+    """Every rule violation in a session recording, in message order. A migrated recording is tested against
+    the rules of the version it was recorded at (`migrated.from`); a trace, and any other recording, against all."""
+    return _Linter(recording["messages"], recording.get("migrated", {}).get("from")).run()
 
 
 def load(path: Path) -> dict:
@@ -364,6 +410,33 @@ def validate_files(paths: list[Path]) -> int:
     return status
 
 
+def migrate_file(path: Path, output: Path | None, to: str | None) -> int:
+    """Migrate one recording (migrate.py) and validate the result; 0 on success, 1 when a step refuses or the
+    result does not validate. A recording already at the target is left alone and says so."""
+    from . import migrate
+
+    recording, raw = migrate.load_text(path)
+    problems = hex_problems(recording)
+    if problems:
+        print(f"{path}: not migrated, it does not validate: {problems[0]}")
+        return 1
+    try:
+        migrated, steps = migrate.migrate(recording, raw, to)
+    except migrate.MigrationRefused as refused:
+        print(f"{path}: refused: {refused}")
+        return 1
+    if not steps:
+        print(f"{path}: already at protocol {recording['protocol']}, nothing to do")
+        return 0
+    text = yaml.dump(migrated, Dumper=_NoAliasDumper, sort_keys=False, allow_unicode=True, width=100)
+    target = output or path
+    target.write_text(text)
+    if validate_files([target]):
+        return 1
+    print(f"{path}: migrated {' '.join(steps)} -> {target}")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="bridle-session", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -377,6 +450,10 @@ def main(argv: list[str]) -> int:
     sub.add_parser("check", help="lint a session recording or a trace log").add_argument("file", type=Path)
     validate = sub.add_parser("validate", help="test recordings against session.schema.yaml")
     validate.add_argument("files", nargs="+", type=Path)
+    mig = sub.add_parser("migrate", help="rewrite a recording for a later protocol version")
+    mig.add_argument("file", type=Path)
+    mig.add_argument("-o", "--output", type=Path, help="default: rewrite FILE in place")
+    mig.add_argument("--to", metavar="X.Y", help="default: the current protocol version")
     cpp = sub.add_parser("gen-cpp", help="render recordings as a C++ table")
     cpp.add_argument("out", type=Path)
     cpp.add_argument("--namespace", default=None)
@@ -385,6 +462,8 @@ def main(argv: list[str]) -> int:
     try:
         if args.command == "validate":
             return validate_files(args.files)
+        if args.command == "migrate":
+            return migrate_file(args.file, args.output, args.to)
         if args.command == "gen-cpp":
             from . import cpp_gen  # imports this module's sibling only when needed
             namespace = args.namespace or cpp_gen.DEFAULT_NAMESPACE

@@ -109,7 +109,9 @@ class Lockstep(unittest.TestCase):
                  "gfsk-retune-cuts-frame": "F6", "gfsk-scan-hops-in-preamble": "F7", "gfsk-cca-ignored": "F8",
                  "both-radios-active": "C18", "ack-after-retune": "C7", "gfsk-slow-turnaround": "F9",
                  "no-ack-for-idle": "C17", "retune-keeps-first": "C7", "cancel-ignored": "C7", "tx-defers-ack": "C7",
-                 "tx-drops-commands": "C7", "slow-listen": "C7", "gfsk-slow-listen": "F6"}
+                 "tx-drops-commands": "C7", "slow-listen": "C7", "gfsk-slow-listen": "F6",
+                 "no-release-on-close": "C14", "takeover-by-any": "C14", "takeover-keeps-radios": "C14",
+                 "no-expiry": "C14"}
         for bug, check in cases.items():
             with self.subTest(bug):
                 results = _sim(bug, checks=[check])
