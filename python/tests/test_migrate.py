@@ -89,6 +89,44 @@ class Step05To06(unittest.TestCase):
         self.assertEqual(migrated["protocol"], bridle.PROTO_VERSION)
 
 
+class Step06To07(unittest.TestCase):
+    def setUp(self):
+        self.recording, self.raw = _load("recording_0_5.yaml")
+        self.at_06, _ = migrate.migrate(self.recording, self.raw, "0.6")
+
+    def test_only_the_ready_changes_and_it_validates(self):
+        migrated, steps = migrate.migrate(self.at_06, b"", "0.7")
+        self.assertEqual((steps, migrated["protocol"], migrated["header"]["proto"]), (["0.6->0.7"], "0.7", "0.7"))
+        for before, after in zip(self.at_06["messages"], migrated["messages"]):
+            if before["msg_type"] == "ready":
+                self.assertEqual(after["fields"]["proto_minor"], 7)
+                self.assertNotEqual(before["hex"], after["hex"])
+            else:
+                self.assertEqual(before, after)
+        self.assertEqual(session.hex_problems(migrated), [])
+        jsonschema.validate(migrated, SCHEMA)
+
+    def test_the_output_is_byte_exact_and_a_short_stats_body_passes_through(self):
+        recording, raw = _load("expected_0_6.yaml")
+        with _fixed_tool():
+            migrated, steps = migrate.migrate(recording, raw, "0.7")
+        self.assertEqual(steps, ["0.6->0.7"])
+        self.assertEqual(_dump(migrated), (FIXTURES / "expected_0_7.yaml").read_text())
+        stats = [m for m in migrated["messages"] if m["msg_type"] == "stats"]
+        self.assertEqual(len(stats), 1)
+        self.assertNotIn("rx_short", stats[0]["fields"])  # the 0.6 body ends at log_dropped and stays so
+        self.assertEqual(stats[0], next(m for m in recording["messages"] if m["msg_type"] == "stats"))
+
+    def test_a_chain_from_0_5_records_both_steps(self):
+        migrated, steps = migrate.migrate(self.recording, self.raw, "0.7")
+        self.assertEqual((steps, migrated["migrated"]["from"]), (["0.5->0.6", "0.6->0.7"], "0.5"))
+
+    def test_a_ready_of_another_version_is_refused_naming_the_message(self):
+        self.at_06["messages"][0]["fields"]["proto_minor"] = 5
+        with self.assertRaisesRegex(migrate.MigrationRefused, r"message 0: a ready reports protocol 0\.5, not 0\.6"):
+            migrate.migrate(self.at_06, b"", "0.7")
+
+
 class Chaining(unittest.TestCase):
     """A registry of two test-only steps; the real registry is not touched."""
 
@@ -197,7 +235,7 @@ class CommandLine(unittest.TestCase):
             original = (FIXTURES / "recording_0_5.yaml").read_bytes()
             self.assertEqual(self._main("migrate", FIXTURES / "recording_0_5.yaml", "-o", out)[0], 0)
             self.assertEqual((FIXTURES / "recording_0_5.yaml").read_bytes(), original)
-            self.assertEqual(session.load(out)["protocol"], "0.6")
+            self.assertEqual(session.load(out)["protocol"], bridle.PROTO_VERSION)
 
     def test_a_recording_a_step_refuses_exits_one_and_says_why(self):
         with tempfile.TemporaryDirectory() as tmp:

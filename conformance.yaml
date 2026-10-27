@@ -94,6 +94,11 @@ checks:
     name: Clear-channel check (only with radio cap `cca`)
     criterion: 'Vector `tx_cca`. With the reference radio sending a continuous frame train on `freq_hz` at least 10 dB above the threshold: `error(channel_busy)` with a plausible level, and nothing on the air. With the channel quiet: the frame is sent within the start-latency bound. While `rx_scan` has the radio on another frequency, the check still measures `freq_hz`'
     independent_confirmation: false
+  - id: C19
+    group: ieee802154_oqpsk_250k
+    name: Short frames
+    criterion: 'Vector `set_params_io2g4_min_psdu` (`rx_min_psdu` 6) is accepted and echoed, with `frame_start`, CRC-error `rx` and `rx_abort` enabled. A reference radio sends a strobe of 510 frames of 5 bytes (vector `tx_io_wake_strobe`''s schedule) and its main frame: the host gets the main frame''s `frame_start` and `rx` and no other event, `stats.rx_short` rises by the strobe frames the radio heard (at least 98 percent of them), `stats.rx_ok` by one and `rx_crc_err` and `rx_abort` not at all. A frame of exactly 6 bytes is reported. `rx_min_psdu` 128 is `param_range` naming the param, and on a `gfsk_raw` radio the param is `unsupported`'
+    independent_confirmation: false
   - id: F1
     group: gfsk_raw
     name: Modem params

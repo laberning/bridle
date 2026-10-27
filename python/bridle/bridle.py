@@ -232,7 +232,7 @@ def _bits(names: list[str], fields: dict, width: int) -> bytes:
 
 
 def _param_value(pid: str, value) -> bytes:
-    if pid in ("sfd", "rx_len", "preamble_detect_bits"):
+    if pid in ("sfd", "rx_len", "preamble_detect_bits", "rx_min_psdu"):
         return bytes([value])
     if pid == "tx_power_dbm":
         return struct.pack("<b", value)
@@ -577,6 +577,12 @@ POSITIVE = [
         {"id": "preamble_detect_bits", "value": 16},
         {"id": "sync_timeout_us", "value": 250000},
         {"id": "tx_power_dbm", "value": 14}]}),
+    # A receiver that reports only frames of at least 6 bytes PHR length (a host whose smallest frame is 6 bytes);
+    # after `phy_profile`, which resets every profile param (README.md §4).
+    ("set_params_io2g4_min_psdu", "host_to_coproc", "set_params", 8, {"radio": 0, "params": [
+        {"id": "phy_profile", "value": "ieee802154_oqpsk_250k"},
+        {"id": "sfd", "value": 0x56},
+        {"id": "rx_min_psdu", "value": 6}]}),
     ("set_params_vendor_tlv", "host_to_coproc", "set_params", 5, {"radio": 0, "params": [
         {"id": 0x80, "raw": "0102"}]}),
     ("rx_on", "host_to_coproc", "rx_on", 6, {"radio": 0, "freq_hz": CH20, "force": False}),
@@ -652,7 +658,8 @@ POSITIVE = [
     ("rssi", "coproc_to_host", "rssi", 11, {"cmd_seq": 17, "radio": 1, "rssi_dbm": -98}),
     ("stats_full", "coproc_to_host", "stats", 12, {"cmd_seq": 18, "rx_ok": 10, "rx_crc_err": 1, "rx_abort": 0,
                                                    "rx_overflow": 0, "tx_ok": 5, "tx_err": 0, "link_err": 0,
-                                                   "uptime_ms": 3600000, "log_dropped": 0}),
+                                                   "uptime_ms": 3600000, "log_dropped": 0,
+                                                   "rx_short": 510}),
     ("stats_truncated_older_peer", "coproc_to_host", "stats", 13, {"cmd_seq": 18, "rx_ok": 10, "rx_crc_err": 1}),
     ("error_unsupported_param", "coproc_to_host", "error", 14, {"cmd_seq": 5, "code": "unsupported", "detail": 0x80}),
     ("error_no_such_radio", "coproc_to_host", "error", 15, {"cmd_seq": 9, "code": "no_such_radio", "detail": 1}),

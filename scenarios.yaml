@@ -3,7 +3,7 @@
 # and the .ksy. Each scenario is a timeline on one clock (µs): what the host sends, what peers put
 # on the air, and exactly which events and transmissions a conforming co-processor produces.
 ---
-protocol: '0.6'
+protocol: '0.7'
 scenarios:
   - name: boot_handshake
     covers:
@@ -250,8 +250,9 @@ scenarios:
         expect:
           msg_type: ack
           fields: {cmd_seq: 24}
-  # The train is the short one of vector tx_io_short_wake_strobe. The hold is this scenario's own, short
-  # enough to see the scan resume within 26 ms; the vector rx_scan_io_idle holds for 8 ms.
+  # The train is the short one of vector tx_io_short_wake_strobe. The dwell and the hold are this
+  # scenario's own, a mechanism test of the hold rule (short enough to see the scan resume within 26 ms),
+  # not a recommended setting; the vector rx_scan_io_idle holds for 8 ms.
   - name: scan_catches_short_train_then_resumes
     covers:
       - C13
@@ -448,6 +449,206 @@ scenarios:
           msg_type: rx
           count: {min: 1, max: 12}
           fields: {radio: 0, freq_hz: 2475000000, crc: ok}
+  # With rx_min_psdu 6 a frame shorter than 6 bytes (PHR length, FCS included) is dropped without a
+  # frame_start, an rx or an rx_abort. The eight 5-byte strobe frames still restart the scan hold, so the radio
+  # is still on the frequency when the main frame arrives 1 ms after the strobe's last frame; with a dwell of
+  # 1 ms and no hold it would have hopped away. A frame of exactly 6 bytes is reported.
+  - name: short_frames_below_rx_min_psdu_are_dropped
+    covers:
+      - C19
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+            - {id: rx_min_psdu, value: 6}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {frame_start: true, crc_error_rx: true, rx_abort: true}
+    steps:
+      - t_us: 0
+        host:
+          msg_type: rx_scan
+          seq: 32
+          fields:
+            radio: 0
+            dwell_us: 1000
+            hold_us: 2500
+            freqs_hz:
+              - 2425000000
+              - 2450000000
+              - 2475000000
+      - t_us: 500
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 32}
+      - t_us: 4200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000007'
+          fcs: good
+          sync_us: 4360
+          end_us: 4552
+      - t_us: 5200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000006'
+          fcs: good
+          sync_us: 5360
+          end_us: 5552
+      - t_us: 6200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000005'
+          fcs: good
+          sync_us: 6360
+          end_us: 6552
+      - t_us: 7200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000004'
+          fcs: good
+          sync_us: 7360
+          end_us: 7552
+      - t_us: 8200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000003'
+          fcs: good
+          sync_us: 8360
+          end_us: 8552
+      - t_us: 9200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000002'
+          fcs: good
+          sync_us: 9360
+          end_us: 9552
+      - t_us: 10200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000001'
+          fcs: good
+          sync_us: 10360
+          end_us: 10552
+      - t_us: 11200
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000000'
+          fcs: good
+          sync_us: 11360
+          end_us: 11552
+      - t_us: 12236
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 12396
+          end_us: 12940
+      - t_us: 12500
+        not_before_us: 12396
+        expect:
+          msg_type: frame_start
+          fields: {radio: 0, freq_hz: 2450000000, stage: sync}
+      - t_us: 14380
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 14500
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '00000001'
+          fcs: good
+          sync_us: 14660
+          end_us: 14884
+      - t_us: 14900
+        not_before_us: 14660
+        expect:
+          msg_type: frame_start
+          fields: {radio: 0, freq_hz: 2450000000, stage: sync}
+      - t_us: 16300
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: '000000018911'}
+      - t_us: 18000
+        host:
+          msg_type: get_stats
+          seq: 33
+          fields: {reset_after_read: false}
+      - t_us: 19000
+        expect:
+          msg_type: stats
+          fields: {cmd_seq: 33, rx_ok: 2, rx_crc_err: 0, rx_abort: 0, rx_short: 8}
+  # A frame below rx_min_psdu is dropped whatever its FCS: with crc_error_rx enabled a bad-FCS frame of 5 bytes
+  # gives no event and counts only in stats.rx_short, not in rx_crc_err.
+  - name: short_frame_with_bad_fcs_is_dropped
+    covers:
+      - C19
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+            - {id: rx_min_psdu, value: 6}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {frame_start: true, crc_error_rx: true, rx_abort: true}
+    steps:
+      - t_us: 0
+        host:
+          msg_type: rx_on
+          seq: 34
+          fields: {radio: 0, freq_hz: 2450000000, force: false}
+      - t_us: 600
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 34}
+      - t_us: 3000
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '000003'
+          fcs: bad
+          sync_us: 3160
+          end_us: 3352
+      - t_us: 5000
+        air:
+          freq_hz: 2450000000
+          psdu_hex: '00000001'
+          fcs: good
+          sync_us: 5160
+          end_us: 5384
+      - t_us: 5400
+        not_before_us: 5160
+        expect:
+          msg_type: frame_start
+          fields: {radio: 0, freq_hz: 2450000000, stage: sync}
+      - t_us: 6800
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: '000000018911'}
+      - t_us: 8000
+        host:
+          msg_type: get_stats
+          seq: 35
+          fields: {reset_after_read: false}
+      - t_us: 9000
+        expect:
+          msg_type: stats
+          fields: {cmd_seq: 35, rx_ok: 1, rx_crc_err: 0, rx_abort: 0, rx_short: 1}
   - name: short_strobe_slot_times
     covers:
       - C5

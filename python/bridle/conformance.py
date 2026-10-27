@@ -1692,6 +1692,65 @@ def check_c13(bench: Bench) -> str:
     return f"{SCAN_TRIALS} trains at random phase on {len(freqs)} frequencies, every main frame received"
 
 
+def check_c19(bench: Bench) -> str:
+    """Short frames: with `rx_min_psdu` 6 (vector `set_params_io2g4_min_psdu`) and every event enabled, a reference
+    radio's strobe of 510 frames of 5 bytes (vector `tx_io_wake_strobe`'s schedule) and its main frame give the host the
+    main frame's `frame_start` and `rx` and nothing else; `stats.rx_short` counts the strobe, `rx_ok` the main frame. A
+    frame of exactly 6 bytes is reported, a value over 127 is `param_range`, and a `gfsk_raw` radio answers `unsupported`."""
+    radio = _boot_154(bench, ("frame_start", "crc_error_rx", "rx_abort"))
+    peer = bench.peer
+    vector = _vector("set_params_io2g4_min_psdu")
+    ack, errors = peer.request("set_params", {"radio": radio.index, "params": vector["params"]}, "params_ack")
+    _require(ack is not None and not errors, "set_params with rx_min_psdu refused")
+    applied = {p["id"]: p["value"] for p in ack.fields["applied"]}
+    _require(applied.get("rx_min_psdu") == 6, f"params_ack echoes rx_min_psdu {applied.get('rx_min_psdu')}, not 6")
+    _start_receiving(peer, radio.index, CH20)
+    strobe = _vector("tx_io_wake_strobe")["strobe"]
+    count, period_us, gap_us = strobe["count"], strobe["period_ns"] / 1000, strobe["main_gap_ns"] / 1000
+
+    def counters() -> dict:
+        stats, _ = peer.request("get_stats", {"reset_after_read": False}, "stats")
+        _require(stats is not None and "rx_short" in stats.fields, "no stats with rx_short")
+        return stats.fields
+
+    before = counters()
+    bench.settle()
+    train = [bytes([0, (count - 1 - k) >> 8, (count - 1 - k) & 0xFF]) for k in range(count)] + [EXAMPLE_PSDU]
+    start = bench.air.now_us() + bench.air.min_lead_us + 100
+    end = bench.air.send_series(CH20, train, spacing_us=period_us, at_us=start, main_gap_us=gap_us)[-1][2]
+    bench.air.sleep_us(end - bench.air.now_us() + SETTLE_US)
+    events = bench.settle()
+    kept = [e for e in events if e.name in ("frame_start", "rx", "rx_abort")]
+    _require([e.name for e in kept] == ["frame_start", "rx"] and kept[1].fields["payload"] == _payload(EXAMPLE_PSDU),
+             f"a strobe of {count} frames under rx_min_psdu 6 gave the host {[e.name for e in kept][:6]}, "
+             "not the main frame's frame_start and rx alone")
+    after = counters()
+    short, ok = after["rx_short"] - before["rx_short"], after["rx_ok"] - before["rx_ok"]
+    _require(count * 98 // 100 <= short <= count, f"stats.rx_short rose by {short} for a strobe of {count} frames")
+    _require(ok == 1, f"stats.rx_ok rose by {ok}, not by the main frame alone")
+    _require(after["rx_crc_err"] == before["rx_crc_err"] and after["rx_abort"] == before["rx_abort"],
+             "dropped frames were counted in rx_crc_err or rx_abort")
+    edge = bytes.fromhex("00000001")  # 4 bytes + FCS = 6: not below the threshold
+    bench.air.send(CH20, edge)
+    got = bench.settle()
+    _require([e.name for e in got if e.name in ("frame_start", "rx", "rx_abort")] == ["frame_start", "rx"],
+             "a frame of exactly rx_min_psdu bytes was not reported")
+    bad = [{"id": "rx_min_psdu", "value": 128}]
+    reply, errors = peer.request("set_params", {"radio": radio.index, "params": bad}, "params_ack")
+    _require(reply is None and [e.fields["code"] for e in errors] == ["param_range"]
+             and errors[0].fields["detail"] == bridle.PARAM_ID["rx_min_psdu"],
+             "rx_min_psdu 128 was not refused with param_range naming the param")
+    note = ""
+    gfsk = next((r for r in _ready_ok(radio.ready, "of the boot") if r["profiles"].get("gfsk_raw")), None)
+    if gfsk is not None:
+        reply, errors = peer.request("set_params", {"radio": gfsk["radio"], "params": [
+            {"id": "rx_min_psdu", "value": 6}]}, "params_ack")
+        _require(reply is None and [e.fields["code"] for e in errors] == ["unsupported"],
+                 "rx_min_psdu on a gfsk_raw radio was not refused with unsupported")
+        note = ", unsupported on the gfsk_raw radio"
+    return f"{short} of {count} strobe frames counted in rx_short, only the main frame reported{note}"
+
+
 def _link_in_use(bench: Bench, host: Peer, other: Peer, radio: Radio154) -> None:
     """`host` speaks first, so it is the host link: `other` gets error(link_in_use) and no events."""
     _configure_154(bench, host, radio, ("frame_start",))
@@ -2125,7 +2184,7 @@ def check_f9(bench: Bench) -> str:
 
 LINK_CHECKS = {"C1": check_c1, "C9": check_c9, "C11": check_c11, "C17": check_c17, "F1": check_f1}
 AIR_CHECKS = {"C2": check_c2, "C3": check_c3, "C4": check_c4, "C5": check_c5, "C6": check_c6, "C8": check_c8,
-              "C10": check_c10, "C13": check_c13, "C14": check_c14, "C15": check_c15, "C16": check_c16,
+              "C10": check_c10, "C13": check_c13, "C14": check_c14, "C15": check_c15, "C16": check_c16, "C19": check_c19,
               "F2": check_f2, "F3": check_f3, "F4": check_f4, "F5": check_f5, "F7": check_f7, "F8": check_f8,
               "F9": check_f9}
 OFFLINE_CHECKS = {"C12": check_c12}

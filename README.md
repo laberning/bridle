@@ -4,7 +4,7 @@
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](https://github.com/laberning/bridle/blob/main/LICENSE)
 
 <!-- generated from bridle.ksy by bridle gen-docs: version -->
-**Protocol version 0.6 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
+**Protocol version 0.7 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
 <!-- /generated -->
 
 This protocol connects a host, typically an ESP32, to a radio co-processor over a UART
@@ -140,7 +140,7 @@ the UART binding through a USB-UART adapter.
 
 | Item | UART (required) | USB CDC-ACM (optional) |
 |---|---|---|
-| Signalling | 1 000 000 baud, 8N1, no flow control, 3.3 V logic. A port may offer 115 200, 230 400, 460 800 or 921 600 as a build option; host and co-processor are then set to the same rate, which the protocol cannot negotiate. A host that receives with `ieee802154_oqpsk_250k` uses 460 800 baud or more: another transmitter's strobe (§5) can put a frame on the air every millisecond, each reaches the host as a `frame_start` and an `rx`, and a slower link cannot carry them, so the event queue overflows. | USB full speed; the line coding is ignored, except the 1200-baud rule below |
+| Signalling | 1 000 000 baud, 8N1, no flow control, 3.3 V logic. A port may offer 115 200, 230 400, 460 800 or 921 600 as a build option; host and co-processor are then set to the same rate, which the protocol cannot negotiate. A host that receives with `ieee802154_oqpsk_250k` and leaves `rx_min_psdu` at 0 uses 460 800 baud or more: another transmitter's strobe (§5) can put a frame on the air every millisecond, each reaches the host as a `frame_start` and an `rx`, and a slower link cannot carry them, so the event queue overflows. A host that sets `rx_min_psdu` to its smallest frame is not sent the short frames of a foreign strobe, and the strobe costs the link nothing. | USB full speed; the line coding is ignored, except the 1200-baud rule below |
 | Reset | Host GPIO to the co-processor's reset input, active low, one pulse of 10 ms. The host never pulses twice within 1 s: several bootloaders treat a double reset as "stay in bootloader". A reset also clears the host link claim (below). | No reset line: the host uses `soft_reset`, which also clears the claim; it says `hello` first, because only a `hello` takes a claim another host released or let expire. The host never sets the line coding to 1200 baud, because UF2 bootloaders treat that as "enter bootloader". |
 | After boot | The co-processor sends an unsolicited `ready` | The unsolicited `ready` is usually lost while the port enumerates, so the host sends `hello` after opening the port |
 | Closing | No signal: the co-processor cannot tell that the host is gone | The host closing the port drops DTR and RTS together, a signal the co-processor sees. DTR low with RTS high is a host that keeps the port open but does not read; it is not a close |
@@ -305,7 +305,9 @@ treats the frame as gone. During a transmission it is acked at once and applied 
   it to end or abort, as for `rx_on` without `force`.
 - After any frame on the current frequency ends (`rx`, or `rx_abort` not caused by a `tx`), the
   radio stays there for `hold_us` from that end. Each further frame restarts the hold. Scanning
-  then resumes with the next frequency in the list.
+  then resumes with the next frequency in the list. A frame that `rx_min_psdu` (§4) drops is a
+  frame here too: it starts or restarts the hold, so the radio stays on a frequency that carries a
+  strobe although the host is told nothing of its frames.
 - An `rx_scan` that arrives while a frame is arriving starts when that frame ends, as a retune
   without `force` does; it is acked at once. The frame was not the scan's, so it starts no hold.
 - `rx_on`, `idle` and `tx` on that radio end the scan; `tx` behaves as below.
@@ -466,16 +468,18 @@ sets `phy_profile` without the required params leaves the radio unconfigured (§
 | `0x0C` | `rx_len` | radio, gfsk_raw | u8: bytes captured after the sync word, 1…`max_payload`. Required. |
 | `0x0D` | `preamble_detect_bits` | radio, gfsk_raw | u8: preamble bits the radio needs before it looks for the sync word (8, 16, 24 or 32), fewer than the sync word has; a radio answers `param_range` for a value that is not. Default 8. |
 | `0x0E` | `sync_timeout_us` | radio, gfsk_raw | u32: after a preamble is detected, how long to wait for the sync word before `rx_abort(no_sync_after_preamble)`. 0 = the longest wait the radio supports, at least 1 s, so longer than any preamble it sends (a chip that cannot see a preamble end has no better bound). Default 0. |
+| `0x0F` | `rx_min_psdu` | radio, 802.15.4 | u8, 0…127 (a larger value is `param_range`): a received frame whose PHR length (the PSDU length including the FCS) is below this produces no `frame_start`, `rx` or `rx_abort`, whatever `event_mask` says, and is counted in `stats.rx_short`; it still counts as a frame for `rx_scan` (§3.1). Default 0: every frame is reported. |
 <!-- /generated -->
 
-Ids `0x0F–0x7F` are reserved for this spec, and `0x80–0xFF` are free for chip or board vendors.
+Ids `0x10–0x7F` are reserved for this spec, and `0x80–0xFF` are free for chip or board vendors.
 Board-level settings (TCXO voltage, RF switch wiring, PA selection) are not parameters: they
 belong in the firmware's board definition.
 
 **PHY profiles** (param `phy_profile`, radio descriptor `profiles` bit). Each profile defines what
 every radio that supports it does: the events it can send (`message.value` names the `frame_start`
 stage or the `rx` CRC state), the longest `then_rx` turnaround (a reply that starts this long
-after the main frame ends is received), and the standard preamble:
+after the main frame ends is received; it is a bound of the co-processor, not a timing that a
+protocol on top of Bridle has to use), and the standard preamble:
 
 <!-- generated from bridle.ksy by bridle gen-docs: phy_profile -->
 | Value | Name | Payload | Frame arriving from | CRC | Events | `then_rx` turnaround | Standard preamble |
@@ -498,6 +502,20 @@ starts the main frame of a `tx` within its `tx` latency after the command arrive
 On `gfsk_raw` the `frame_start(sync)` time may be derived: a chip that reports only a preamble and
 the end of a frame gives the earliest time the sync word could have ended. On 802.15.4 param `sfd`
 is required and every radio takes it; the FCS is generated on `tx` and checked on `rx`.
+
+**Short frames on 802.15.4.** The profile's `frame_start` point is SFD + PHR, so the length of a frame
+is known when the co-processor decides whether to report it. Param `rx_min_psdu` (`0x0F`, default 0)
+sets the smallest PHR length, FCS included, that the radio reports:
+
+- A frame below it produces no `frame_start`, no `rx` and no `rx_abort`, whatever `event_mask` says. A frame
+  with a bad FCS is dropped like any other.
+- It is counted only in `stats.rx_short`, not in `rx_ok`, `rx_crc_err` or `rx_abort`. The counter makes the
+  dropped frames visible without a message per frame.
+- It still counts as a frame for `rx_scan` (§3.1): it starts or restarts the hold.
+- With 0, every frame is reported.
+- A radio of the `gfsk_raw` profile answers `unsupported`, as for any param of another profile.
+- Like every profile param it returns to its default with `phy_profile`, so a host sends it after
+  `phy_profile` on every configuration.
 
 `gfsk_raw` has no length field, no whitening and no radio CRC: packet structure is the host's
 business. That is what lets one radio serve a protocol like 868 MHz io-homecontrol, whose frames
@@ -679,6 +697,10 @@ takes the place of an `rx`.
 - An unsolicited `ready` means the co-processor rebooted. Its `reset_cause` says why, and the host
   reconfigures every radio it uses. The same holds for the `ready` that answers a `hello` with
   `reset_cause` `link_takeover`: the radios are unconfigured.
+- A host reads the link in bounded slices and never lets per-message work, such as logging or tracing,
+  hold its main loop. The event stream of a busy band can arrive faster than a host can log it. A host
+  that falls behind reports message-counter gaps; those gaps come from its own backlog and are not link
+  faults, so the repeated-gap rule above applies to a host that keeps up with the stream.
 
 ## 8. Sequences
 
@@ -946,11 +968,11 @@ Over a link alone it runs C1, C9, C11, C17, F1 and the scenarios of §12 that ne
 against its own codec (`--offline` runs only that). Every other check, and every scenario with air
 traffic, is reported as skipped with the reason: they need a reference radio on the air. With
 `--sim` the runner is that radio, so it plays every scenario of the profiles the simulator offers,
-air steps and `expect_air` included, and runs C2 to C6, C8, C10, C13 to C16, F2 to F9 on a co-processor with a `gfsk_raw` radio, and C18 when it has two radios.
+air steps and `expect_air` included, and runs C2 to C6, C8, C10, C13 to C16, C19, F2 to F9 on a co-processor with a `gfsk_raw` radio, and C18 when it has two radios.
 
 With `--ref-port REF` a second co-processor, a board running any Bridle firmware with an 802.15.4
 radio that offers `strobe` and `scheduled_tx`, is the reference radio: `--port DUT --ref-port REF`
-runs the same checks C2 to C6, C8, C10, C13 and C15, C16 on hardware (C14 with `--port2`, the
+runs the same checks C2 to C6, C8, C10, C13, C15, C16 and C19 on hardware (C14 with `--port2`, the
 device's other link). The runner ties the two boards' `t_us` clocks together with a frame the
 reference radio sends and the device receives, places every frame with `tx.t_main_us`, and sends a
 train of frames closer together than one command can follow as one strobe. What it cannot do
@@ -1015,6 +1037,7 @@ build.
 | C7 | Retune guard and command timing | `rx_on` to another frequency during a reception is acked at once and applied after the frame; a newer `rx_on` replaces the pending retune and one to the current frequency cancels it; with `force` the retune is immediate and the frame is `rx_abort(forced_retune)`; `idle` during a reception is acked and drops the frame with neither `rx` nor `rx_abort`; `rx_on`, `idle` and `rx_scan` during a transmission are acked at once and applied after it; a frame that starts just after the profile's `rx_on` start latency is received |
 | C13 | Scan | Vector `rx_scan_io_idle`. A reference radio sends an 8-frame train (vector `tx_io_short_wake_strobe`) and its main frame, on each listed frequency in turn, 30 times at random phase. Every main frame is received, no strobe frame after the first received one is missed, and scanning resumes after `hold_us` |
 | C15 | Clear-channel check (only with radio cap `cca`) | Vector `tx_cca`. With the reference radio sending a continuous frame train on `freq_hz` at least 10 dB above the threshold: `error(channel_busy)` with a plausible level, and nothing on the air. With the channel quiet: the frame is sent within the start-latency bound. While `rx_scan` has the radio on another frequency, the check still measures `freq_hz` |
+| C19 | Short frames | Vector `set_params_io2g4_min_psdu` (`rx_min_psdu` 6) is accepted and echoed, with `frame_start`, CRC-error `rx` and `rx_abort` enabled. A reference radio sends a strobe of 510 frames of 5 bytes (vector `tx_io_wake_strobe`'s schedule) and its main frame: the host gets the main frame's `frame_start` and `rx` and no other event, `stats.rx_short` rises by the strobe frames the radio heard (at least 98 percent of them), `stats.rx_ok` by one and `rx_crc_err` and `rx_abort` not at all. A frame of exactly 6 bytes is reported. `rx_min_psdu` 128 is `param_range` naming the param, and on a `gfsk_raw` radio the param is `unsupported` |
 <!-- /generated -->
 
 **Profile `gfsk_raw`:**

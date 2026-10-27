@@ -5,8 +5,8 @@ meta:
   endian: le
   bit-endian: le
   ks-version: '0.11'
-  -protocol-version: '0.6'
-  -migration-from: '0.5'
+  -protocol-version: '0.7'
+  -migration-from: '0.6'
   -ranges:
     command: [0x01, 0x7f]
     reply: [0x80, 0xbf]
@@ -119,6 +119,7 @@ types:
             'param_id::rx_len': u1_value
             'param_id::preamble_detect_bits': u1_value
             'param_id::sync_timeout_us': u4_value
+            'param_id::rx_min_psdu': u1_value
 
   u1_value:
     seq:
@@ -553,6 +554,10 @@ types:
         type: u4
         doc: "`log` events dropped to keep room for other events (§6)."
         if: not _io.eof
+      - id: rx_short
+        type: u4
+        doc: "Frames dropped because their PSDU length was below the radio's `rx_min_psdu` (§4). Not counted in `rx_ok`, `rx_crc_err` or `rx_abort`."
+        if: not _io.eof
 
   error:
     seq:
@@ -714,6 +719,10 @@ enums:
       id: sync_timeout_us
       -scope: "radio, gfsk_raw"
       doc: "u32: after a preamble is detected, how long to wait for the sync word before `rx_abort(no_sync_after_preamble)`. 0 = the longest wait the radio supports, at least 1 s, so longer than any preamble it sends (a chip that cannot see a preamble end has no better bound). Default 0."
+    0x0f:
+      id: rx_min_psdu
+      -scope: "radio, 802.15.4"
+      doc: "u8, 0…127 (a larger value is `param_range`): a received frame whose PHR length (the PSDU length including the FCS) is below this produces no `frame_start`, `rx` or `rx_abort`, whatever `event_mask` says, and is counted in `stats.rx_short`; it still counts as a frame for `rx_scan` (§3.1). Default 0: every frame is reported."
   info_id:
     0x01:
       id: fw_version

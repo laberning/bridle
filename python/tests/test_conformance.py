@@ -131,6 +131,19 @@ class Lockstep(unittest.TestCase):
                 results = _sim(bug, scenarios=["idle_drops_a_frame_in_progress"], checks=[])
                 self.assertEqual(results[name].status, "FAIL", str(results[name]))
 
+    def test_each_short_frame_bug_fails_what_looks_for_it(self):
+        scenarios = ["short_frames_below_rx_min_psdu_are_dropped", "short_frame_with_bad_fcs_is_dropped"]
+        names = [f"scenario {n}" for n in scenarios]
+        for name in names + ["C19"]:
+            self.assertEqual(self.good[name].status, "PASS", str(self.good[name]))
+        cases = {"min-psdu-ignored": {"C19", *names}, "min-psdu-inclusive": {"C19", *names},
+                 "short-not-counted": {"C19", *names}, "short-no-hold": {names[0]}}
+        for bug, failing in cases.items():
+            with self.subTest(bug):
+                results = _sim(bug, checks=["C19"], scenarios=scenarios)
+                self.assertEqual({n for n, r in results.items() if r.status == "FAIL"}, failing,
+                                 {n: str(r) for n, r in results.items()})
+
     def test_a_gfsk_bug_leaves_the_other_gfsk_checks_alone(self):
         for bug, check in (("gfsk-cca-ignored", "F8"), ("gfsk-rx-len", "F4"), ("gfsk-sync-wrong", "F2")):
             with self.subTest(bug):

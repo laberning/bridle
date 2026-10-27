@@ -11,3 +11,4 @@ latest release.
 - [0005: The specification is released from its own repository](0005-the-specification-is-released-from-its-own-repository.md)
 - [0006: A host link claim expires](0006-a-host-link-claim-expires.md)
 - [0007: Recordings are migrated, not re-recorded](0007-recordings-are-migrated-not-re-recorded.md)
+- [0008: A receiver drops frames shorter than the host asked for](0008-a-receiver-drops-frames-shorter-than-the-host-asked-for.md)

@@ -63,6 +63,10 @@ The lockstep form has one bug per air-side check:
 - `gfsk-slow-turnaround` (F9): the receiver is ready 4 ms after a main frame, not 0.5
 - `gfsk-scan-hops-in-preamble` (F7): the scan hops on while a preamble is arriving
 - `gfsk-cca-ignored` (F8): the clear-channel check never finds the channel busy
+- `min-psdu-ignored` (scenarios `short_frames_below_rx_min_psdu_are_dropped`, `short_frame_with_bad_fcs_is_dropped`, C19): `rx_min_psdu` is accepted but every frame is reported
+- `min-psdu-inclusive` (the same): a frame whose length equals `rx_min_psdu` is dropped too
+- `short-no-hold` (the same): a dropped frame does not restart the scan hold
+- `short-not-counted` (the same, C19): a dropped frame is not counted in `stats.rx_short`
 - `refused-scan-idles` (scenario `rx_scan_refused_keeps_receive_state`): a refused `rx_scan` leaves the radio idle
 - `both-radios-active` (C18): a command to one radio does not idle the other
 """
@@ -620,7 +624,8 @@ class SimStub:
         self.last_command = 0        # when the host link last sent a valid command (µs)
         self.dtr = [True, True]      # link 1 is USB-like; link 0 has no DTR (README.md §11.1)
         self.held = [False, False]
-        self.stats = {"rx_ok": 0, "rx_crc_err": 0, "rx_overflow": 0, "tx_ok": 0, "link_err": 0, "log_dropped": 0}
+        self.stats = {"rx_ok": 0, "rx_crc_err": 0, "rx_overflow": 0, "tx_ok": 0, "link_err": 0, "log_dropped": 0,
+                      "rx_short": 0}
         self.reset_protocol_state()
         for link in (0, 1):
             self.write(link, "ready", sim_ready(cause))
@@ -633,6 +638,7 @@ class SimStub:
         self.queue: list[dict] = []
         self.overflow = 0
         self.sfd = self.profile_set = None
+        self.min_psdu = 0  # param `rx_min_psdu`
         self.mask: set[str] = set()
         self.mode, self.freq, self.ready_at = "idle", 0, 0
         self.locked = self.pending_tune = None
@@ -894,13 +900,16 @@ class SimStub:
         """All or nothing, like the gfsk unit's: every TLV is checked first and the first bad one refuses the command."""
         if f["radio"] == 1:
             return self.g.set_params(link, seq, f)
-        known = ("event_mask",) if f["radio"] == bridle.DEVICE_SCOPE else ("phy_profile", "sfd", "tx_power_dbm")
+        known = ("event_mask",) if f["radio"] == bridle.DEVICE_SCOPE else \
+            ("phy_profile", "sfd", "tx_power_dbm", "rx_min_psdu")
         for i, param in enumerate(f["params"]):
             if isinstance(param["id"], int) or param["id"] not in known:
                 pid = param["id"] if isinstance(param["id"], int) else bridle.PARAM_ID[param["id"]]
                 return self.error(link, seq, "unsupported", pid)
             if param["id"] == "phy_profile" and i != 0:
                 return self.error(link, seq, "param_range", bridle.PARAM_ID["phy_profile"])
+            if param["id"] == "rx_min_psdu" and param["value"] > 127:
+                return self.error(link, seq, "param_range", bridle.PARAM_ID["rx_min_psdu"])
         if self.tx_busy and f["radio"] != bridle.DEVICE_SCOPE and self.bug != "param-during-tx":
             return self.error(link, seq, "busy", 0)
         applied = []
@@ -909,9 +918,11 @@ class SimStub:
             if param["id"] == "tx_power_dbm":
                 value = max(RADIO_154["tx_power_min_dbm"], min(RADIO_154["tx_power_max_dbm"], value))
             elif param["id"] == "phy_profile":
-                self.profile_set, self.sfd = True, None
+                self.profile_set, self.sfd, self.min_psdu = True, None, 0
             elif param["id"] == "sfd":
                 self.sfd = value
+            elif param["id"] == "rx_min_psdu":
+                self.min_psdu = value
             elif param["id"] == "event_mask":
                 self.mask = {bit for bit, on in value.items() if on}
                 continue
@@ -941,14 +952,27 @@ class SimStub:
         if self.ready_at + 32 > frame["sync"]:
             return
         self.locked = frame
+        if self.is_short(frame):
+            return
         if "frame_start" in self.mask:
             self.event("frame_start", {"radio": 0, "t_us": frame["sync"] % (1 << 32), "freq_hz": frame["freq"],
                                        "stage": "sync"})
+
+    def is_short(self, frame: dict) -> bool:
+        """The PHR length (the PSDU with its FCS) is below `rx_min_psdu`: the frame produces no event."""
+        if self.bug == "min-psdu-ignored":
+            return False
+        return len(frame["psdu"]) < self.min_psdu + (1 if self.bug == "min-psdu-inclusive" else 0)
 
     def on_end(self, frame: dict) -> None:
         if self.locked is not frame:
             return
         self.locked = None
+        if self.is_short(frame):
+            if self.bug != "short-not-counted":
+                self.stats["rx_short"] += 1
+            self.after_frame(short=True)
+            return
         collided = any(o is not frame and o["freq"] == frame["freq"] and o["start"] < frame["end"] and
                        o["end"] > frame["start"] for o in self.frames)
         good = fcs_ok(frame["psdu"]) and not collided
@@ -961,6 +985,10 @@ class SimStub:
                               "payload": frame["psdu"].hex()})
             if "log" in self.mask:
                 self.event("log", {"level": "info", "text": "rx"})
+        self.after_frame()
+
+    def after_frame(self, short: bool = False) -> None:
+        """What follows any frame that ended, reported or dropped: a pending retune, then the scan's hold."""
         if self.pending_tune is not None:
             freq, self.pending_tune = self.pending_tune, None
             self.retune(freq)
@@ -968,7 +996,7 @@ class SimStub:
                 (ack_link, ack_seq), self.pending_ack = self.pending_ack, None
                 self.reply(ack_link, "ack", {"cmd_seq": ack_seq})
         if self.scan is not None:
-            self.frame_ended_in_scan()
+            self.frame_ended_in_scan(short)
 
     # === Receive, retune, scan ===
 
@@ -1023,9 +1051,9 @@ class SimStub:
         scan["due"] = self.now + scan["dwell"]
         self.arm_scan(scan["due"])
 
-    def frame_ended_in_scan(self) -> None:
+    def frame_ended_in_scan(self, short: bool = False) -> None:
         scan = self.scan
-        if scan["hold"] and self.bug != "scan-no-hold":
+        if scan["hold"] and self.bug != "scan-no-hold" and not (self.bug == "short-no-hold" and short):
             scan["hold_until"] = max(scan["hold_until"], self.now + scan["hold"])
             scan["due"] = max(scan["due"], scan["hold_until"])
         self.arm_scan(scan["due"])
@@ -1185,7 +1213,8 @@ if __name__ == "__main__":
             "both-radios-active", "ack-after-retune", "gfsk-slow-turnaround", "refused-scan-idles", "no-ack-for-idle", "set-params-partial",
             "retune-keeps-first", "cancel-ignored", "tx-defers-ack", "tx-drops-commands", "slow-listen",
             "gfsk-slow-listen", "idle-aborts-frame", "idle-delivers-frame", "no-release-on-close", "takeover-by-any",
-            "takeover-keeps-radios", "no-expiry"]
+            "takeover-keeps-radios", "no-expiry", "min-psdu-ignored", "min-psdu-inclusive", "short-no-hold",
+            "short-not-counted"]
     parser.add_argument("--bug", choices=bugs)
     parser.add_argument("--control-fd-in", type=int)
     parser.add_argument("--control-fd-out", type=int)

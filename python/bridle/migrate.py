@@ -142,6 +142,22 @@ def _step_0_5_to_0_6(recording: dict) -> None:
     retarget_header(recording, "0.5", "0.6")
 
 
+@step("0.6", "0.7")
+def _step_0_6_to_0_7(recording: dict) -> None:
+    """0.6 -> 0.7: `ready` reports `proto_minor` 7. The new param `rx_min_psdu` is absent from a 0.6 recording, which
+    means 0 (every frame is reported), and a shorter `stats` body is read as far as it goes, so nothing else changes."""
+    for index, msg in enumerate(recording["messages"]):
+        if msg["msg_type"] != "ready":
+            continue
+        f = msg["fields"]
+        if (f["proto_major"], f["proto_minor"]) != (0, 6):
+            raise MigrationRefused(f"message {index}: a ready reports protocol {f['proto_major']}.{f['proto_minor']}, "
+                                   "not 0.6; the recording is not a 0.6 conversation")
+        f["proto_minor"] = 7
+        reencode(msg)
+    retarget_header(recording, "0.6", "0.7")
+
+
 def load_text(path: Path) -> tuple[dict, bytes]:
     """(recording, the file's bytes)."""
     raw = path.read_bytes()
