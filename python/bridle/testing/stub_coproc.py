@@ -67,7 +67,22 @@ The lockstep form has one bug per air-side check:
 - `min-psdu-inclusive` (the same): a frame whose length equals `rx_min_psdu` is dropped too
 - `short-no-hold` (the same): a dropped frame does not restart the scan hold
 - `short-not-counted` (the same, C19): a dropped frame is not counted in `stats.rx_short`
+- `rssi-cached` (C20, F10): `get_rssi` answers with the level of 5 ms ago, a cache, not a reading taken after the command
+- `rssi-no-reading` (C20, F10): `get_rssi` answers −127, as if no reading existed, until the receiver has listened for 1 ms
+- `rssi-not-held` (C20, F10): `get_rssi` answers at once, with the quiet level, while the receiver is still starting
+- `rssi-slow` (C20, F10, with a stated reply bound): `get_rssi` is answered 8 ms late
+- `scan-cuts-frame` (scenarios `get_rssi_behind_a_waiting_scan_is_busy`, `gfsk_get_rssi_behind_a_waiting_scan_is_busy`): an `rx_scan` that arrives while a frame is arriving starts at once and cuts the frame, instead of waiting for it
+- `rssi-held-behind-retune` (scenarios `get_rssi_behind_a_waiting_retune_is_busy`, `gfsk_get_rssi_behind_a_waiting_retune_is_busy`): `get_rssi` behind a retune that waits for a frame is held until the retune applies, not refused `busy`
+- `rssi-stays-busy` (the same scenarios): once `get_rssi` was answered `busy` behind a waiting retune, it is answered
+  `busy` after the retune has applied too
+- `rssi-held-over-send` (C20, F10): after a `tx`, `get_rssi` answers with the level from before it until the next
+  retune, a cache the send did not refresh
+- `waiting-outlives-idle` (scenario `a_later_command_replaces_one_that_waits`): an `idle` does not replace a retune that
+  waits for a frame, so `get_rssi` stays `busy` after a later `rx_on` and the old retune is applied at the next frame end
+- `refused-tx-idles` (C17): a `tx` refused as too long idles the radio that was receiving
 - `refused-scan-idles` (scenario `rx_scan_refused_keeps_receive_state`): a refused `rx_scan` leaves the radio idle
+- `refused-drops-waiting` (scenario `a_refused_command_leaves_a_waiting_one_waiting`): a refused `rx_scan` drops a
+  retune that waits for a frame, and a `tx` refused `busy` drops an `rx_on` that waits for the transmission
 - `both-radios-active` (C18): a command to one radio does not idle the other
 """
 
@@ -230,6 +245,11 @@ def sim_ready(cause: str, cmd_seq: int = 0) -> dict:
 
 CLAIM_EXPIRY_US = 60_000_000  # README.md §2.1: a host link expires after 60 s without a valid command
 RAMP_US = 40
+QUIET_DBM = -95  # the level of a channel with nothing on it
+RSSI_CACHE_AGE_US = 5000  # bug `rssi-cached`: how old the level it answers with is
+RSSI_NO_READING_DBM = -127  # bug `rssi-no-reading`: the level of "no reading yet"
+RSSI_WARM_UP_US = 1000  # bug `rssi-no-reading`: how long after the receiver starts it has no reading
+RSSI_SLOW_US = 8000  # bug `rssi-slow`: how late the reply is
 LEAD_US = 60  # a tx with no time given starts this long after its command
 EVENT_KINDS = ("frame_start", "rx", "rx_abort", "log")  # what the queue may drop, in the sense of spec §6
 
@@ -273,6 +293,9 @@ class GfskUnit:
         self.receiving = False
         self.awaiting = self.locked = None
         self.pending_tune = None
+        self.pending_scan: dict | None = None  # an rx_scan that waits for the frame in progress (README.md §2.2)
+        self.held_rssi: list[tuple[int, int]] = []  # bug `rssi-held-behind-retune`: (link, seq) waiting for the retune
+        self.rssi_stuck = False  # bug `rssi-stays-busy`: get_rssi answered busy once, and so ever after
         self.scan: dict | None = None
         self.token = 0  # bumped whenever what was scheduled must not run any more
         self.tx_busy = False
@@ -353,6 +376,12 @@ class GfskUnit:
             return self.s.error(link, seq, "busy")
         if msg == "get_rssi" and not self.listening():
             return self.s.error(link, seq, "not_receiving")
+        if msg == "get_rssi" and (self.pending_tune is not None or self.pending_scan is not None or self.rssi_stuck):
+            if self.s.bug == "rssi-held-behind-retune" and self.pending_tune is not None:
+                self.held_rssi.append((link, seq))
+                return
+            self.rssi_stuck = self.s.bug == "rssi-stays-busy"
+            return self.s.error(link, seq, "busy")
         if msg == "tx" and self.tx_busy:
             return self.s.error(link, seq, "busy")
         if msg in ("rx_on", "rx_scan", "idle"):
@@ -366,16 +395,21 @@ class GfskUnit:
             self.go_idle()
         elif msg == "rx_scan":
             self.s.idle_other(1)
-            self.start_scan(f)
+            if self.receiving and self.listening() and self.s.bug != "scan-cuts-frame":
+                self.pending_scan, self.pending_tune = f, None  # starts when the frame ends, as a retune does
+            else:
+                self.pending_scan = None
+                self.start_scan(f)
         elif msg == "tx":
             self.s.idle_other(1)
             self.transmit(link, seq, f)
         elif msg == "get_rssi":
-            self.s.reply(link, "rssi", {"cmd_seq": seq, "radio": 1, "rssi_dbm": self.s.energy(self.freq, self.s.now)})
+            self.s.answer_rssi(link, seq, 1, self.freq, self.ready_at)
 
     def receive_on(self, freq: int, force: bool) -> None:
         """`rx_on`: receive on `freq`; on another frequency that is a retune (README.md section 3.1); a scan ends."""
         self.stop_scan()
+        self.pending_scan = None  # an rx_on ends a scan, a waiting one too
         if self.mode != "rx":
             self.start_rx(freq)
         elif freq == self.freq:
@@ -385,6 +419,9 @@ class GfskUnit:
 
     def go_idle(self) -> None:
         self.token += 1
+        self.pending_scan = None  # an idle replaces a command that waits (README.md §2.2)
+        if self.s.bug != "waiting-outlives-idle":
+            self.pending_tune = None
         self.mode, self.receiving, self.awaiting, self.locked = "idle", False, None, None
 
     # === Receive ===
@@ -464,6 +501,10 @@ class GfskUnit:
         if self.pending_tune is not None:
             freq, self.pending_tune = self.pending_tune, None
             self.retune(freq)
+        elif self.pending_scan is not None:
+            scan, self.pending_scan = self.pending_scan, None
+            self.start_scan(scan)  # the frame was not the scan's: no hold
+            return
         elif restart:
             self.retune(self.freq)
         if self.scan is not None:
@@ -473,7 +514,11 @@ class GfskUnit:
 
     def retune(self, freq: int) -> None:
         self.token += 1
+        self.s.rssi_held.pop(1, None)
         self.freq, self.ready_at = freq, self.s.now + self.RX_START_US
+        for link, seq in self.held_rssi:
+            self.s.answer_rssi(link, seq, 1, self.freq, self.ready_at)
+        self.held_rssi = []
         self.look_around()
 
     def tune(self, freq: int, force: bool) -> None:
@@ -524,6 +569,8 @@ class GfskUnit:
     # === Transmit ===
 
     def transmit(self, link: int, seq: int, f: dict) -> None:
+        self.s.hold_rssi_over_send(1, f["freq_hz"])
+        self.pending_scan = self.pending_tune = None  # a tx replaces a command that waits (README.md §2.2)
         self.stop_scan()
         self.token += 1
         token, epoch = self.token, self.s.epoch
@@ -642,6 +689,10 @@ class SimStub:
         self.mask: set[str] = set()
         self.mode, self.freq, self.ready_at = "idle", 0, 0
         self.locked = self.pending_tune = None
+        self.pending_scan: dict | None = None  # an rx_scan that waits for the frame in progress (README.md §2.2)
+        self.held_rssi: list[tuple[int, int]] = []  # bug `rssi-held-behind-retune`
+        self.rssi_stuck = False  # bug `rssi-stays-busy`: get_rssi answered busy once, and so ever after
+        self.rssi_held: dict[int, int] = {}  # bug `rssi-held-over-send`: per radio, the level from before its last tx
         self.pending_ack: tuple[int, int] | None = None  # bug `ack-after-retune`: the ack waits for the retune
         self.after_tx: tuple[str, dict] | None = None  # an rx_on, idle or rx_scan that arrived during a transmission
         self.tx_acks: list[tuple[int, int]] = []  # bug `tx-defers-ack`: acks that wait for the transmission to end
@@ -787,16 +838,28 @@ class SimStub:
         if msg in ("rx_on", "tx", "rx_scan", "get_rssi") and not self.configured:
             return self.error(link, seq, "not_configured")
         if msg == "tx" and len(f["payload"]) // 2 > RADIO_154["max_payload"]:
+            if self.bug == "refused-tx-idles":
+                self.mode, self.locked = "idle", None
             return self.error(link, seq, "payload_too_long")
         if msg == "rx_scan" and f["dwell_us"] < 200:
             if self.bug == "refused-scan-idles":
                 self.mode, self.locked = "idle", None
+            if self.bug == "refused-drops-waiting":
+                self.pending_tune = None
             return self.error(link, seq, "param_range", bridle.field_index("rx_scan", "dwell_us"))
         if msg == "get_rssi" and self.tx_busy:
             return self.error(link, seq, "busy")
         if msg == "get_rssi" and self.mode not in ("rx", "scan"):
             return self.error(link, seq, "not_receiving")
+        if msg == "get_rssi" and (self.pending_tune is not None or self.pending_scan is not None or self.rssi_stuck):
+            if self.bug == "rssi-held-behind-retune" and self.pending_tune is not None:
+                self.held_rssi.append((link, seq))
+                return
+            self.rssi_stuck = self.bug == "rssi-stays-busy"
+            return self.error(link, seq, "busy")
         if msg == "tx" and self.tx_busy:
+            if self.bug == "refused-drops-waiting":
+                self.after_tx = None
             return self.error(link, seq, "busy")
         if msg == "tx" and "t_main_us" in f and "strobe" in f and self.bug != "late-strobe-accepted":
             first_ns = (f["t_main_us"] - self.now) * 1000 - f["strobe"]["main_gap_ns"] - (
@@ -827,6 +890,9 @@ class SimStub:
             self.receive_on(f["freq_hz"], f["force"])
         elif msg == "idle":
             self.stop_scan()
+            self.pending_scan = None  # an idle replaces a command that waits (README.md §2.2)
+            if self.bug != "waiting-outlives-idle":
+                self.pending_tune = None
             if self.bug != "no-ack-for-idle":
                 self.reply(link, "ack", {"cmd_seq": seq})
             if self.locked and self.bug == "idle-aborts-frame" and "rx_abort" in self.mask:
@@ -837,12 +903,44 @@ class SimStub:
         elif msg == "rx_scan":
             self.idle_other(0)
             self.reply(link, "ack", {"cmd_seq": seq})
-            self.start_scan(f)
+            if self.locked and self.mode in ("rx", "scan") and self.bug != "scan-cuts-frame":
+                self.pending_scan, self.pending_tune = f, None  # starts when the frame ends, as a retune does
+            else:
+                self.pending_scan = None
+                self.start_scan(f)
         elif msg == "tx":
             self.idle_other(0)
             self.transmit(link, seq, f)
         elif msg == "get_rssi":
-            self.reply(link, "rssi", {"cmd_seq": seq, "radio": 0, "rssi_dbm": self.energy(self.freq, self.now)})
+            self.answer_rssi(link, seq, 0, self.freq, self.ready_at)
+
+    def hold_rssi_over_send(self, radio: int, freq: int) -> None:
+        """Bug `rssi-held-over-send`: keep the level a `tx` finds, which `get_rssi` answers until the next retune."""
+        if self.bug == "rssi-held-over-send":
+            self.rssi_held[radio] = self.energy(freq, self.now)
+
+    def answer_rssi(self, link: int, seq: int, radio: int, freq: int, ready_at: int) -> None:
+        """`get_rssi` (README.md §3.1): the level is read on `freq` once the receiver listens, which is after the command
+        arrives, and the reply waits for it."""
+        arrived = self.now
+        when = arrived if self.bug == "rssi-not-held" else max(arrived, ready_at)
+        when += RSSI_SLOW_US if self.bug == "rssi-slow" else 0
+
+        def reply() -> None:
+            now = self.now
+            if self.bug == "rssi-cached":
+                level = self.energy(freq, now - RSSI_CACHE_AGE_US)
+            elif self.bug == "rssi-no-reading" and now < ready_at + RSSI_WARM_UP_US:
+                level = RSSI_NO_READING_DBM
+            elif self.bug == "rssi-not-held" and now < ready_at:
+                level = QUIET_DBM  # the receiver is not on yet
+            elif self.bug == "rssi-held-over-send" and radio in self.rssi_held:
+                level = self.rssi_held[radio]
+            else:
+                level = self.energy(freq, now)
+            self.reply(link, "rssi", {"cmd_seq": seq, "radio": radio, "rssi_dbm": level})
+
+        self.at(when, reply)  # after what is already due now, such as a frame that has just gone onto the air
 
     def during_tx(self, link: int, msg: str, seq: int, f: dict) -> None:
         """`rx_on`, `idle` or `rx_scan` while the radio transmits: acked at once, applied when the transmission ends
@@ -877,6 +975,7 @@ class SimStub:
         """`rx_on` on radio 0: receive on `freq`; another frequency is a retune, deferred while a frame arrives
         (README.md section 3.1) and cancelled by a later `rx_on` on the current one; a scan ends."""
         was_scan = self.mode == "scan"
+        self.pending_scan = None  # an rx_on ends a scan, a waiting one too
         self.stop_scan()
         if self.mode != "rx":
             self.start_rx(freq)
@@ -933,7 +1032,7 @@ class SimStub:
 
     def energy(self, freq: int, t: float) -> int:
         levels = [fr["level"] for fr in self.frames if fr["freq"] == freq and fr["start"] <= t < fr["end"]]
-        return max(levels, default=-95)
+        return max(levels, default=QUIET_DBM)
 
     def add_frame(self, frame: dict) -> None:
         """Put a frame on the air now-or-later: the air holds it from its start, receivers see its start, its
@@ -995,6 +1094,10 @@ class SimStub:
             if self.pending_ack is not None:
                 (ack_link, ack_seq), self.pending_ack = self.pending_ack, None
                 self.reply(ack_link, "ack", {"cmd_seq": ack_seq})
+        elif self.pending_scan is not None:
+            scan, self.pending_scan = self.pending_scan, None
+            self.start_scan(scan)  # the frame was not the scan's: no hold
+            return
         if self.scan is not None:
             self.frame_ended_in_scan(short)
 
@@ -1008,7 +1111,11 @@ class SimStub:
         self.mode, self.freq, self.ready_at, self.locked = "rx", freq, self.now + self.listen_delay(), None
 
     def retune(self, freq: int) -> None:
+        self.rssi_held.pop(0, None)
         self.freq, self.ready_at, self.locked = freq, self.now + self.listen_delay(), None
+        for link, seq in self.held_rssi:
+            self.answer_rssi(link, seq, 0, self.freq, self.ready_at)
+        self.held_rssi = []
 
     def tune(self, freq: int, force: bool) -> None:
         if self.mode not in ("rx", "scan"):
@@ -1032,6 +1139,7 @@ class SimStub:
 
     def start_scan(self, f: dict) -> None:
         self.stop_scan()
+        self.rssi_held.pop(0, None)
         self.mode, self.freq, self.ready_at, self.locked = "scan", f["freqs_hz"][0], self.now + RAMP_US, None
         self.scan = {"freqs": f["freqs_hz"], "dwell": f["dwell_us"], "hold": f["hold_us"], "idx": 0,
                      "due": self.now + f["dwell_us"], "hold_until": 0, "token": 0}
@@ -1061,6 +1169,8 @@ class SimStub:
     # === Transmit ===
 
     def transmit(self, link: int, seq: int, f: dict) -> None:
+        self.hold_rssi_over_send(0, f["freq_hz"])
+        self.pending_scan = self.pending_tune = None  # a tx replaces a command that waits (README.md §2.2)
         self.stop_scan()
         if self.locked:
             self.locked = None
@@ -1210,10 +1320,13 @@ if __name__ == "__main__":
             "late-rx", "overflow-silent", "scan-no-hold", "both-links", "cca-ignored", "logs-first",
             "param-during-tx", "late-strobe-accepted", "gfsk-sync-wrong", "gfsk-short-preamble", "gfsk-rx-len",
             "gfsk-no-timeout", "gfsk-retune-cuts-frame", "gfsk-scan-hops-in-preamble", "gfsk-cca-ignored",
-            "both-radios-active", "ack-after-retune", "gfsk-slow-turnaround", "refused-scan-idles", "no-ack-for-idle", "set-params-partial",
+            "both-radios-active", "ack-after-retune", "gfsk-slow-turnaround", "refused-scan-idles", "no-ack-for-idle",
+            "set-params-partial",
             "retune-keeps-first", "cancel-ignored", "tx-defers-ack", "tx-drops-commands", "slow-listen",
             "gfsk-slow-listen", "idle-aborts-frame", "idle-delivers-frame", "no-release-on-close", "takeover-by-any",
-            "takeover-keeps-radios", "no-expiry", "min-psdu-ignored", "min-psdu-inclusive", "short-no-hold",
+            "takeover-keeps-radios", "no-expiry", "rssi-cached", "rssi-no-reading", "rssi-not-held", "rssi-slow",
+            "rssi-held-over-send", "rssi-held-behind-retune", "scan-cuts-frame", "rssi-stays-busy",
+            "waiting-outlives-idle", "refused-drops-waiting", "refused-tx-idles", "min-psdu-ignored", "min-psdu-inclusive", "short-no-hold",
             "short-not-counted"]
     parser.add_argument("--bug", choices=bugs)
     parser.add_argument("--control-fd-in", type=int)

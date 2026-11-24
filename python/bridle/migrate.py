@@ -158,6 +158,48 @@ def _step_0_6_to_0_7(recording: dict) -> None:
     retarget_header(recording, "0.6", "0.7")
 
 
+RETIRED_IN_0_8_PARAMS = {"antenna": 0x05, "fem_mode": 0x06}  # the param ids README.md §10.1 retired in 0.8
+RETIRED_IN_0_8_CAPS = ("antenna_diversity", "fem_control")  # the radio capability bits 4 and 5, retired with them
+
+
+@step("0.7", "0.8")
+def _step_0_7_to_0_8(recording: dict) -> None:
+    """0.7 -> 0.8: `ready` reports `proto_minor` 8. Two things cannot be translated and are refused, naming the message:
+    a `set_params` or `params_ack` that carries the retired param `antenna` or `fem_mode`, and a radio descriptor that
+    sets the retired capability `antenna_diversity` or `fem_control`; a 0.8 co-processor would answer the first
+    `unsupported` and never sets the second. A reading in an `rssi` reply is what the radio reported and stays: 0.8
+    states what a reading means (§3.1) but does not rewrite what an older co-processor answered."""
+    for radio in recording["header"].get("radios", []):
+        retired = [name for name in RETIRED_IN_0_8_CAPS if radio.get("caps", {}).get(name)]
+        if retired:
+            raise MigrationRefused(f"the header's radio {radio['radio']} sets the capability {retired[0]}, which 0.8 "
+                                   "retired; re-record the recording or retire it with a note on what it pinned "
+                                   "(README.md §12.1)")
+    for index, msg in enumerate(recording["messages"]):
+        f = msg["fields"]
+        if msg["msg_type"] in ("set_params", "params_ack"):
+            for param in f.get("params", f.get("applied", [])):
+                if param["id"] in RETIRED_IN_0_8_PARAMS or param["id"] in RETIRED_IN_0_8_PARAMS.values():
+                    raise MigrationRefused(f"message {index}: a {msg['msg_type']} carries the param {param['id']!r}, "
+                                           "which 0.8 retired; the recording pins a 0.7 behaviour, so re-record it or "
+                                           "retire it with a note on what it pinned (README.md §12.1)")
+        if msg["msg_type"] != "ready":
+            continue
+        for info in f["info"]:
+            caps = info["value"].get("caps", {}) if info["id"] == "radio" else {}
+            retired = [name for name in RETIRED_IN_0_8_CAPS if caps.get(name)]
+            if retired:
+                raise MigrationRefused(f"message {index}: a radio descriptor sets the capability {retired[0]}, which 0.8 "
+                                       "retired; re-record the recording or retire it with a note on what it pinned "
+                                       "(README.md §12.1)")
+        if (f["proto_major"], f["proto_minor"]) != (0, 7):
+            raise MigrationRefused(f"message {index}: a ready reports protocol {f['proto_major']}.{f['proto_minor']}, "
+                                   "not 0.7; the recording is not a 0.7 conversation")
+        f["proto_minor"] = 8
+        reencode(msg)
+    retarget_header(recording, "0.7", "0.8")
+
+
 def load_text(path: Path) -> tuple[dict, bytes]:
     """(recording, the file's bytes)."""
     raw = path.read_bytes()

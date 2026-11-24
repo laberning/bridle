@@ -1,6 +1,6 @@
 # ADR 0003: A profile states what every radio of it does
 
-**Status:** Accepted
+**Status:** Accepted, amended by [ADR 0011](0011-antenna-and-front-end-control-are-retired.md) (the capabilities `antenna_diversity` and `fem_control` are retired)
 
 ## Context
 
@@ -27,7 +27,7 @@ modulation: `gfsk_raw` has no framing and no CRC, so a wake-up is a long per-pac
   the start latencies (`rx_on` to listening, `tx` to main frame, with and without `cca`). The
   conformance checks test these once.
 - **Radio capabilities exist only for what varies between radios**: `strobe`, `scheduled_tx`,
-  `rx_scan`, `cca`, `antenna_diversity`, `fem_control`. The radio descriptor adds `chip`,
+  `rx_scan`, `cca`. The radio descriptor adds `chip`,
   `max_preamble_bytes` and `strobe_jitter_us`, so a host checks "a preamble of up to 4096 bytes" at the
   handshake instead of at the first wake-up.
 - **`gfsk_raw` is raw.** It sends a preamble, a sync word and the bytes it is given, and receives

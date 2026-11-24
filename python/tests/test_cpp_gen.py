@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import yaml
@@ -41,7 +42,16 @@ class EnumsHeader(unittest.TestCase):
             for field, bit, _ in bits:
                 self.assertIn(f"static constexpr uint{width}_t {field.upper()} = uint{width}_t(1) << {bit};", self.text)
         caps = next(bits for name, _, bits in cpp_gen._bit_groups() if name == "radio_caps")
-        self.assertEqual([f for f, _, _ in caps], bridle.RADIO_CAPS_BITS, "bit order follows the .ksy")
+        self.assertEqual([(f, bit) for f, bit, _ in caps],
+                         [(f, i) for i, f in enumerate(bridle.RADIO_CAPS_BITS) if not bridle.is_reserved(f)],
+                         "a bit keeps its number, a retired one is no mask")
+        self.assertNotIn("RETIRED_4", self.text)
+
+    def test_the_get_rssi_reply_bound_is_a_constant_only_once_it_is_stated(self):
+        with unittest.mock.patch.object(bridle, "rssi_reply_bound_us", return_value=None):
+            self.assertNotIn("RSSI_REPLY_US", cpp_gen.enums_header(), "pending: no constant, a port that uses one does not build")
+        with unittest.mock.patch.object(bridle, "rssi_reply_bound_us", return_value=450):
+            self.assertIn("static constexpr uint32_t RSSI_REPLY_US = 450;", cpp_gen.enums_header())
 
     def test_carries_the_protocol_version(self):
         self.assertIn(f"PROTO_MAJOR = {bridle.PROTO_MAJOR};", self.text)

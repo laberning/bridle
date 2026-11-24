@@ -13,6 +13,7 @@ import io
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from bridle import air
@@ -42,6 +43,141 @@ def _sim(*bug: str, checks=None, scenarios=None) -> dict[str, conformance.Result
     finally:
         session.close()
     return {r.name: r for r in results}
+
+
+class FakeProcess:
+    """What `subprocess.run` returns."""
+
+    def __init__(self, returncode: int = 0, stderr: str = ""):
+        self.returncode, self.stderr, self.stdout = returncode, stderr, ""
+
+
+class CarrierHookCommand(unittest.TestCase):
+    """The external transmitter of `--ref-cmd` (README.md §11): the runner appends the frequency and start or stop."""
+
+    def test_the_runner_appends_the_frequency_and_the_action(self):
+        calls = []
+        hook = conformance.CarrierHook(["any-tool", "--flag"], run=lambda argv, **_: calls.append(argv) or FakeProcess())
+        hook.start(868_950_000)
+        hook.stop()
+        hook.stop()  # nothing is on the air: no call
+        self.assertEqual(calls, [["any-tool", "--flag", "868950000", "start"], ["any-tool", "--flag", "868950000", "stop"]])
+
+    def test_a_new_carrier_stops_the_old_one_first(self):
+        calls = []
+        hook = conformance.CarrierHook(["t"], run=lambda argv, **_: calls.append(argv[1:]) or FakeProcess())
+        hook.start(1)
+        hook.start(2)
+        self.assertEqual(calls, [["1", "start"], ["1", "stop"], ["2", "start"]])
+
+    def test_a_failing_or_missing_command_skips_the_check(self):
+        failing = conformance.CarrierHook(["t"], run=lambda argv, **_: FakeProcess(3, "no transmitter"))
+        with self.assertRaisesRegex(conformance.Skip, r"failed for `start 5` \(exit 3\): no transmitter"):
+            failing.start(5)
+
+        def missing(argv, **_):
+            raise FileNotFoundError(argv[0])
+        with self.assertRaisesRegex(conformance.Skip, "could not be run"):
+            conformance.CarrierHook(["nothing"], run=missing).start(5)
+
+    def test_a_real_command_is_called_with_the_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "calls.txt"
+            hook = conformance.CarrierHook([sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(' '.join(sys.argv[2:]) + '\\n')",
+                                            str(log)])
+            hook.start(2_440_000_000)
+            hook.stop()
+            self.assertEqual(log.read_text().split("\n")[:2], ["2440000000 start", "2440000000 stop"])
+
+    def test_the_external_driver_gives_a_carrier_and_nothing_else(self):
+        started = []
+        hook = conformance.CarrierHook(["t"], run=lambda argv, **_: started.append(argv[1:]) or FakeProcess())
+        driver = conformance.ExternalAirDriver(hook, clock=lambda: 10.0, sleep=lambda s: None)
+        self.assertEqual(driver.carrier(2_440_000_000, -50, 20_000), 10_000_000 + 20_000)
+        self.assertEqual(started, [["2440000000", "start"]])
+        with self.assertRaises(conformance.Skip):
+            driver.send(2_440_000_000, b"")
+        with self.assertRaises(conformance.Skip):
+            driver.gfsk_transmissions()
+
+
+class CarrierLeftOn(unittest.TestCase):
+    """A check that ends early with the external carrier on: the runner stops it before the next check."""
+
+    def test_the_runner_stops_a_carrier_a_failing_check_left_on(self):
+        calls = []
+        hook = conformance.CarrierHook(["t"], run=lambda argv, **_: calls.append(argv[1:]) or FakeProcess())
+
+        def leaves_it_on(bench):
+            bench.hook.start(5)
+            raise conformance.CheckFailed("no reading")
+
+        with unittest.mock.patch.object(conformance, "_offer", return_value=conformance.Offer()), \
+                unittest.mock.patch.dict(conformance.AIR_CHECKS, {"C20": leaves_it_on}):
+            results = conformance.run(object(), ["C20"], [], 0.0, air.AirDriver(), hook=hook)
+        self.assertEqual(calls, [["5", "start"], ["5", "stop"]])
+        self.assertEqual(results[0].status, "FAIL")
+
+    def test_a_failing_stop_keeps_the_result_and_says_so(self):
+        def run(argv, **_):
+            return FakeProcess(1, "stuck") if argv[-1] == "stop" else FakeProcess()
+        hook = conformance.CarrierHook(["t"], run=run)
+
+        def passes_with_it_on(bench):
+            bench.hook.start(5)
+            return "fine"
+
+        with unittest.mock.patch.object(conformance, "_offer", return_value=conformance.Offer()), \
+                unittest.mock.patch.dict(conformance.AIR_CHECKS, {"C20": passes_with_it_on}):
+            results = conformance.run(object(), ["C20"], [], 0.0, air.AirDriver(), hook=hook)
+        self.assertEqual(results[0].status, "PASS")
+        self.assertIn("failed for `stop 5`", results[0].detail)
+
+
+class NoGfskAir(air.SimAirDriver):
+    """A simulator whose reference radio cannot send `gfsk_raw`, as a real 802.15.4 reference board."""
+
+    def send_gfsk(self, *args, **kwargs):
+        raise conformance.AirLimit("this reference radio has an 802.15.4 radio")
+
+
+class SimHook:
+    """A stand-in for the external transmitter that puts a `gfsk_raw` carrier onto the simulated air."""
+
+    def __init__(self, driver: air.SimAirDriver):
+        self.driver, self.started, self.stopped = driver, [], 0
+
+    def start(self, freq_hz: int) -> None:
+        self.started.append(freq_hz)
+        self.driver.carrier_end = air.SimAirDriver.send_gfsk(
+            self.driver, freq_hz, preamble_bytes=400, sync=b"", payload=b"", bitrate_bps=38_400, level_dbm=-78)[2]
+
+    def stop(self) -> None:
+        self.stopped += 1
+
+
+class ExternalTransmitterRunsF10(unittest.TestCase):
+    def _run(self, hook: bool) -> tuple[dict[str, conformance.Result], SimHook]:
+        session = air.SimSession(STUB)
+        try:
+            driver = NoGfskAir(session)
+            transmitter = SimHook(driver)
+            results = conformance.run(conformance.Peer(conformance.SimLink(session, 0)), ["F10"], [], 0.0, driver,
+                                      conformance.Peer(conformance.SimLink(session, 1)),
+                                      hook=transmitter if hook else None)
+        finally:
+            session.close()
+        return {r.name: r for r in results}, transmitter
+
+    def test_with_the_hook_f10_runs_and_passes(self):
+        results, hook = self._run(True)
+        self.assertEqual(results["F10"].status, "PASS", str(results["F10"]))
+        self.assertGreaterEqual(len(hook.started), 4)  # a carrier for each case of the check
+
+    def test_without_it_f10_is_skipped_never_passed(self):
+        results, _ = self._run(False)
+        self.assertEqual(results["F10"].status, "SKIP", str(results["F10"]))
+        self.assertIn("--ref-cmd", results["F10"].detail)
 
 
 class Registry(unittest.TestCase):
@@ -111,11 +247,76 @@ class Lockstep(unittest.TestCase):
                  "no-ack-for-idle": "C17", "retune-keeps-first": "C7", "cancel-ignored": "C7", "tx-defers-ack": "C7",
                  "tx-drops-commands": "C7", "slow-listen": "C7", "gfsk-slow-listen": "F6",
                  "no-release-on-close": "C14", "takeover-by-any": "C14", "takeover-keeps-radios": "C14",
-                 "no-expiry": "C14"}
+                 "no-expiry": "C14", "rssi-cached": "C20", "rssi-no-reading": "C20", "rssi-not-held": "C20",
+                 "refused-tx-idles": "C17"}
         for bug, check in cases.items():
             with self.subTest(bug):
                 results = _sim(bug, checks=[check])
                 self.assertEqual(results[check].status, "FAIL", str(results[check]))
+
+    def test_each_signal_reading_bug_fails_the_check_of_each_profile(self):
+        for bug in ("rssi-cached", "rssi-no-reading", "rssi-not-held"):
+            with self.subTest(bug):
+                results = _sim(bug, checks=["C20", "F10"])
+                for check in ("C20", "F10"):
+                    self.assertEqual(results[check].status, "FAIL", str(results[check]))
+                    self.assertIn("not a fresh reading", results[check].detail)
+
+    def test_a_level_held_over_a_send_fails_the_reading_right_after_the_send(self):
+        results = _sim("rssi-held-over-send", checks=["C20", "F10"])
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "FAIL", str(results[check]))
+            self.assertIn("get_rssi right after a send", results[check].detail)
+
+    def test_a_pending_reply_bound_is_reported_and_not_judged(self):
+        # Mocked, so the test holds after the bound is stated in the .ksy.
+        with unittest.mock.patch.object(bridle, "rssi_reply_bound_us", return_value=None):
+            slow = _sim("rssi-slow", checks=["C20", "F10"])
+        for check in ("C20", "F10"):
+            self.assertEqual(slow[check].status, "PASS", str(slow[check]))
+            self.assertIn("the reply bound is still pending", slow[check].detail)
+
+    def test_a_slow_reading_fails_once_the_bound_is_stated(self):
+        stated = {name: 3000 for name in (conformance.IEEE_154, conformance.GFSK)}
+        with unittest.mock.patch.object(bridle, "rssi_reply_bound_us", lambda entry: stated[entry["id"]]):
+            good = _sim(checks=["C20", "F10"])
+            slow = _sim("rssi-slow", checks=["C20", "F10"])
+        for check in ("C20", "F10"):
+            self.assertEqual(good[check].status, "PASS", str(good[check]))
+            self.assertIn("within the 3000 µs bound", good[check].detail)
+            self.assertEqual(slow[check].status, "FAIL", str(slow[check]))
+            self.assertIn("bound is 3000 µs", slow[check].detail)
+
+    def test_a_reading_held_behind_a_waiting_retune_fails_its_scenarios(self):
+        names = ["get_rssi_behind_a_waiting_retune_is_busy", "gfsk_get_rssi_behind_a_waiting_retune_is_busy"]
+        for name in names:
+            self.assertEqual(self.good[f"scenario {name}"].status, "PASS", str(self.good[f"scenario {name}"]))
+        # Held instead of refused, or refused and then still `busy` once the retune has applied (the host asks again).
+        for bug in ("rssi-held-behind-retune", "rssi-stays-busy"):
+            with self.subTest(bug):
+                results = _sim(bug, scenarios=names, checks=[])
+                for name in names:
+                    self.assertEqual(results[f"scenario {name}"].status, "FAIL", str(results[f"scenario {name}"]))
+
+    def test_a_scan_that_cuts_the_frame_it_should_wait_for_fails_its_scenarios(self):
+        names = ["get_rssi_behind_a_waiting_scan_is_busy", "gfsk_get_rssi_behind_a_waiting_scan_is_busy"]
+        for name in names:
+            self.assertEqual(self.good[f"scenario {name}"].status, "PASS", str(self.good[f"scenario {name}"]))
+        results = _sim("scan-cuts-frame", scenarios=names, checks=[])
+        for name in names:
+            self.assertEqual(results[f"scenario {name}"].status, "FAIL", str(results[f"scenario {name}"]))
+
+    def test_a_waiting_retune_that_outlives_an_idle_fails_its_scenario(self):
+        name = "a_later_command_replaces_one_that_waits"
+        self.assertEqual(self.good[f"scenario {name}"].status, "PASS", str(self.good[f"scenario {name}"]))
+        results = _sim("waiting-outlives-idle", scenarios=[name], checks=[])
+        self.assertEqual(results[f"scenario {name}"].status, "FAIL", str(results[f"scenario {name}"]))
+
+    def test_a_refused_command_that_drops_a_waiting_retune_fails_its_scenario(self):
+        name = "a_refused_command_leaves_a_waiting_one_waiting"
+        self.assertEqual(self.good[f"scenario {name}"].status, "PASS", str(self.good[f"scenario {name}"]))
+        results = _sim("refused-drops-waiting", scenarios=[name], checks=[])
+        self.assertEqual(results[f"scenario {name}"].status, "FAIL", str(results[f"scenario {name}"]))
 
     def test_a_refused_scan_that_idles_the_radio_fails_its_scenario(self):
         name = "scenario rx_scan_refused_keeps_receive_state"

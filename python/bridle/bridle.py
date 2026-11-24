@@ -77,8 +77,17 @@ def _enum(name: str) -> dict[str, int]:
     return {e["id"]: k for k, e in _enum_entries(name).items()}
 
 
+RETIRED_BIT_PREFIX = "retired_"  # a one-bit field of this name keeps the position of a retired capability bit
+
+
+def is_reserved(field_id: str) -> bool:
+    """A flags-type field that is not a named bit: `reserved`, or the placeholder of a retired bit."""
+    return field_id == "reserved" or field_id.startswith(RETIRED_BIT_PREFIX)
+
+
 def _bit_fields(type_name: str) -> list[dict]:
-    """The named one-bit fields of a .ksy flags type, in bit order (bit 0 first)."""
+    """The one-bit fields of a .ksy flags type, in bit order (bit 0 first). A retired bit keeps its position as a
+    `retired_<n>` placeholder, so a bit number is an index into this list and is never given to another capability."""
     fields = KSY["types"][type_name]["seq"]
     assert all(f["type"] == "b1" for f in fields if f["id"] != "reserved"), type_name
     return [f for f in fields if f["id"] != "reserved"]
@@ -89,8 +98,6 @@ PARAM_ID = _enum("param_id")
 INFO_ID = _enum("info_id")
 PHY_PROFILE = _enum("phy_profile")
 PULSE_SHAPE = _enum("pulse_shape")
-ANTENNA_MODE = _enum("antenna_mode")
-FEM_MODE = _enum("fem_mode")
 FRAME_STAGE = _enum("frame_stage")
 CRC_STATE = _enum("crc_state")
 CHIP_ID = _enum("chip_id")
@@ -109,7 +116,10 @@ DEVICE_SCOPE = 0xFF  # set_params radio value for device-wide params (event_mask
 
 RANGES = {kind: (int(lo), int(hi)) for kind, (lo, hi) in KSY["meta"]["-ranges"].items()}  # README.md §2.2
 REPLY_FIRST, EVENT_FIRST = RANGES["reply"][0], RANGES["event"][0]
-RETIRED_MSG_TYPES = {int(v) for v in KSY["meta"].get("-retired", {}).get("msg_type", [])}
+_RETIRED = KSY["meta"].get("-retired", {})
+RETIRED_MSG_TYPES = {int(v) for v in _RETIRED.get("msg_type", [])}
+RETIRED_PARAM_IDS = {int(v) for v in _RETIRED.get("param_id", [])}
+RETIRED_RADIO_CAP_BITS = {int(v) for v in _RETIRED.get("radio_cap", [])}
 
 
 def _in_range(kind: str, msg_type: int) -> bool:
@@ -240,10 +250,6 @@ def _param_value(pid: str, value) -> bytes:
         return _bits(EVENT_MASK_BITS, value, 1)
     if pid == "phy_profile":
         return bytes([PHY_PROFILE[value]])
-    if pid == "antenna":
-        return bytes([ANTENNA_MODE[value]])
-    if pid == "fem_mode":
-        return bytes([FEM_MODE[value]])
     if pid == "pulse_shape":
         return bytes([PULSE_SHAPE[value]])
     if pid in ("bitrate_bps", "fdev_hz", "rx_bw_hz", "sync_timeout_us"):
@@ -386,8 +392,6 @@ _PARAM_DECODERS = {
     "tx_power_dbm": lambda b: struct.unpack("<b", b)[0],
     "event_mask": lambda b: _unbits(EVENT_MASK_BITS, b),
     "phy_profile": lambda b: _name(PHY_PROFILE, b[0]),
-    "antenna": lambda b: _name(ANTENNA_MODE, b[0]),
-    "fem_mode": lambda b: _name(FEM_MODE, b[0]),
     "pulse_shape": lambda b: _name(PULSE_SHAPE, b[0]),
     "sync_word": lambda b: b.hex(),
 }
@@ -600,7 +604,7 @@ POSITIVE = [
     ("tx_at_time", "host_to_coproc", "tx", 13, {"radio": 0, "freq_hz": CH15, "then_rx": False,
                                                 "t_main_us": 123456789, "payload": "01696f00"}),
     ("tx_io868_long_preamble", "host_to_coproc", "tx", 14, {"radio": 1, "freq_hz": F868_CH2, "then_rx": True,
-                                                             "preamble_bytes": 1024,
+                                                             "preamble_bytes": 2472,
                                                              "payload": EXAMPLE_GFSK_PAYLOAD}),
     ("rx_scan_io_idle", "host_to_coproc", "rx_scan", 15, {"radio": 0, "dwell_us": 1500, "hold_us": 8000,
                                                           "freqs_hz": [CH15, CH20, CH25]}),
@@ -849,8 +853,15 @@ def _enum_table(enum: str, key_fmt, header: list[str], columns: list[str], keep=
     return _table(header, rows)
 
 
+RETIRED_ROW = "Never reused; the bit is sent as 0 and ignored"
+RETIRED_PARAM_ROW = ("Never reused; a `set_params` that carries it is answered `error(unsupported)` naming it (§4)")
+
+
 def _bits_table(type_name: str) -> list[str]:
-    rows = [([str(i), _name_cell(f), f["doc"]], f) for i, f in enumerate(_bit_fields(type_name))]
+    """The bits of a flags type; a retired bit is a row of its own."""
+    rows = [([str(i), "*retired*", RETIRED_ROW] if f["id"].startswith(RETIRED_BIT_PREFIX)
+             else [str(i), _name_cell(f), f["doc"]], {} if f["id"].startswith(RETIRED_BIT_PREFIX) else f)
+            for i, f in enumerate(_bit_fields(type_name))]
     return _table(["Bit", "Name", "Meaning"], rows)
 
 
@@ -864,6 +875,13 @@ def _msg_type_host_table() -> list[str]:
     rows += [([_hex(k), "*retired*", "Never reused; a message of this type is answered `error(unknown_type)`", "`error`"], {})
              for k in sorted(RETIRED_MSG_TYPES)]
     return _table(["Type", "Name", "Purpose", "Reply"], rows)
+
+
+def _param_id_table() -> list[str]:
+    """The params, with each retired id as a row of its own (meta `-retired`)."""
+    rows = [(k, [_hex(k), _name_cell(e), e["-scope"], e["doc"]], e) for k, e in sorted(_enum_entries("param_id").items())]
+    rows += [(k, [_hex(k), "*retired*", "radio", RETIRED_PARAM_ROW], {}) for k in RETIRED_PARAM_IDS]
+    return _table(["Id", "Param", "Scope", "Value"], [(cells, entry) for _, cells, entry in sorted(rows, key=lambda r: r[0])])
 
 
 def _msg_type_table(keep) -> list[str]:
@@ -900,14 +918,29 @@ def _phy_profile_table() -> list[str]:
                    "Standard preamble"], rows)
 
 
+RSSI_REPLY_PENDING = "pending"  # the value of `-rssi-reply-us` until the bound is measured (tools/release.py refuses it)
+
+
+def rssi_reply_bound_us(entry: dict) -> int | None:
+    """The `get_rssi` reply bound of a phy_profile entry in µs, or None while it is still `pending` (README.md §4)."""
+    value = entry["-rssi-reply-us"]
+    if value == RSSI_REPLY_PENDING:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"phy_profile {entry['id']}: -rssi-reply-us must be a positive number of µs or "
+                         f"'{RSSI_REPLY_PENDING}', not {value!r}")
+    return value
+
+
 def _phy_start_table() -> list[str]:
-    """The start latencies of each profile (README.md §3.1 and §5)."""
+    """The start latencies and the `get_rssi` reply bound of each profile (README.md §3.1, §4 and §5)."""
     rows = []
     for _, e in sorted(_enum_entries("phy_profile").items()):
-        tx = e["-tx-start-us"]
+        tx, bound = e["-tx-start-us"], rssi_reply_bound_us(e)
         rows.append(([f"`{e['id']}`", f"{e['-rx-start-us']} \u00b5s", f"{tx['plain']} \u00b5s",
-                      f"{tx['cca']} \u00b5s"], e))
-    return _table(["Profile", "`rx_on` to listening", "`tx` to main frame", "`tx` with `cca` to main frame"], rows)
+                      f"{tx['cca']} \u00b5s", "*to be measured*" if bound is None else f"{bound} \u00b5s"], e))
+    return _table(["Profile", "`rx_on` to listening", "`tx` to main frame", "`tx` with `cca` to main frame",
+                   "`get_rssi` reply"], rows)
 
 
 def _info_id_table() -> list[str]:
@@ -987,7 +1020,7 @@ README_TABLES = {
     "device_caps": lambda: _bits_table("device_caps"),
     "radio_caps": lambda: _bits_table("radio_caps"),
     "error_code": lambda: _enum_table("error_code", str, ["Code", "Name", "`detail`"], ["doc"]),
-    "param_id": lambda: _enum_table("param_id", _hex, ["Id", "Param", "Scope", "Value"], ["-scope", "doc"]),
+    "param_id": _param_id_table,
     "phy_profile": _phy_profile_table,
     "phy_start": _phy_start_table,
     "chip_id": lambda: _enum_table("chip_id", lambda k: f"`0x{k:04X}`", ["Value", "Chip"], []),

@@ -246,6 +246,24 @@ class GfskScenarios(unittest.TestCase):
                 self.assertTrue(any(name in e and "start latency" in e for e in self._errors()))
                 self._first(name, "air")["t_us"] -= 1
 
+    def _with_rssi_bound(self, us):
+        ksy = copy.deepcopy(bridle.KSY)
+        for entry in ksy["enums"]["phy_profile"].values():
+            entry["-rssi-reply-us"] = us
+        return mock.patch.object(bridle, "KSY", ksy)
+
+    def test_an_rssi_deadline_shorter_than_a_stated_reply_bound_is_caught(self):
+        for name in ("get_rssi_behind_a_waiting_retune_is_busy", "gfsk_get_rssi_behind_a_waiting_scan_is_busy",
+                     "a_later_command_replaces_one_that_waits"):
+            with self.subTest(name), self._with_rssi_bound(10_000):
+                self.assertTrue(any(name in e and "reply bound" in e for e in self._errors()))
+
+    def test_rssi_deadlines_hold_a_bound_up_to_them_and_a_pending_one(self):
+        # 2000 µs is the shortest rssi deadline: a measured bound up to it goes in without a scenario edit.
+        for us in (2000, bridle.RSSI_REPLY_PENDING):
+            with self.subTest(us), self._with_rssi_bound(us):
+                self.assertEqual(self._errors(), [])
+
     def test_a_one_profile_requirement_is_refused_by_the_schema(self):
         self._scenario("single_radio_activity")["requires_profiles"] = ["gfsk_raw"]
         with self.assertRaises(check_spec.jsonschema.ValidationError):
@@ -306,6 +324,28 @@ class Structure(unittest.TestCase):
 
     def test_a_retired_code_that_appears_in_its_enum_is_caught(self):
         self.assertTrue(any("retired msg_type 0x01" in e for e in self._errors(RETIRED_MSG_TYPES={0x01})))
+
+    def test_a_retired_param_id_that_appears_in_its_enum_is_caught(self):
+        self.assertTrue(any("retired param_id 0x03" in e for e in self._errors(RETIRED_PARAM_IDS={0x03})))
+
+    def test_retired_capability_bits_must_be_the_placeholders_of_the_flags_type(self):
+        for bits in ({4}, {4, 5, 6}, set()):
+            with self.subTest(bits):
+                self.assertTrue(any("placeholders of radio_caps" in e for e in self._errors(RETIRED_RADIO_CAP_BITS=bits)))
+
+    def test_a_profile_without_its_get_rssi_reply_bound_is_caught(self):
+        ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").pop("-rssi-reply-us"))
+        self.assertTrue(any("gfsk_raw lacks -rssi-reply-us" in e for e in self._errors(ksy)))
+
+    def test_a_get_rssi_reply_bound_is_a_positive_figure_or_pending(self):
+        for bad in (0, -5, 1.5, "soon", None, True):
+            with self.subTest(bad):
+                ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").update({"-rssi-reply-us": bad}))
+                self.assertTrue(any("-rssi-reply-us must be" in e for e in self._errors(ksy)))
+        for good in (400, bridle.RSSI_REPLY_PENDING):
+            with self.subTest(good):
+                ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").update({"-rssi-reply-us": good}))
+                self.assertEqual(self._errors(ksy), [])
 
     def test_a_string_without_its_bound_is_caught(self):
         ksy = self._mutated(lambda k: self._entry(k, "info_id", "board").pop("-max-bytes"))

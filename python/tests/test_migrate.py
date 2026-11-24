@@ -127,6 +127,65 @@ class Step06To07(unittest.TestCase):
             migrate.migrate(self.at_06, b"", "0.7")
 
 
+class Step07To08(unittest.TestCase):
+    def setUp(self):
+        self.recording, self.raw = _load("expected_0_7.yaml")
+
+    def test_the_output_is_byte_exact(self):
+        with _fixed_tool():
+            migrated, steps = migrate.migrate(self.recording, self.raw, "0.8")
+        self.assertEqual(steps, ["0.7->0.8"])
+        self.assertEqual(_dump(migrated), (FIXTURES / "expected_0_8.yaml").read_text())
+
+    def test_only_the_ready_changes_and_it_validates(self):
+        migrated, _ = migrate.migrate(self.recording, self.raw, "0.8")
+        self.assertEqual((migrated["protocol"], migrated["header"]["proto"]), ("0.8", "0.8"))
+        for before, after in zip(self.recording["messages"], migrated["messages"]):
+            if before["msg_type"] == "ready":
+                self.assertEqual(after["fields"]["proto_minor"], 8)
+                self.assertNotEqual(before["hex"], after["hex"])
+            else:
+                self.assertEqual(before, after)
+        self.assertEqual(session.hex_problems(migrated), [])
+        jsonschema.validate(migrated, SCHEMA)
+
+    def test_a_retired_param_is_refused_naming_the_message(self):
+        for msg_type, key in (("set_params", "params"), ("params_ack", "applied")):
+            for param in ({"id": "antenna", "value": "diversity"}, {"id": "fem_mode", "value": "auto"},
+                          {"id": 5, "raw": "00"}):
+                with self.subTest(msg_type=msg_type, param=param["id"]):
+                    recording = copy.deepcopy(self.recording)
+                    recording["messages"].append({"dir": "host_to_coproc", "host_ms": 9, "hex": "", "msg_type": msg_type,
+                                                  "seq": 3, "fields": {key: [param]}})
+                    index = len(recording["messages"]) - 1
+                    with self.assertRaisesRegex(migrate.MigrationRefused, rf"message {index}: a {msg_type} carries"):
+                        migrate.migrate(recording, self.raw, "0.8")
+
+    def test_a_retired_capability_is_refused_in_the_ready_and_in_the_header(self):
+        for name in migrate.RETIRED_IN_0_8_CAPS:
+            with self.subTest(name, where="ready"):
+                recording = copy.deepcopy(self.recording)
+                radio = next(i["value"] for i in recording["messages"][0]["fields"]["info"] if i["id"] == "radio")
+                radio["caps"][name] = True
+                with self.assertRaisesRegex(migrate.MigrationRefused, rf"message 0: a radio descriptor sets .*{name}"):
+                    migrate.migrate(recording, self.raw, "0.8")
+            with self.subTest(name, where="header"):
+                recording = copy.deepcopy(self.recording)
+                recording["header"]["radios"][0]["caps"][name] = True
+                with self.assertRaisesRegex(migrate.MigrationRefused, rf"header's radio 0 sets .*{name}"):
+                    migrate.migrate(recording, self.raw, "0.8")
+
+    def test_a_ready_of_another_version_is_refused_naming_the_message(self):
+        self.recording["messages"][0]["fields"]["proto_minor"] = 6
+        with self.assertRaisesRegex(migrate.MigrationRefused, r"message 0: a ready reports protocol 0\.6, not 0\.7"):
+            migrate.migrate(self.recording, self.raw, "0.8")
+
+    def test_a_chain_from_0_5_records_all_steps(self):
+        recording, raw = _load("recording_0_5.yaml")
+        migrated, steps = migrate.migrate(recording, raw, "0.8")
+        self.assertEqual((steps, migrated["migrated"]["from"]), (["0.5->0.6", "0.6->0.7", "0.7->0.8"], "0.5"))
+
+
 class Chaining(unittest.TestCase):
     """A registry of two test-only steps; the real registry is not touched."""
 

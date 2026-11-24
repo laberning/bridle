@@ -15,6 +15,11 @@
                                                           scenario that needs air runs
     bridle-conformance --offline                              only the checks that need no co-processor
 
+    bridle-conformance --port DUT --ref-cmd COMMAND           an external transmitter that holds a carrier: the runner
+                                                          calls COMMAND FREQ_HZ start (returns once the carrier is on
+                                                          the air) and COMMAND FREQ_HZ stop; with --ref-port it gives the
+                                                          carrier of the checks the reference radio cannot (F10)
+
 Options: --path-loss-db N (with --ref-port: the bench's loss between the two radios, so a level asked
 of the reference radio is the level the co-processor hears; default 40; --frame-level-dbm N: the level
 frames are sent at when a check names none, default the strongest the reference radio can make), --checks C1,C11 (default: all), --scenarios NAME,... (default: all), --slack-ms N (link
@@ -43,6 +48,7 @@ import os
 import random
 import re
 import select
+import shlex
 import subprocess
 import sys
 import time
@@ -994,6 +1000,88 @@ class _RefRefused(Exception):
         self.error = error
 
 
+class CarrierHook:
+    """A transmitter the runner does not know, driven by a command line (`--ref-cmd`): the runner appends the
+    frequency in Hz and `start` or `stop` to it. `start` returns once a carrier is on the air on that frequency
+    and the carrier stays until `stop` with the same frequency. The runner names no board, script or project;
+    the level at the co-processor is the operator's to set (README.md §11)."""
+
+    TIMEOUT_S = 30.0
+
+    def __init__(self, argv: list[str], run=subprocess.run):
+        self.argv, self._run = argv, run
+        self.active: int | None = None
+
+    def _call(self, freq_hz: int, action: str) -> None:
+        try:
+            done = self._run([*self.argv, str(freq_hz), action], capture_output=True, text=True, timeout=self.TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Skip(f"the --ref-cmd could not be run for `{action} {freq_hz}`: {exc}") from exc
+        if done.returncode:
+            raise Skip(f"the --ref-cmd failed for `{action} {freq_hz}` (exit {done.returncode}): "
+                       f"{(done.stderr or done.stdout).strip()[:80]}")
+
+    def start(self, freq_hz: int) -> None:
+        """A carrier on `freq_hz`; one already on the air is stopped first."""
+        self.stop()
+        self._call(freq_hz, "start")
+        self.active = freq_hz
+
+    def stop(self) -> None:
+        """End the carrier that is on the air, if any."""
+        if self.active is not None:
+            freq_hz, self.active = self.active, None
+            self._call(freq_hz, "stop")
+
+
+class ExternalAirDriver(air.AirDriver):
+    """No reference radio: only a carrier from a `CarrierHook` (`--ref-cmd`). Everything that needs frames on the air
+    is reported as skipped with the reason, never passed."""
+
+    carrier_attempts = 3  # an external transmitter's carrier may have gaps
+    latency_slack_us = 20_000  # what a serial link adds to a reply time the runner measures
+    power_overshoot_db = 10  # the carrier may be this much stronger than the check asks (README.md §11)
+
+    def __init__(self, hook: CarrierHook, clock=time.monotonic, sleep=time.sleep):
+        self.hook, self.clock, self.sleep = hook, clock, sleep
+
+    @staticmethod
+    def _no_air(what: str):
+        raise AirLimit(f"{what} needs a reference radio on the air; --ref-cmd gives only a carrier")
+
+    def now_us(self) -> float:
+        return self.clock() * 1e6
+
+    def sleep_us(self, us: float) -> None:
+        if us > 0:
+            self.sleep(us / 1e6)
+
+    def carrier(self, freq_hz, level_dbm, duration_us):
+        self.hook.start(freq_hz)
+        return self.now_us() + duration_us
+
+    def send(self, *args, **kwargs):
+        self._no_air("a frame")
+
+    def send_gfsk(self, *args, **kwargs):
+        self._no_air("a gfsk_raw frame")
+
+    def transmissions(self, since_us=0.0):
+        self._no_air("watching the air")
+
+    def gfsk_transmissions(self, since_us=0.0):
+        self._no_air("watching the air")
+
+    def to_air_us(self, device_t_us):
+        self._no_air("the co-processor's clock on the air")
+
+    def to_device_us(self, air_us):
+        self._no_air("the co-processor's clock on the air")
+
+    def pulse_reset(self):
+        self._no_air("a reset line")
+
+
 class PumpedLink(Link):
     """A co-processor's link that, while it waits, keeps reading the reference radio's: the two
     radios talk to the host at once, and a reference radio nobody reads for 0.5 s (a strobe of 510
@@ -1166,6 +1254,10 @@ def check_c11(peer: Peer) -> str:
                 "a set_params with an unknown TLV", detail=unknown_id)
     _only_reply(peer, lambda seq: peer.send("rx_on", {"radio": index, "freq_hz": freq, "force": False}, seq), "ack",
                 "rx_on after the refused set_params: the profile reset applied")
+    for retired in sorted(bridle.RETIRED_PARAM_IDS):  # a retired id is never reused, so it is unknown to everyone
+        _only_error(peer, lambda seq, rid=retired: peer.send("set_params", {"radio": index, "params": [
+            {"id": rid, "raw": "00"}]}, seq), "unsupported", f"a set_params with the retired param id 0x{retired:02X}",
+                    detail=retired)
     ack, errors = peer.request("set_params", {"radio": index, "params": [{"id": "tx_power_dbm", "value": 127}]},
                                "params_ack")
     _require(ack is not None and not errors, "tx_power_dbm 127 on its own got no params_ack")
@@ -1291,6 +1383,8 @@ def check_c17(peer: Peer) -> str:
     _require(ack is not None and not errors, f"radio {index} refuses the {profile} setup of its vector")
     _only_error(peer, command("get_rssi", {"radio": index}), "not_receiving", "get_rssi on a radio that is not receiving")
     done = "not_configured, not_receiving, "
+    # A refused command changes nothing (§2.2): the radio that listens when the refusals below arrive still does.
+    _only_reply(peer, command("rx_on", on), "ack", "rx_on before the refused commands")
     for cap, (msg, fields) in _needs_cap(index, freq).items():
         if not radio["caps"].get(cap):
             _only_error(peer, command(msg, fields), "unsupported", f"{msg} without cap {cap}",
@@ -1307,6 +1401,9 @@ def check_c17(peer: Peer) -> str:
         _only_error(peer, command("rx_scan", scan), "param_range", "an rx_scan with a 100 µs dwell",
                     detail=bridle.field_index("rx_scan", "dwell_us"))
         done += "param_range, "
+    _only_reply(peer, command("get_rssi", {"radio": index}), "rssi",
+                "get_rssi after the refused commands (a refusal changed the radio's receive state)")
+    done += "a refused command changes nothing, "
     # Every accepted command gets exactly one reply: ack for rx_on, rx_scan and idle.
     _only_reply(peer, command("rx_on", on), "ack", "rx_on")
     if radio["caps"].get("rx_scan"):
@@ -1388,6 +1485,12 @@ class Bench:
     air: air.AirDriver
     peer2: Peer | None = None
     release_build: bool = False
+    hook: CarrierHook | None = None  # an external transmitter that holds a carrier (`--ref-cmd`)
+
+    def end_carrier(self) -> None:
+        """Stop the carrier of the external transmitter, if one is on."""
+        if self.hook is not None:
+            self.hook.stop()
 
     def settle(self, us: float | None = None, peer: Peer | None = None) -> list[Message]:
         """Let `us` pass on the air (by default SETTLE_US, and the time a frame needs to get from the
@@ -1751,6 +1854,145 @@ def check_c19(bench: Bench) -> str:
     return f"{short} of {count} strobe frames counted in rx_short, only the main frame reported{note}"
 
 
+# === Signal readings: get_rssi (C20, F10) ===
+
+RSSI_LONG_LISTEN_US = 500_000  # how long the receiver listens before the reading "on a channel listened on for a long time"
+RSSI_CARRIER_US = SETTLE_US  # how long a carrier stays on: the reading and, in the second case, a transmission fit in it
+
+
+def _get_rssi(bench: Bench, radio: Radio154, prelude=None) -> tuple[int, float]:
+    """Send `get_rssi` (right after what `prelude` sends, without waiting for it): the level in the reply, and
+    the µs from the command to the reply as the host sees them (the bound of README.md §4 adds the link's own transit)."""
+    peer = bench.peer
+    if prelude is not None:
+        prelude()
+    seq = peer.send("get_rssi", {"radio": radio.index})
+    sent_at = peer.last_command_at
+    reply = peer.wait_for(ANSWER_TIMEOUT_S, lambda m: m.fields.get("cmd_seq") == seq)
+    _require(reply is not None, "get_rssi got no reply")
+    _require(reply.name == "rssi", f"get_rssi on a receiving radio was answered {reply.name}, {reply.fields}")
+    return reply.fields["rssi_dbm"], (reply.at - sent_at) * 1e6
+
+
+def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other: int, threshold_dbm: int, *,
+                   carrier, transmit) -> str:
+    """Conformance of `get_rssi` (README.md §3.1) on one radio: with the reference radio holding a carrier on the
+    frequency, a reading right after a retune, right after a send and on a channel listened on for a long time
+    must see it, and each reply must come within the profile's bound. The carrier is on when the command arrives,
+    so a level taken before the command (a cache, or "no reading yet") shows as quiet or as a level that is no level.
+
+    `carrier(freq, duration_us)` starts a carrier and returns when it ends; `transmit(freq)` sends a frame with
+    `then_rx` and waits for its `tx_done`."""
+    carrier_dbm = threshold_dbm + CCA_MARGIN_DB
+    plausible = carrier_dbm + bench.air.power_overshoot_db + 10  # the radio's power step may exceed the request
+    bound_us = bridle.rssi_reply_bound_us(profile_entry(profile))
+    quiet, _ = _get_rssi(bench, radio)
+    _require(quiet < threshold_dbm, f"a quiet channel reads {quiet} dBm, not below the threshold {threshold_dbm} dBm")
+
+    def listen_on(freq_hz: int) -> None:
+        # Forced, so a reception left over from the previous case (a carrier without a sync word keeps a `gfsk_raw`
+        # radio in a frame until its sync timeout) leaves no retune waiting: a reading behind one is `busy` (§3.1).
+        ack, errors = bench.peer.request("rx_on", {"radio": radio.index, "freq_hz": freq_hz, "force": True}, "ack")
+        _require(ack is not None and not errors, f"rx_on refused: {errors[0].fields if errors else 'no ack'}")
+        bench.peer.pause(LISTEN_SETTLE_S)
+
+    def after_retune() -> tuple[int, float]:
+        listen_on(freq)
+        end = carrier(other, RSSI_CARRIER_US)  # on the new frequency, which the radio is not on yet
+        reading = _get_rssi(bench, radio, lambda: bench.peer.send(
+            "rx_on", {"radio": radio.index, "freq_hz": other, "force": False}))
+        bench.air.sleep_us(end - bench.air.now_us())
+        bench.end_carrier()
+        return reading
+
+    def after_send() -> tuple[int, float]:
+        listen_on(freq)
+        if bench.air.lockstep:
+            # The carrier starts after the send, so a level held over from before the send reads quiet.
+            transmit(freq)
+            end = carrier(freq, RSSI_CARRIER_US)
+        else:
+            # A reference radio cannot start a carrier right after a `tx_done` it does not see, so the carrier is on
+            # throughout: the reading right after the send still shows a level that means "no reading".
+            end = carrier(freq, RSSI_CARRIER_US)
+            transmit(freq)
+        reading = _get_rssi(bench, radio)
+        bench.air.sleep_us(end - bench.air.now_us())
+        bench.end_carrier()
+        return reading
+
+    def after_long_listen() -> tuple[int, float]:
+        listen_on(freq)
+        bench.air.sleep_us(RSSI_LONG_LISTEN_US)
+        end = carrier(freq, RSSI_CARRIER_US)
+        reading = _get_rssi(bench, radio)
+        bench.air.sleep_us(end - bench.air.now_us())
+        bench.end_carrier()
+        return reading
+
+    def during_scan() -> tuple[int, float]:
+        # A scan over the one frequency: the reading is of the frequency the scan is on, which a scan over several
+        # could not tell the host (README.md §3.1), and it must still be a reading of the carrier. The scan starts
+        # from the other, quiet frequency and before the carrier, so it waits for no frame (an `rx_scan` that
+        # arrives during one starts after it, §3.1): neither a frame left over from the previous case on `freq` nor
+        # the carrier, which an external transmitter has on the air before the command, holds it back.
+        listen_on(other)
+        ack, errors = bench.peer.request(
+            "rx_scan", {"radio": radio.index, "dwell_us": 1000, "hold_us": 0, "freqs_hz": [freq]}, "ack")
+        _require(ack is not None and not errors, f"rx_scan refused: {errors[0].fields if errors else 'no ack'}")
+        bench.peer.pause(LISTEN_SETTLE_S)
+        end = carrier(freq, RSSI_CARRIER_US)
+        reading = _get_rssi(bench, radio)
+        bench.air.sleep_us(end - bench.air.now_us())
+        bench.end_carrier()
+        return reading
+
+    cases = [("right after a retune", after_retune), ("right after a send", after_send),
+             ("on a channel listened on for a long time", after_long_listen)]
+    if radio.caps.get("rx_scan"):
+        cases.append(("during an rx_scan", during_scan))
+    slowest = 0.0
+    for what, case in cases:
+        # A reference radio's train has gaps, so a reading may fall in one: a driver says how often to try.
+        for _ in range(bench.air.carrier_attempts):
+            try:
+                level, reply_us = case()
+            except CheckFailed as exc:
+                raise CheckFailed(f"{what}: {exc}") from exc
+            if level >= threshold_dbm:
+                break
+        _require(threshold_dbm <= level <= plausible,
+                 f"get_rssi {what}, with a {carrier_dbm} dBm carrier on the frequency, answered {level} dBm: not a "
+                 f"fresh reading of the channel (it must lie between {threshold_dbm} and {plausible} dBm)")
+        if bound_us is not None:
+            allowed = bound_us + bench.air.latency_slack_us
+            _require(reply_us <= allowed, f"get_rssi {what} was answered after {reply_us:.0f} µs; the {profile} bound is "
+                                          f"{bound_us} µs, {allowed:.0f} µs with the link's latency")
+        slowest = max(slowest, reply_us)
+    judged = (f"within the {bound_us} µs bound" if bound_us is not None else
+              "the reply bound is still pending, so it was not judged")
+    scan = "" if radio.caps.get("rx_scan") else " (the radio has no cap rx_scan: the scan case did not run)"
+    return (f"the carrier read at {carrier_dbm} dBm in {len(cases)} cases{scan}; slowest reply {slowest:.0f} µs, "
+            f"{judged}")
+
+
+def check_c20(bench: Bench) -> str:
+    """Signal reading: `get_rssi` is a fresh reading (README.md §3.1), taken after the command arrives, with the
+    receiver listening, on an 802.15.4 radio."""
+    radio = _boot_154(bench)
+    threshold = _vector("tx_cca")["cca_threshold_dbm"]
+
+    def carrier(freq_hz: int, duration_us: float) -> float:
+        return bench.air.carrier(freq_hz, threshold + CCA_MARGIN_DB, duration_us + bench.air.latency_slack_us)
+
+    def transmit(freq_hz: int) -> None:
+        _require(bench.peer.request("tx", {"radio": radio.index, "freq_hz": freq_hz, "then_rx": True,
+                                           "payload": EXAMPLE_PSDU.hex()}, "tx_done")[0] is not None,
+                 "tx got no tx_done")
+
+    return _rssi_readings(bench, radio, IEEE_154, CH20, CH15, threshold, carrier=carrier, transmit=transmit)
+
+
 def _link_in_use(bench: Bench, host: Peer, other: Peer, radio: Radio154) -> None:
     """`host` speaks first, so it is the host link: `other` gets error(link_in_use) and no events."""
     _configure_154(bench, host, radio, ("frame_start",))
@@ -2011,6 +2253,24 @@ def _send_gfsk(bench: Bench, radio: RadioGfsk, payload: bytes, *, preamble_bytes
                                at_us=at_us, level_dbm=level_dbm)
 
 
+def _gfsk_carrier(bench: Bench, radio: RadioGfsk, freq_hz: int, duration_us: float, level_dbm: int) -> float:
+    """A `gfsk_raw` carrier (a preamble with no sync word) on `freq_hz` for about `duration_us`, from the reference
+    radio; when it cannot send `gfsk_raw`, from the external transmitter (`--ref-cmd`), whose level the operator sets.
+    Returns when the carrier ends on the driver's clock; with the external transmitter it stays on until
+    `bench.end_carrier()`. Neither: the check is skipped."""
+    carrier_bytes = max(int((duration_us + bench.air.latency_slack_us) * radio.bitrate_bps
+                            / (air.GFSK_BITS_PER_BYTE * 1e6)) + 1, 1)
+    try:
+        return _send_gfsk(bench, radio, b"", preamble_bytes=carrier_bytes, sync=b"", freq_hz=freq_hz,
+                          level_dbm=level_dbm)[2]
+    except AirLimit:
+        if bench.hook is None:
+            raise AirLimit("a gfsk_raw carrier needs a reference radio that sends gfsk_raw (--sim) or an external "
+                           "transmitter (--ref-cmd)") from None
+        bench.hook.start(freq_hz)
+        return bench.air.now_us() + duration_us + bench.air.latency_slack_us
+
+
 def _gfsk_capture_us(radio: RadioGfsk) -> float:
     """How long after its sync word a frame is delivered: the radio captures `rx_len` bytes."""
     return radio.rx_len * air.GFSK_BITS_PER_BYTE * 1e6 / radio.bitrate_bps
@@ -2135,10 +2395,9 @@ def check_f8(bench: Bench) -> str:
     carrier_dbm = F8_THRESHOLD_DBM + CCA_MARGIN_DB
     fields = {"cca_threshold_dbm": F8_THRESHOLD_DBM, "payload": bridle.EXAMPLE_GFSK_PAYLOAD}
     duration_us = SETTLE_US + bench.air.latency_slack_us
-    carrier_bytes = max(int(duration_us * radio.bitrate_bps / (air.GFSK_BITS_PER_BYTE * 1e6)) + 1, 1)
     for _ in range(bench.air.carrier_attempts):
         since = bench.air.now_us()
-        carrier_end = _send_gfsk(bench, radio, b"", preamble_bytes=carrier_bytes, sync=b"", level_dbm=carrier_dbm)[2]
+        carrier_end = _gfsk_carrier(bench, radio, radio.freq_hz, SETTLE_US, carrier_dbm)
         done, errors = bench.peer.request("tx", {"radio": radio.index, "freq_hz": radio.freq_hz, "then_rx": False,
                                                  **fields}, "tx_done")
         if done is None:
@@ -2151,6 +2410,7 @@ def check_f8(bench: Bench) -> str:
     _require(F8_THRESHOLD_DBM <= level <= plausible,
              f"channel_busy reports {level} dBm for a {carrier_dbm} dBm carrier ({bench.air.power_overshoot_db} dB over it)")
     bench.air.sleep_us(carrier_end - bench.air.now_us())
+    bench.end_carrier()
     bench.settle()
     _require(not bench.air.gfsk_transmissions(since), "the co-processor transmitted on a busy channel")
     _, sent_at = _transmit(bench, radio, freq_hz=radio.freq_hz, then_rx=False, **fields)
@@ -2182,11 +2442,29 @@ def check_f9(bench: Bench) -> str:
     return f"a reply {turnaround} µs after the main frame's end received"
 
 
+
+def check_f10(bench: Bench) -> str:
+    """Signal reading: as C20, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio, or from
+    the external transmitter (`--ref-cmd`) when the reference radio is 802.15.4 only."""
+    radio = _boot_gfsk(bench)
+
+    def carrier(freq_hz: int, duration_us: float) -> float:
+        return _gfsk_carrier(bench, radio, freq_hz, duration_us, F8_THRESHOLD_DBM + CCA_MARGIN_DB)
+
+    def transmit(freq_hz: int) -> None:
+        done = bench.peer.request("tx", {"radio": radio.index, "freq_hz": freq_hz, "then_rx": True,
+                                         "payload": bridle.EXAMPLE_GFSK_PAYLOAD}, "tx_done")[0]
+        _require(done is not None, "tx got no tx_done")
+
+    return _rssi_readings(bench, radio, GFSK, radio.freq_hz, bridle.F868_CH3, F8_THRESHOLD_DBM, carrier=carrier,
+                          transmit=transmit)
+
+
 LINK_CHECKS = {"C1": check_c1, "C9": check_c9, "C11": check_c11, "C17": check_c17, "F1": check_f1}
 AIR_CHECKS = {"C2": check_c2, "C3": check_c3, "C4": check_c4, "C5": check_c5, "C6": check_c6, "C8": check_c8,
               "C10": check_c10, "C13": check_c13, "C14": check_c14, "C15": check_c15, "C16": check_c16, "C19": check_c19,
-              "F2": check_f2, "F3": check_f3, "F4": check_f4, "F5": check_f5, "F7": check_f7, "F8": check_f8,
-              "F9": check_f9}
+              "C20": check_c20, "F2": check_f2, "F3": check_f3, "F4": check_f4, "F5": check_f5, "F7": check_f7,
+              "F8": check_f8, "F9": check_f9, "F10": check_f10}
 OFFLINE_CHECKS = {"C12": check_c12}
 # Checks whose pass criterion is the scenarios that cover them (`covers` in scenarios.yaml): the
 # check passes when they all do. C7 is the retune and command-timing scenarios (F6 is the gfsk_raw retune one);
@@ -2480,12 +2758,12 @@ def _from_scenarios(check: str, scenario_results: list[Result]) -> Result:
 
 def run(peer: Peer | None, checks: list[str] | None = None, scenarios: list[str] | None = None,
         slack_s: float = DEFAULT_SLACK_MS / 1000, air_driver: air.AirDriver | None = None,
-        peer2: Peer | None = None, release_build: bool = False) -> list[Result]:
+        peer2: Peer | None = None, release_build: bool = False, hook: CarrierHook | None = None) -> list[Result]:
     """Every selected check and scenario; `peer` None runs only what needs no co-processor, and
     `air_driver` None only what needs no air."""
     offer = _offer(peer) if peer is not None else Offer()
     scenario_results = _scenario_results(peer, air_driver, offer, scenarios, slack_s)
-    bench = Bench(peer, air_driver, peer2, release_build) if peer is not None and air_driver is not None else None
+    bench = Bench(peer, air_driver, peer2, release_build, hook) if peer is not None and air_driver is not None else None
     results = []
     for check in listed_checks():
         if checks is not None and check not in checks:
@@ -2497,7 +2775,14 @@ def run(peer: Peer | None, checks: list[str] | None = None, scenarios: list[str]
         elif check in LINK_CHECKS and peer is not None:
             results.append(_run(check, LINK_CHECKS[check], peer))
         elif check in AIR_CHECKS and bench is not None:
-            results.append(_run(check, AIR_CHECKS[check], bench))
+            result = _run(check, AIR_CHECKS[check], bench)
+            if bench.hook is not None:
+                # A check that ended early may have left the external carrier on; it must not reach the next check.
+                try:
+                    bench.hook.stop()
+                except Skip as exc:
+                    result = Result(check, result.status, f"{result.detail}; {exc}")
+            results.append(result)
         else:
             results.append(Result(check, "SKIP", "needs a co-processor (--port, --exec or --sim)" if peer is None
                                   else "needs a reference radio on the air (--sim or --ref-port)"))
@@ -2553,6 +2838,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--frame-level-dbm", type=int, default=None,
                         help="with --ref-port: the level frames are sent at when a check names none "
                              "(default: as strong as the reference radio can make them)")
+    parser.add_argument("--ref-cmd", type=shlex.split, metavar="COMMAND",
+                        help="an external transmitter that holds a carrier, with --port (alone, or besides --ref-port, "
+                             "which then keeps the 802.15.4 frames): the runner calls COMMAND FREQ_HZ start, which "
+                             "returns once the carrier is on the air, and COMMAND FREQ_HZ stop; README.md section 11")
     parser.add_argument("--checks", type=lambda s: s.split(","))
     parser.add_argument("--scenarios", type=lambda s: s.split(","))
     parser.add_argument("--slack-ms", type=float, default=None,
@@ -2561,8 +2850,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--release-build", action="store_true")
     args = parser.parse_args(argv[1:])
     BOOT_TIMEOUT_S = args.boot_timeout_s  # the checks read it when they run
-    if (args.ref_port or args.port2) and not args.port:
-        parser.error("--ref-port and --port2 go with --port")
+    if (args.ref_port or args.port2 or args.ref_cmd) and not args.port:
+        parser.error("--ref-port, --port2 and --ref-cmd go with --port")
+    hook = CarrierHook(args.ref_cmd) if args.ref_cmd else None
 
     session_ = air_driver = peer2 = ref_link = None
     if args.sim_argv:
@@ -2584,13 +2874,20 @@ def main(argv: list[str]) -> int:
                 ref_link.close()
                 return 2
             link = PumpedLink(link, air_driver)
+        elif hook is not None:
+            air_driver = ExternalAirDriver(hook)
         if args.port2:
             peer2 = Peer(SerialLink(args.port2, args.baud, usb=args.usb_port == "port2"))
     slack_ms = args.slack_ms if args.slack_ms is not None else (0.0 if args.sim_argv else DEFAULT_SLACK_MS)
     try:
         results = run(Peer(link) if link else None, args.checks, args.scenarios, slack_ms / 1000, air_driver,
-                      peer2, args.release_build)
+                      peer2, args.release_build, hook)
     finally:
+        if hook is not None:
+            try:
+                hook.stop()
+            except Skip as exc:  # the results stand; the operator has a carrier to switch off
+                print(f"bridle-conformance: {exc}", file=sys.stderr)
         if session_:
             session_.close()
         elif link:

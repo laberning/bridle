@@ -3,7 +3,7 @@
 # and the .ksy. Each scenario is a timeline on one clock (µs): what the host sends, what peers put
 # on the air, and exactly which events and transmissions a conforming co-processor produces.
 ---
-protocol: '0.7'
+protocol: '0.8'
 scenarios:
   - name: boot_handshake
     covers:
@@ -1609,3 +1609,544 @@ scenarios:
         expect:
           msg_type: rx
           fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+  - name: get_rssi_behind_a_waiting_retune_is_busy
+    covers:
+      - C20
+      - C7
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 300
+        host:
+          msg_type: rx_on
+          seq: 20
+          fields: {radio: 0, freq_hz: 2475000000, force: false}
+      - t_us: 400
+        host:
+          msg_type: get_rssi
+          seq: 21
+          fields: {radio: 0}
+      - t_us: 1500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 1660
+          end_us: 2204
+      - t_us: 800
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 20}
+      - t_us: 900
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 21, code: busy, detail: 0}
+      - t_us: 1500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 3000
+        host:
+          msg_type: get_rssi
+          seq: 22
+          fields: {radio: 0}
+      - t_us: 4000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+      - t_us: 5000
+        expect:
+          msg_type: rssi
+          fields: {cmd_seq: 22, radio: 0}
+  - name: gfsk_get_rssi_behind_a_waiting_retune_is_busy
+    covers:
+      - F10
+      - F6
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 1, freq_hz: 868950000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 1024
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 213958
+          end_us: 223958
+      - t_us: 100000
+        host:
+          msg_type: rx_on
+          seq: 50
+          fields: {radio: 1, freq_hz: 869850000, force: false}
+      - t_us: 100200
+        host:
+          msg_type: get_rssi
+          seq: 51
+          fields: {radio: 1}
+      - t_us: 243958
+        air:
+          freq_hz: 869850000
+          preamble_bytes: 8
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 246250
+          end_us: 256250
+      - t_us: 100500
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 50}
+      - t_us: 100700
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 51, code: busy, detail: 0}
+      - t_us: 228958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 263958
+        host:
+          msg_type: get_rssi
+          seq: 52
+          fields: {radio: 1}
+      - t_us: 263958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 869850000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 267958
+        expect:
+          msg_type: rssi
+          fields: {cmd_seq: 52, radio: 1}
+  - name: get_rssi_behind_a_waiting_scan_is_busy
+    covers:
+      - C20
+      - C13
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 300
+        host:
+          msg_type: rx_scan
+          seq: 20
+          fields: {radio: 0, dwell_us: 10000, hold_us: 0, freqs_hz: [2475000000]}
+      - t_us: 400
+        host:
+          msg_type: get_rssi
+          seq: 21
+          fields: {radio: 0}
+      - t_us: 1500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 1660
+          end_us: 2204
+      - t_us: 800
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 20}
+      - t_us: 900
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 21, code: busy, detail: 0}
+      - t_us: 1500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 3000
+        host:
+          msg_type: get_rssi
+          seq: 22
+          fields: {radio: 0}
+      - t_us: 4000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+      - t_us: 5000
+        expect:
+          msg_type: rssi
+          fields: {cmd_seq: 22, radio: 0}
+  - name: gfsk_get_rssi_behind_a_waiting_scan_is_busy
+    covers:
+      - F10
+      - F7
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 1, freq_hz: 868950000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 1024
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 213958
+          end_us: 223958
+      - t_us: 100000
+        host:
+          msg_type: rx_scan
+          seq: 50
+          fields: {radio: 1, dwell_us: 60000, hold_us: 0, freqs_hz: [869850000]}
+      - t_us: 100200
+        host:
+          msg_type: get_rssi
+          seq: 51
+          fields: {radio: 1}
+      - t_us: 243958
+        air:
+          freq_hz: 869850000
+          preamble_bytes: 8
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 246250
+          end_us: 256250
+      - t_us: 100500
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 50}
+      - t_us: 100700
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 51, code: busy, detail: 0}
+      - t_us: 228958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 263958
+        host:
+          msg_type: get_rssi
+          seq: 52
+          fields: {radio: 1}
+      - t_us: 263958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 869850000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 267958
+        expect:
+          msg_type: rssi
+          fields: {cmd_seq: 52, radio: 1}
+  # A command that waits (README.md §2.2) is replaced by a later one: first a waiting retune by an `idle`,
+  # then a waiting scan by an `rx_on` to the frequency the radio receives on. Nothing waits afterwards, so
+  # `get_rssi` is answered with a reading, and neither the retune nor the scan happens later. The reading's
+  # deadline is not the reply bound (README.md §12).
+  - name: a_later_command_replaces_one_that_waits
+    covers:
+      - C7
+      - C20
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 200
+        host:
+          msg_type: rx_on
+          seq: 20
+          fields: {radio: 0, freq_hz: 2475000000, force: false}
+      - t_us: 300
+        host:
+          msg_type: idle
+          seq: 21
+          fields: {radio: 0}
+      - t_us: 400
+        host:
+          msg_type: rx_on
+          seq: 22
+          fields: {radio: 0, freq_hz: 2425000000, force: false}
+      - t_us: 1500
+        host:
+          msg_type: get_rssi
+          seq: 23
+          fields: {radio: 0}
+      # The replaced retune's frequency: nothing listens there.
+      - t_us: 1500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 1660
+          end_us: 2204
+      - t_us: 4000
+        air:
+          freq_hz: 2425000000
+          psdu_hex: 01696f0a00fedcba123456000105
+          fcs: good
+          sync_us: 4160
+          end_us: 4704
+      - t_us: 700
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 20}
+      - t_us: 800
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 21}
+      - t_us: 900
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 22}
+      - t_us: 3500
+        expect:
+          msg_type: rssi
+          fields: {cmd_seq: 23, radio: 0}
+      - t_us: 5500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+      - t_us: 7000
+        air:
+          freq_hz: 2425000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 7160
+          end_us: 7704
+      - t_us: 7200
+        host:
+          msg_type: rx_scan
+          seq: 24
+          fields: {radio: 0, dwell_us: 10000, hold_us: 0, freqs_hz: [2475000000]}
+      - t_us: 7300
+        host:
+          msg_type: rx_on
+          seq: 25
+          fields: {radio: 0, freq_hz: 2425000000, force: false}
+      # The replaced scan's frequency: nothing listens there.
+      - t_us: 8500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 8660
+          end_us: 9204
+      - t_us: 10000
+        air:
+          freq_hz: 2425000000
+          psdu_hex: 01696f0a00fedcba123456000105
+          fcs: good
+          sync_us: 10160
+          end_us: 10704
+      - t_us: 7700
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 24}
+      - t_us: 7800
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 25}
+      - t_us: 8500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 11500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+  # A refused command changes nothing (README.md §2.2), so it does not replace a command that waits: an `rx_scan`
+  # refused for its dwell leaves a retune that waits for a frame in place, which applies when the frame ends; a `tx`
+  # refused `busy` leaves an `rx_on` that waits for a transmission in place, which applies when the transmission ends.
+  - name: a_refused_command_leaves_a_waiting_one_waiting
+    covers:
+      - C7
+      - C17
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 200
+        host:
+          msg_type: rx_on
+          seq: 20
+          fields: {radio: 0, freq_hz: 2475000000, force: false}
+      - t_us: 300
+        host:
+          msg_type: rx_scan
+          seq: 21
+          fields: {radio: 0, dwell_us: 100, hold_us: 0, freqs_hz: [2425000000]}
+      # The waiting retune's frequency: the radio listens there once the first frame is over.
+      - t_us: 1500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 1660
+          end_us: 2204
+      - t_us: 700
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 20}
+      - t_us: 800
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 21, code: param_range, detail: 1}
+      - t_us: 1500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 3000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+      - t_us: 5000
+        host:
+          msg_type: tx
+          seq: 22
+          fields: {radio: 0, freq_hz: 2450000000, then_rx: false, payload: 01696f0a00fedcba123456000103a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5}
+      - t_us: 5100
+        host:
+          msg_type: rx_on
+          seq: 23
+          fields: {radio: 0, freq_hz: 2425000000, force: false}
+      - t_us: 5200
+        host:
+          msg_type: tx
+          seq: 24
+          fields: {radio: 0, freq_hz: 2450000000, then_rx: false, payload: 01696f0a00fedcba123456000103}
+      # The waiting rx_on's frequency: the radio listens there once the transmission is over.
+      - t_us: 10000
+        air:
+          freq_hz: 2425000000
+          psdu_hex: 01696f0a00fedcba123456000105
+          fcs: good
+          sync_us: 10160
+          end_us: 10704
+      - t_us: 5700
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 23}
+      - t_us: 5800
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 24, code: busy}
+      - t_us: 9000
+        expect:
+          msg_type: tx_done
+          fields: {cmd_seq: 22, radio: 0, strobe_sent: 0}
+      - t_us: 12000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}

@@ -12,3 +12,7 @@ latest release.
 - [0006: A host link claim expires](0006-a-host-link-claim-expires.md)
 - [0007: Recordings are migrated, not re-recorded](0007-recordings-are-migrated-not-re-recorded.md)
 - [0008: A receiver drops frames shorter than the host asked for](0008-a-receiver-drops-frames-shorter-than-the-host-asked-for.md)
+- [0009: A signal reading is fresh, never unknown, and its reply is bounded](0009-a-signal-reading-is-fresh-never-unknown-and-its-reply-is-bounded.md)
+- [0010: A refused command changes nothing](0010-a-refused-command-changes-nothing.md)
+- [0011: Antenna and front-end control are retired](0011-antenna-and-front-end-control-are-retired.md)
+- [0012: Nothing is released that no port has passed a check for](0012-nothing-is-released-that-no-port-has-passed-a-check-for.md)

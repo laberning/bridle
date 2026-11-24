@@ -7,7 +7,7 @@ sources):
   fields as mask constants, ``PROTO_MAJOR`` / ``PROTO_MINOR``, the message-direction functions
   (``is_command``, ``is_reply``, ``is_event``, ``is_known_command``), the reply each command draws,
   every command field's index (``field::<command>::<FIELD>``, the ``param_range`` detail), each
-  profile's turnaround bound and standard preamble, and the fixed body size of every reply and
+  profile's turnaround bound, standard preamble and, once measured, `get_rssi` reply bound, and the fixed body size of every reply and
   event. A codec takes its codes from here instead of copying a table.
 - ``vectors_header()``: every vector of vectors.yaml as a ``constexpr`` table (name, direction,
   validity, message type, seq, decoded bytes, wire bytes, reject reason), so a codec's unit tests
@@ -87,7 +87,7 @@ def _bit_groups() -> list[tuple[str, int, list[tuple[str, int, str]]]]:
         bits, position = [], 0
         for field in run:
             size = int(field["type"][1:])
-            if field["id"] != "reserved":
+            if not bridle.is_reserved(field["id"]):
                 if size != 1:
                     raise ValueError(f"{type_name}.{field['id']}: only one-bit fields get a mask")
                 bits.append((field["id"], position, field.get("doc", "")))
@@ -168,12 +168,17 @@ def _profile_constants() -> list[str]:
     out = []
     for _, entry in sorted(bridle._enum_entries("phy_profile").items()):
         name, pre = entry["id"], entry["-preamble"]
+        bound = bridle.rssi_reply_bound_us(entry)
+        # No constant while the bound is still `pending`: a port that uses it does not compile until it is set.
+        reply = [] if bound is None else [
+            f"static constexpr uint32_t RSSI_REPLY_US = {bound};  ///< `get_rssi`: command's last byte in to reply queued"]
         out += [f"/// What every radio with profile `{name}` does (the .ksy keys `-turnaround-us`, `-preamble`).",
                 f"namespace profile_{name} {{",
                 f"static constexpr uint32_t TURNAROUND_US = {entry['-turnaround-us']};  ///< `then_rx` bound",
                 f"static constexpr uint32_t RX_START_US = {entry['-rx-start-us']};  ///< `rx_on` to listening",
                 f"static constexpr uint32_t TX_START_US = {entry['-tx-start-us']['plain']};  ///< `tx` to main frame",
                 f"static constexpr uint32_t TX_START_CCA_US = {entry['-tx-start-us']['cca']};  ///< `tx` with `cca`",
+                *reply,
                 f"static constexpr uint16_t STANDARD_PREAMBLE_BYTES = {pre['standard_bytes']};",
                 f"static constexpr bool PER_PACKET_PREAMBLE = {'true' if pre['per_packet'] else 'false'};",
                 f"}}  // namespace profile_{name}", ""]

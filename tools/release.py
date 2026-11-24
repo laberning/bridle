@@ -42,6 +42,14 @@ def release_version() -> str:
     return tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
 
 
+def unset_bounds() -> list[str]:
+    """What the .ksy still leaves open that a release must state: each profile whose `get_rssi` reply bound
+    (`-rssi-reply-us`, README.md §4) is `pending`. A release names a bound a port was measured against, so it is
+    never built while one is missing."""
+    return [f"phy_profile {entry['id']}: -rssi-reply-us is '{bridle.RSSI_REPLY_PENDING}'"
+            for entry in bridle._enum_entries("phy_profile").values() if bridle.rssi_reply_bound_us(entry) is None]
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -93,6 +101,11 @@ def wheel(out: Path, epoch: int) -> Path:
 def main(argv: list[str]) -> int:
     if "SOURCE_DATE_EPOCH" not in os.environ:
         print("release.py: SOURCE_DATE_EPOCH is not set", file=sys.stderr)
+        return 2
+    open_items = unset_bounds()
+    if open_items:
+        print("release.py: not a release yet, the specification still has placeholders:\n  " + "\n  ".join(open_items),
+              file=sys.stderr)
         return 2
     epoch = int(os.environ["SOURCE_DATE_EPOCH"])
     out = Path(argv[1]) if len(argv) > 1 else ROOT / "dist"

@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 # `-protocol-version`; tools/check_spec.py compares them), the patch number is free: tooling, the conformance
 # runner, the generator and editorial text change it, a wire or required-behaviour change changes the protocol.
 name = "bridle-protocol"
-version = "0.7.0"
+version = "0.8.0"
 description = "Reference codec, session tools and conformance runner of the Bridle radio co-processor protocol"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"

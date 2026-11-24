@@ -25,6 +25,7 @@ _READY = next(v for v in bridle.POSITIVE if v[0] == "ready_dual_band")[4]
 # Values a scenario leaves open and no rule depends on.
 _NEUTRAL_RX = {"rssi_dbm": -60, "lqi": 0}
 _NEUTRAL_ERROR_DETAIL = 0
+_NEUTRAL_RSSI_DBM = -95  # a quiet channel: a scenario expects an `rssi` reply, not its level
 
 
 def scenarios() -> list[dict]:
@@ -143,4 +144,6 @@ def _event_fields(expect: dict, step: dict, commands: dict, air_frames: list, co
         return {name: 0 for name in bridle.STATS_FIELDS} | fields
     if msg == "error":
         return {"detail": _NEUTRAL_ERROR_DETAIL, **fields}
+    if msg == "rssi":
+        return {"rssi_dbm": _NEUTRAL_RSSI_DBM, **fields}
     return fields

@@ -4,7 +4,7 @@
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](https://github.com/laberning/bridle/blob/main/LICENSE)
 
 <!-- generated from bridle.ksy by bridle gen-docs: version -->
-**Protocol version 0.7 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
+**Protocol version 0.8 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
 <!-- /generated -->
 
 This protocol connects a host, typically an ESP32, to a radio co-processor over a UART
@@ -107,9 +107,9 @@ profile does not cover, and every decision about when and where to transmit.
 **What a profile guarantees and what a capability offers.** A PHY profile (§4) defines what every radio
 that supports it does: the frame it receives and checks (and whether the host sets the SFD), the events
 it sends, its standard preamble and whether a `tx` may change it, and its timing bounds (the `then_rx`
-turnaround and the start latencies of `rx_on` and `tx`), all in the §4 tables. A radio capability (§3.2)
+turnaround, the start latencies of `rx_on` and `tx`, and the bound on the `get_rssi` reply), all in the §4 tables. A radio capability (§3.2)
 names only a feature that differs between radios of one profile (`strobe`, `scheduled_tx`, `rx_scan`,
-`cca`, `antenna_diversity`, `fem_control`). Which events a radio sends stays the host's choice through
+`cca`). Which events a radio sends stays the host's choice through
 `event_mask`.
 
 **Radios.** `ready` lists each radio in a `radio` info TLV (§4): its index, its chip, the profiles it
@@ -204,9 +204,7 @@ does not exist is answered with `error(no_such_radio, index)`.
 **Every command gets exactly one reply** naming its `seq`: the specific reply listed for it in
 §3.1, the plain `ack` for a command with nothing to report (`rx_on`, `rx_scan`, `idle`,
 `soft_reset`, `enter_bootloader`), or an `error`. The reply is queued once the command has passed
-its checks, before any effect the protocol defers: an `rx_on` that retunes while a frame arrives is
-acked at once and retunes when the frame ends; an `rx_on`, `rx_scan` or `idle` during a
-transmission is acked at once and takes effect after it. A `soft_reset` or `enter_bootloader`
+its checks, before any effect the protocol defers (a command that waits, below). A `soft_reset` or `enter_bootloader`
 co-processor sends its `ack` (draining its event queue and link) before it reboots. Replies other
 than `tx_done` and the `cmd_seq` 0 replies leave in the order of their commands (a `tx_done`
 follows its transmission), so a host may match replies it did not wait for first-in, first-out.
@@ -224,6 +222,21 @@ known `msg_type` (`unknown_type`), the body layout (`bad_length`), the radio ind
 (`no_such_radio`), the capability the command needs (`unsupported`), the radio's configuration
 (`not_configured`), then the values (`param_range`, `payload_too_long`, `busy`, `not_receiving`).
 `set_params` (§4) applies this order to each TLV in turn, and answers for the whole command.
+
+**A command answered with `error` has changed nothing.** The radio's configuration, what it is doing and what it has
+queued are as they were before the command: a radio that was receiving still receives on the same frequency, a scan
+keeps scanning, a command that waits (below) still waits, a transmission in progress goes on, and nothing was
+sent. The one exception is `error(channel_busy)` (§5): the clear-channel check is part of the `tx`, so the `tx` has
+begun and the radio is then in RX on `freq_hz` if `then_rx` was set and idle otherwise. A host never needs an
+`rx_on` to repair a refusal.
+
+**A command that waits.** A command that waits is acked at once and takes effect later. In this version these are an
+`rx_on` that retunes without `force` and an `rx_scan`, each arriving while a frame is arriving, which take effect when
+that frame ends or aborts, and an `rx_on`, `rx_scan` or `idle` arriving during a transmission, which takes effect when
+the transmission ends (§3.1). Whatever a command waits behind, the same rules hold until it takes effect: the radio is not
+yet in the state the command asked for, so `get_rssi` is answered `error(busy)` at once; and a later `rx_on`, `rx_scan`,
+`idle` or `tx` on the same radio replaces it, so that it is dropped and never takes effect. A refused command does not
+replace it (above), except a `tx` answered `error(channel_busy)`, which has begun.
 
 **Error details.** The command type tells the host which kind of detail it reads:
 
@@ -268,7 +281,7 @@ behaviour.
 | `0x04` | `rx_scan` | Receive on a radio while cycling through a frequency list (radio cap `rx_scan`) | `ack` or `error` |
 | `0x05` | `idle` | Stop a radio | `ack` or `error` |
 | `0x06` | `tx` | Transmit a payload, optionally after a strobe or with a given preamble length (§5) | `tx_done` or `error` |
-| `0x07` | `get_rssi` | Instantaneous RSSI of a receiving radio; `error(not_receiving)` while it is idle, `error(busy)` while it transmits | `rssi` or `error` |
+| `0x07` | `get_rssi` | A fresh reading of the signal level on the frequency a receiving radio listens on, taken after the command arrives (§3.1); `error(not_receiving)` while it is idle, `error(busy)` while it transmits or a command waits behind a frame or a transmission (§2.2) | `rssi` or `error` |
 | `0x08` | `get_stats` | Read device-wide counters | `stats` or `error` |
 | `0x09` | `soft_reset` | Reboot the co-processor; it answers `ack` first, then the boot `ready` follows | `ack` or `error` |
 | `0x0A` | `enter_bootloader` | Reboot into the bootloader (device cap `bootloader`); it answers `ack` first. The body is a fixed 4-byte magic, so a corrupted command can't trigger it. | `ack` or `error` |
@@ -283,16 +296,37 @@ behaviour.
   ends or aborts. **With `force`** it applies at once, and the frame is reported as
   `rx_abort(forced_retune)`. When a frame counts as arriving depends on the profile (§4): from the
   SFD for 802.15.4, from preamble detection for `gfsk_raw`.
-- A retune requested during a transmission is applied after it. A newer `rx_on` replaces a pending
-  retune, and an `rx_on` to the current frequency cancels it.
+- A retune requested during a transmission is applied after it. While a frame is arriving, an `rx_on` to the frequency it
+  arrives on replaces a waiting retune (§2.2) with none: the radio stays there.
 - It ends a scan, including one on the same frequency.
 - The radio receives on the commanded frequency within the profile's `rx_on` start latency (§4 table)
   after the command arrives, so a frame that starts later than that is heard.
 - Its reply is the plain `ack`, queued before the retune takes effect. Every `frame_start`, `rx`
   and `rx_abort` names the radio and frequency it happened on.
 
-`get_rssi` details: `not_configured` on an unconfigured radio, `busy` while the radio transmits,
-`not_receiving` while it is idle, the level otherwise.
+`get_rssi` details:
+
+- **A fresh reading.** The co-processor takes the reading after the command arrives, on the frequency the radio
+  receives on, with the receiver listening, and answers with that reading. It never answers from a value measured
+  earlier: not from a cache, not from the level of a previous frequency or state, and not with a level that stands for
+  "no reading". This holds on every profile, right after a retune or a transmission and on a channel the radio has
+  listened on for a long time alike. When the receiver is still starting (after an `rx_on` that retunes, or a `tx` with
+  `then_rx`), the co-processor holds the reply until it listens and replies with the level it then measures.
+- **No reading behind a command that waits.** While a command waits (§2.2), the radio is not on the frequency the host
+  asked for: `get_rssi` is answered `error(busy)` at once, and the bound below holds without exception. The host asks
+  again once the frame or transmission is over.
+- **During an `rx_scan`** the reading is of the frequency the scan is on at that moment. `rssi` does not say which, so a
+  host cannot attribute the reading to a channel and must not use it as the level of one; a host that needs the level of
+  a given frequency uses `rx_on` first.
+- **Every value is a level.** `rssi_dbm` is a measurement in dBm, and there is no value for "unknown" or "not
+  available". A radio that cannot take a reading answers `error(radio_fault)`, so a host never has to decide whether a
+  level is real.
+- **When the reply comes.** The `get_rssi` reply bound of the profile (§4 table) runs from the arrival of the
+  command's last byte at the co-processor to the first byte of the reply being queued for the host. The transit over the
+  link and the host's own processing are outside it. A host that checks a channel with a series of readings a
+  millisecond apart (§5) relies on it.
+- **Errors.** `not_configured` on an unconfigured radio, `busy` while the radio transmits or a command waits (§2.2),
+  `not_receiving` while it is idle, the level otherwise. Like every refusal (§2.2) they change nothing.
 
 `idle` details: it ends a reception in progress at once, without an `rx_abort`; the host knows it sent `idle` and
 treats the frame as gone. During a transmission it is acked at once and applied after it.
@@ -308,8 +342,8 @@ treats the frame as gone. During a transmission it is acked at once and applied 
   then resumes with the next frequency in the list. A frame that `rx_min_psdu` (§4) drops is a
   frame here too: it starts or restarts the hold, so the radio stays on a frequency that carries a
   strobe although the host is told nothing of its frames.
-- An `rx_scan` that arrives while a frame is arriving starts when that frame ends, as a retune
-  without `force` does; it is acked at once. The frame was not the scan's, so it starts no hold.
+- An `rx_scan` that arrives while a frame is arriving waits (§2.2): it is acked at once and starts when that frame ends
+  or aborts, as a retune without `force` does. The frame was not the scan's, so it starts no hold.
 - `rx_on`, `idle` and `tx` on that radio end the scan; `tx` behaves as below.
 - Invalid values (`dwell_us` < 200, no frequencies, more than 16, a frequency the radio can't use)
   are answered with `error(param_range)` naming the field, and the previous receive state stays.
@@ -393,8 +427,8 @@ resyncs with a hardware reset.
 | 1 | `scheduled_tx` | `tx.at_time` supported |
 | 2 | `rx_scan` | `rx_scan` supported |
 | 3 | `cca` | `tx.cca` supported: a clear-channel check on the target frequency right before sending |
-| 4 | `antenna_diversity` | Param `antenna` supported |
-| 5 | `fem_control` | Param `fem_mode` supported |
+| 4 | *retired* | Never reused; the bit is sent as 0 and ignored |
+| 5 | *retired* | Never reused; the bit is sent as 0 and ignored |
 <!-- /generated -->
 
 Bits not listed are reserved and sent as 0. What an io-homecontrol host requires is listed per profile in
@@ -408,10 +442,10 @@ Bits not listed are reserved and sent as 0. What an io-homecontrol host requires
 | 1 | `unknown_type` | — |
 | 2 | `bad_length` | — (a well-framed command whose body does not match its type's layout, §2.2) |
 | 3 | `param_range` | The TLV id for `set_params`, otherwise the field index (§2.2) |
-| 4 | `busy` | — (the radio is transmitting and the command would change or use it: a second `tx`, a radio-scope `set_params`; or `get_rssi` during a transmission) |
+| 4 | `busy` | — (the radio is transmitting and the command would change or use it: a second `tx`, a radio-scope `set_params`; or `get_rssi` during a transmission or while a command waits behind a frame or a transmission, §2.2) |
 | 5 | `not_configured` | — (`tx`/`rx_on`/`rx_scan`/`get_rssi` before the radio's profile and its required params were set) |
 | 6 | `unsupported` | The TLV id for `set_params`, otherwise the bit of the missing capability |
-| 7 | `radio_fault` | Chip-specific code |
+| 7 | `radio_fault` | Chip-specific code (also: a `get_rssi` the radio cannot take a reading for, §3.1) |
 | 8 | `payload_too_long` | — (longer than the radio's `max_payload`) |
 | 9 | `no_such_radio` | The radio index |
 | 10 | `link_in_use` | — (a command on a link other than the host link, §2.1) |
@@ -458,8 +492,8 @@ sets `phy_profile` without the required params leaves the radio unconfigured (§
 | `0x02` | `tx_power_dbm` | radio | s8; clamped to the radio's range, and the applied value is echoed |
 | `0x03` | `event_mask` | device | Bits: 0 `frame_start`, 1 CRC-error `rx`, 2 `rx_abort`, 3 `log` (release builds send only levels `error` and `warn`, §3.2). After every boot all bits are 0: none of these events is sent until the host enables it. |
 | `0x04` | `phy_profile` | radio | u8, one of the radio's profiles (table below). The first TLV of a `set_params` that carries it: it resets the radio's profile params to their defaults. |
-| `0x05` | `antenna` | radio | u8: 0 fixed A, 1 fixed B, 2 diversity (radio cap `antenna_diversity`) |
-| `0x06` | `fem_mode` | radio | u8: 0 off, 1 auto: PA on TX, LNA on RX (radio cap `fem_control`) |
+| `0x05` | *retired* | radio | Never reused; a `set_params` that carries it is answered `error(unsupported)` naming it (§4) |
+| `0x06` | *retired* | radio | Never reused; a `set_params` that carries it is answered `error(unsupported)` naming it (§4) |
 | `0x07` | `bitrate_bps` | radio, gfsk_raw | u32. Required. |
 | `0x08` | `fdev_hz` | radio, gfsk_raw | u32, frequency deviation. Required. |
 | `0x09` | `rx_bw_hz` | radio, gfsk_raw | u32, double-sided; the radio applies the nearest supported bandwidth not below it, and echoes that value. Choose at least `bitrate_bps` + 2 × `fdev_hz` plus the frequency error between the two ends. |
@@ -490,14 +524,21 @@ protocol on top of Bridle has to use), and the standard preamble:
 
 **Start latencies.** The co-processor receives on the commanded frequency within the profile's
 `rx_on` latency after an `rx_on` or `rx_scan` arrives, and (without a strobe and without `at_time`)
-starts the main frame of a `tx` within its `tx` latency after the command arrives (§5):
+starts the main frame of a `tx` within its `tx` latency after the command arrives (§5), and queues the reply of a
+`get_rssi` within its reply bound after the command's last byte arrives (§3.1):
 
 <!-- generated from bridle.ksy by bridle gen-docs: phy_start -->
-| Profile | `rx_on` to listening | `tx` to main frame | `tx` with `cca` to main frame |
-|---|---|---|---|
-| `ieee802154_oqpsk_250k` | 1000 µs | 1000 µs | 1000 µs |
-| `gfsk_raw` | 3000 µs | 1000 µs | 3000 µs |
+| Profile | `rx_on` to listening | `tx` to main frame | `tx` with `cca` to main frame | `get_rssi` reply |
+|---|---|---|---|---|
+| `ieee802154_oqpsk_250k` | 1000 µs | 1000 µs | 1000 µs | *to be measured* |
+| `gfsk_raw` | 3000 µs | 1000 µs | 3000 µs | *to be measured* |
 <!-- /generated -->
+
+The last column is the bound on the `get_rssi` reply: from the arrival of the command's last byte at the co-processor to
+the first byte of the reply being queued, the transit over the link and the host's processing outside it. It includes the
+wait for a receiver that is still starting, so it is stated per profile and holds right after a retune and a transmission
+as well as on a channel listened on for a long time (§3.1). A figure that is not measured yet reads "to be measured", and
+no release is built while one does (§10.5).
 
 On `gfsk_raw` the `frame_start(sync)` time may be derived: a chip that reports only a preamble and
 the end of a frame gives the earliest time the sync word could have ended. On 802.15.4 param `sfd`
@@ -528,9 +569,21 @@ What an io-homecontrol host requires:
 | io-homecontrol 2.4 GHz | `ieee802154_oqpsk_250k` in 2400–2483.5 MHz | `strobe`, `rx_scan` |
 | io-homecontrol 868 MHz | `gfsk_raw` in 863–870 MHz, ≥ 38.4 kb/s, `rx_len` ≥ 48 | `rx_scan`, `max_preamble_bytes` ≥ 4096 |
 
-A host that checks the channel before sending sets `cca` on each `tx` to a radio that offers it,
-and keeps its own retry policy for `channel_busy`. A radio without `cca` is still usable; the host
-then sends without a check.
+The 4096 bytes of `max_preamble_bytes` cover the io-homecontrol hub's default 868 MHz wake-up, 2472 bytes (515 ms at
+38.4 kb/s, [ADR 0118](https://github.com/laberning/home_io_control/blob/main/docs/adr/0118-the-wake-up-preamble-defaults-to-515-ms.md)
+of Home IO Control), and leave room to lengthen it to 853 ms. A host that needs more checks the radio's descriptor at
+the handshake and does not start.
+
+**Host note: checking the channel before a send.** A host that does so takes two steps, which the protocol keeps apart:
+
+1. **Readings with `get_rssi`.** Each reading is fresh (§3.1), so a host takes as many as its rule asks, as far apart as it
+   asks. The io-homecontrol hub takes up to five readings about 1 ms apart and counts one at or above its busy limit as a
+   busy channel ([ADR 0096](https://github.com/laberning/home_io_control/blob/main/docs/adr/0096-the-hubs-requests-take-a-free-channel-and-are-never-forced-onto-a-busy-one.md)
+   of Home IO Control). A host that sets `tx.cca` can let step 2 be the last of its readings.
+2. **The co-processor's own check, `tx.cca`** (radio cap `cca`, §5): a reading right before the first symbol, so the
+   channel has no time to fill up between the check and the send. On `channel_busy` the host keeps its own retry policy.
+
+A radio without `cca` is still usable; the host then sends after its own readings, without the last one.
 
 **Chip registry.** `ready.chip_id` names the MCU that runs the firmware; each radio descriptor's
 `chip` names the radio's own chip. Both use the `chip_id` enum of the `.ksy`, append-only; an
@@ -593,7 +646,7 @@ co-processor whose `ready` lacks one.
   per-packet preamble takes any value from 1 up to the radio's `max_preamble_bytes` (descriptor, §4); a
   longer one is answered `error(param_range)`. The field allows up to 65 535 bytes; a chip that
   counts the preamble in bits in a 16-bit field advertises 8 191. A long preamble is how 868 MHz io
-  wakes a duty-cycled receiver (1024 bytes ≈ 213 ms at 38.4 kb/s). A host checks the capacity it
+  wakes a duty-cycled receiver (2472 bytes ≈ 515 ms at 38.4 kb/s, the example below). A host checks the capacity it
   needs against `max_preamble_bytes` at the handshake.
 - **Strobe:** a timed burst of short frames before the main frame. It is the 802.15.4 equivalent
   of a long preamble, for radios that sample briefly and sleep in between.
@@ -608,7 +661,7 @@ co-processor whose `ready` lacks one.
   sends nothing and answers `error(channel_busy)` with the measured level in `detail` (vector
   `error_channel_busy`); the radio is then in RX on `freq_hz` if `then_rx` was set, idle otherwise.
   The check and the start of the transmission follow each other directly, so the channel has no
-  time to fill up between them. What happens after `channel_busy` (wait and retry, or send
+  time to fill up between them. A host's own readings before it use `get_rssi` (host note, §4). What happens after `channel_busy` (wait and retry, or send
   without a check) is the host's decision; the co-processor does no backoff of its own.
 
 **Times in `tx_done`** are defined in §3.2.
@@ -663,7 +716,9 @@ Example (868 MHz io-homecontrol on a `gfsk_raw` radio, vectors `set_params_io868
 `tx_io868_long_preamble`): 38 400 b/s, 19 200 Hz deviation, Gaussian BT 1.0, 117.3 kHz RX
 bandwidth (above the 76.8 kHz that bit rate plus twice the deviation needs, with margin for the
 peers' carrier offset), sync word `57 FD 99`, `rx_len` 48, preamble detection after 16 bits (a quiet bench reports no false preamble at 16 bits and several per second at 8). A wake-up is a `tx` with
-`preamble_bytes` 1024, and a continuation frame uses the standard preamble.
+`preamble_bytes` 2472, which is 515 ms at that bit rate: the hub's default wake-up duration
+([ADR 0118](https://github.com/laberning/home_io_control/blob/main/docs/adr/0118-the-wake-up-preamble-defaults-to-515-ms.md)
+of Home IO Control), and a continuation frame uses the standard preamble.
 
 ## 6. Ordering rule
 
@@ -870,10 +925,22 @@ clean. Each change to the wire or to the required behaviour increases `proto_min
 numbers match exactly, and refuses any other pair with a message naming both versions. None of the
 rules in §10.2 apply yet. One rule does: retired codes (below). Version 1.0 is the first to promise the rest.
 
-**Retired codes.** A code that is removed stays unused. Retired `msg_type` values are listed in the
-`.ksy`'s `meta` (`-retired`) and in no enum, so every codec treats them as unknown commands
-(`unknown_type`); `tools/check_spec.py` fails if a listed value appears in its enum. The table in
-§3.1 shows each retired type as a row.
+**Retired codes.** A code that is removed stays unused, and a v0.y version retires a code instead of deleting it
+silently. Three kinds are retired, each listed in the `.ksy`'s `meta` (`-retired`) and in no enum:
+
+- `msg_type` values (`msg_type`): every codec treats them as unknown commands (`unknown_type`); the table in §3.1 shows
+  each as a row.
+- `param_id` values (`param_id`): a `set_params` that carries one is answered `error(unsupported)` naming it, like any
+  unknown param (§4); the param table in §4 shows each as a row.
+- Radio capability bits (`radio_cap`, by bit number): the bit stays in the `.ksy` as a `retired_<n>` placeholder so no
+  later capability takes its place, a co-processor sends it as 0 and a host ignores it; the table in §3.2 shows
+  each as a row.
+
+`tools/check_spec.py` fails if a listed value appears in its enum, or if the listed capability bits are not exactly the
+placeholders of `radio_caps`. Version 0.8 retired the params `antenna` (`0x05`) and `fem_mode` (`0x06`) and the
+capability bits 4 (`antenna_diversity`) and 5 (`fem_control`): no port offered them and no conformance check covered them.
+Board-level settings such as the PA or the antenna switch belong in the firmware's board definition (§4), and the vendor
+range `0x80–0xFF` stays free for a board that needs a host switch.
 
 ### 10.2 Released versions (1.0 and later)
 
@@ -935,6 +1002,13 @@ release version of `pyproject.toml`. A tag never moves.
   `meta` (`-migration: none` with a `-migration-reason`) that no step is possible and why;
   `tools/check_spec.py` fails otherwise.
 
+**What a release contains.** Nothing is in a release that no port has passed a conformance check for. A code, a
+capability, a param or a required behaviour enters the specification together with the check of §11 that holds a port to
+it, and a release is cut only when at least one port has passed that check. Only a pass counts: a check that the runner
+reports as skipped, for lack of a reference radio, an external transmitter or a simulator, has not been passed. A feature that no port implements, or that no
+check covers, is not released: it stays out, or is retired (§10.1). A release also states every figure it refers to:
+`tools/release.py` refuses to build one while a profile's `get_rssi` reply bound (§4) is still to be measured.
+
 A release attaches three files, built byte-reproducibly from the tagged commit:
 
 - `bridle-cpp-<version>.zip`: `bridle_enums.h`, `bridle_vectors.h` and `bridle_scenarios.h` (namespace
@@ -968,11 +1042,24 @@ Over a link alone it runs C1, C9, C11, C17, F1 and the scenarios of §12 that ne
 against its own codec (`--offline` runs only that). Every other check, and every scenario with air
 traffic, is reported as skipped with the reason: they need a reference radio on the air. With
 `--sim` the runner is that radio, so it plays every scenario of the profiles the simulator offers,
-air steps and `expect_air` included, and runs C2 to C6, C8, C10, C13 to C16, C19, F2 to F9 on a co-processor with a `gfsk_raw` radio, and C18 when it has two radios.
+air steps and `expect_air` included, and runs C2 to C6, C8, C10, C13 to C16, C19, C20, F2 to F10 on a co-processor with a `gfsk_raw` radio, and C18 when it has two radios.
+
+With `--ref-cmd COMMAND` (with `--port`, alone or together with `--ref-port`) an **external transmitter** holds a carrier
+for the checks that need one: the runner calls `COMMAND FREQ_HZ start` and `COMMAND FREQ_HZ stop`, `FREQ_HZ` being the
+frequency in Hz. `start` returns once a carrier is on the air on that frequency, and the carrier stays until the `stop`
+for the same frequency; a command that fails (a non-zero exit, or no answer within 30 s) makes the check that needed it
+skipped. The runner names no board, script or program: anything that can put an unmodulated or preamble-only carrier on a
+frequency does. The operator sets its level so that the co-processor hears it at least 12 and at most 32 dB above the
+check's threshold (C20 uses the threshold of vector `tx_cca`, F10 the 868 MHz threshold of F8). Alone, `--ref-cmd` runs
+C20 on an 802.15.4 radio and F10 on a `gfsk_raw` radio and skips every check that needs frames on the air. Together with
+`--ref-port` it supplies the carrier that the reference radio cannot send (`gfsk_raw`, F10). F8 also needs to watch the
+air for what the co-processor sends, so without a reference radio that does it is never passed: it is reported as
+skipped, or as failed when the co-processor does not refuse the send into the carrier. The runner stops the carrier after
+every check, also one that ended early.
 
 With `--ref-port REF` a second co-processor, a board running any Bridle firmware with an 802.15.4
 radio that offers `strobe` and `scheduled_tx`, is the reference radio: `--port DUT --ref-port REF`
-runs the same checks C2 to C6, C8, C10, C13, C15, C16 and C19 on hardware (C14 with `--port2`, the
+runs the same checks C2 to C6, C8, C10, C13, C15, C16, C19 and C20 on hardware (C14 with `--port2`, the
 device's other link). The runner ties the two boards' `t_us` clocks together with a frame the
 reference radio sends and the device receives, places every frame with `tx.t_main_us`, and sends a
 train of frames closer together than one command can follow as one strobe. What it cannot do
@@ -1016,11 +1103,11 @@ build.
 | C8 | Ordering | At 200 frames/s of background traffic, no `rx` follows the `tx_done` of a transmission it preceded |
 | C9 | Robustness | Invalid vectors, random bytes and oversize frames never hang the firmware; `link_err` counts them |
 | C10 | Overflow | With the host not draining: `rx_overflow` is reported afterwards; replies are never lost |
-| C11 | Params | An unknown TLV → one `error(unsupported)` naming it, nothing applied; on a configured radio, `set_params(phy_profile, <bad TLV>)` → one `error` naming the bad TLV and no `params_ack`, after which `rx_on` is answered `ack`, not `not_configured` (the profile reset did not apply); an out-of-range TX power is clamped and echoed; a bad radio index → `no_such_radio` |
+| C11 | Params | An unknown TLV, or a retired param id (§4), → one `error(unsupported)` naming it, nothing applied; on a configured radio, `set_params(phy_profile, <bad TLV>)` → one `error` naming the bad TLV and no `params_ack`, after which `rx_on` is answered `ack`, not `not_configured` (the profile reset did not apply); an out-of-range TX power is clamped and echoed; a bad radio index → `no_such_radio` |
 | C12 | Codec | Every valid vector in `vectors.yaml` decodes to its fields and encodes to its bytes; every invalid vector is rejected |
 | C14 | USB CDC-ACM binding and host link (only with device cap `usb_cdc`) | After the port opens, `hello` is answered with `ready`; `soft_reset` reboots and a following `hello` is answered; with a command first received on UART, a command on USB gets `error(link_in_use)` and no events arrive there, and vice versa. Closing the USB port releases the claim and idles the radios at once. After 60 s without a command, a non-`hello` command on the other link is still refused; its `hello` takes over and is answered with `ready` (`reset_cause` `link_takeover`, counter 0), the radios are unconfigured, and the old link gets `link_in_use`. A host link silent for more than 60 s keeps working while the other link stays quiet |
 | C16 | Debug text | With `log` enabled and the host not draining: `log` events are dropped before any `rx`, `stats.log_dropped` counts them, and every reply still arrives; a release build sends no `info` or `debug` level |
-| C17 | Command errors | Each answered with exactly the error §2.2 names: an undefined `msg_type` at the top of the command range → `unknown_type`; an `rx_on` two bytes short → `bad_length`; type `0x0B` → `unknown_type`; an `enter_bootloader` with a wrong magic → `bad_length` and no reboot; `rx_on` and `get_rssi` to an unconfigured radio → `not_configured`; `get_rssi` to a configured radio that is idle → `not_receiving`; an `ack` for `idle`, `rx_on` and `rx_scan`; `unsupported` naming the missing capability's bit (reported as not run when the radio has every capability the check can ask for); on a configured radio, a `tx` one byte over `max_payload` → `payload_too_long` with nothing sent, and (radio cap `rx_scan`) an `rx_scan` with a 100 µs dwell → `param_range`; and (802.15.4 with caps `strobe` and `scheduled_tx`) a `set_params` during a strobe → `busy`, nothing applied, and the `tx` still gets its `tx_done`, and a `tx` with `at_time` and a strobe whose first frame would lie before the command → `param_range` naming `t_main_us`; and (scenario `tx_while_transmitting_is_busy`) a `tx` during a transmission → `busy`, with the first `tx` still getting its `tx_done` |
+| C17 | Command errors | Each answered with exactly the error §2.2 names: an undefined `msg_type` at the top of the command range → `unknown_type`; an `rx_on` two bytes short → `bad_length`; type `0x0B` → `unknown_type`; an `enter_bootloader` with a wrong magic → `bad_length` and no reboot; `rx_on` and `get_rssi` to an unconfigured radio → `not_configured`; `get_rssi` to a configured radio that is idle → `not_receiving`; an `ack` for `idle`, `rx_on` and `rx_scan`; `unsupported` naming the missing capability's bit (reported as not run when the radio has every capability the check can ask for); on a configured radio, a `tx` one byte over `max_payload` → `payload_too_long` with nothing sent, and (radio cap `rx_scan`) an `rx_scan` with a 100 µs dwell → `param_range`; and (802.15.4 with caps `strobe` and `scheduled_tx`) a `set_params` during a strobe → `busy`, nothing applied, and the `tx` still gets its `tx_done`, and a `tx` with `at_time` and a strobe whose first frame would lie before the command → `param_range` naming `t_main_us`; and (scenario `tx_while_transmitting_is_busy`) a `tx` during a transmission → `busy`, with the first `tx` still getting its `tx_done`; and a refused command changes nothing (§2.2): on a radio receiving since an `rx_on`, after the unsupported, `payload_too_long` and `param_range` refusals above a `get_rssi` is answered `rssi`, not `not_receiving` |
 | C18 | Single-radio activity (only with two radios and no device cap `concurrent_radios`) | Scenario `single_radio_activity`: after `rx_on` to radio 1, radio 0 reports no frame; after `rx_on` to radio 0, radio 1 reports none; the radio addressed last receives |
 <!-- /generated -->
 
@@ -1034,10 +1121,11 @@ build.
 | C4† | TX | The reference receiver sees exactly the payload + a correct FCS and PHR |
 | C5† | Strobe | Vector `tx_io_wake_strobe`: 510 frames, start-to-start 1 000 µs ± `strobe_jitter_us` (≤ 50 µs) with no accumulated drift (frame 509 within `strobe_jitter_us` of its nominal time), counters 509 … 0, main frame `main_gap_ns` after the last strobe frame's start, `strobe_late = 0` |
 | C6 | Turnaround | With `then_rx`, a reply that starts the profile's turnaround bound (§4 table) after the main frame ends is received |
-| C7 | Retune guard and command timing | `rx_on` to another frequency during a reception is acked at once and applied after the frame; a newer `rx_on` replaces the pending retune and one to the current frequency cancels it; with `force` the retune is immediate and the frame is `rx_abort(forced_retune)`; `idle` during a reception is acked and drops the frame with neither `rx` nor `rx_abort`; `rx_on`, `idle` and `rx_scan` during a transmission are acked at once and applied after it; a frame that starts just after the profile's `rx_on` start latency is received |
+| C7 | Retune guard and command timing | `rx_on` to another frequency during a reception is acked at once and applied after the frame; a newer `rx_on` replaces the pending retune and one to the current frequency cancels it; with `force` the retune is immediate and the frame is `rx_abort(forced_retune)`; `idle` during a reception is acked and drops the frame with neither `rx` nor `rx_abort`; `rx_on`, `idle` and `rx_scan` during a transmission are acked at once and applied after it; a later command replaces one that waits and a refused one does not (§2.2, scenarios `a_later_command_replaces_one_that_waits` and `a_refused_command_leaves_a_waiting_one_waiting`); a frame that starts just after the profile's `rx_on` start latency is received |
 | C13 | Scan | Vector `rx_scan_io_idle`. A reference radio sends an 8-frame train (vector `tx_io_short_wake_strobe`) and its main frame, on each listed frequency in turn, 30 times at random phase. Every main frame is received, no strobe frame after the first received one is missed, and scanning resumes after `hold_us` |
 | C15 | Clear-channel check (only with radio cap `cca`) | Vector `tx_cca`. With the reference radio sending a continuous frame train on `freq_hz` at least 10 dB above the threshold: `error(channel_busy)` with a plausible level, and nothing on the air. With the channel quiet: the frame is sent within the start-latency bound. While `rx_scan` has the radio on another frequency, the check still measures `freq_hz` |
 | C19 | Short frames | Vector `set_params_io2g4_min_psdu` (`rx_min_psdu` 6) is accepted and echoed, with `frame_start`, CRC-error `rx` and `rx_abort` enabled. A reference radio sends a strobe of 510 frames of 5 bytes (vector `tx_io_wake_strobe`'s schedule) and its main frame: the host gets the main frame's `frame_start` and `rx` and no other event, `stats.rx_short` rises by the strobe frames the radio heard (at least 98 percent of them), `stats.rx_ok` by one and `rx_crc_err` and `rx_abort` not at all. A frame of exactly 6 bytes is reported. `rx_min_psdu` 128 is `param_range` naming the param, and on a `gfsk_raw` radio the param is `unsupported` |
+| C20 | Signal reading | Vector `rssi`. With a quiet channel `get_rssi` reads below the vector `tx_cca` threshold. With the reference radio sending a continuous frame train at least 10 dB above it, switched on when the command arrives, a `get_rssi` right after an `rx_on` that retunes to the carrier's frequency, one right after a `tx` with `then_rx` on it (in lockstep the carrier starts after the send, so a level held over from before it reads quiet), one on a channel the radio has listened on for 500 ms, and (radio cap `rx_scan`) one during an `rx_scan` over that frequency all answer `rssi` with a level between the threshold and the carrier's level (a reading, not a cached level or a level that means "no reading"), and each reply comes within the profile's `get_rssi` reply bound (§4 table), plus the link's own latency when the runner is not in lockstep. While the bound is pending the runner reports the longest reply and does not judge it. The carrier may come from the external transmitter (`--ref-cmd`, §11) in place of the reference radio. Scenarios `get_rssi_behind_a_waiting_retune_is_busy` and `get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(busy)` at once, and a reading follows once the frame is over |
 <!-- /generated -->
 
 **Profile `gfsk_raw`:**
@@ -1054,6 +1142,7 @@ build.
 | F7 | Scan | Vector `rx_scan_io868_idle`: a frame with a 1024-byte preamble on each listed frequency in turn is received every time |
 | F8 | Clear-channel check (only with radio cap `cca`) | As C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio. The runner reports the start latency and does not judge it: a chip's own figure is a measurement, and scenario `gfsk_cca_busy_and_clear` is where a simulator is held to the bound of §5 |
 | F9 | Turnaround (needs a lockstep simulator) | With `then_rx`, a reply that starts the profile's turnaround bound (§4 table) after the main frame's end as `tx_done` reports it is received; the reply is placed from the observed `tx_done`, so a prompt radio is held to the bound |
+| F10 | Signal reading | As C20, with a `gfsk_raw` carrier (a preamble with no sync word) of at least 10 dB above the 868 MHz threshold of F8, on the command channel, and the retune to the third channel of vector `rx_scan_io868_idle`. The reply is judged against the `gfsk_raw` bound of the §4 table. The carrier comes from the reference radio when it sends `gfsk_raw`, otherwise from the external transmitter (`--ref-cmd`, §11); with neither the check is skipped. Scenarios `gfsk_get_rssi_behind_a_waiting_retune_is_busy` and `gfsk_get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(busy)` at once, and a reading follows once the frame is over |
 <!-- /generated -->
 
 ### 11.1 Simulator control channel
@@ -1133,7 +1222,9 @@ The co-processor must emit **exactly** the listed events, in the listed order: a
 missing one or a reordering fails the scenario. Air expectations constrain the frames they list;
 transmissions the scenario does not list are not checked. Air timing follows from the profile
 (32 µs per byte on 802.15.4, 8 / `bitrate_bps` per bit on `gfsk_raw`), and `tools/check_spec.py`
-verifies that every scenario's times agree with it.
+verifies that every scenario's times agree with it. A deadline is what the example allows, not a bound of this
+page: the deadline of an `rssi` reply is never shorter than the profile's `get_rssi` reply bound (§4), which
+`tools/check_spec.py` verifies too.
 
 ### 12.1 Traces and session recordings
 

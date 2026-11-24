@@ -319,9 +319,16 @@ def check_structure(errors: list[str]) -> None:
     for code in bridle.RETIRED_MSG_TYPES:
         if code in bridle.MSG_TYPE.values():
             errors.append(f"retired msg_type 0x{code:02X} appears in enum msg_type")
+    for code in bridle.RETIRED_PARAM_IDS:
+        if code in bridle.PARAM_ID.values():
+            errors.append(f"retired param_id 0x{code:02X} appears in enum param_id")
+    placeholders = {i for i, f in enumerate(bridle._bit_fields("radio_caps")) if f["id"].startswith(bridle.RETIRED_BIT_PREFIX)}
+    if placeholders != bridle.RETIRED_RADIO_CAP_BITS:
+        errors.append(f"meta -retired radio_cap {sorted(bridle.RETIRED_RADIO_CAP_BITS)} must be exactly the "
+                      f"`{bridle.RETIRED_BIT_PREFIX}<n>` placeholders of radio_caps, which are at {sorted(placeholders)}")
     stages, crcs = bridle._enum("frame_stage"), bridle._enum("crc_state")
     for entry in bridle._enum_entries("phy_profile").values():
-        for key in ("-events", "-turnaround-us", "-rx-start-us", "-tx-start-us", "-preamble"):
+        for key in ("-events", "-turnaround-us", "-rx-start-us", "-tx-start-us", "-preamble"):  # -rssi-reply-us below
             if key not in entry:
                 errors.append(f"phy_profile {entry['id']} lacks {key}")
         if set(entry.get("-tx-start-us", {"plain": 0, "cca": 0})) != {"plain", "cca"}:
@@ -332,6 +339,14 @@ def check_structure(errors: list[str]) -> None:
             if not bridle.is_event(bridle.MSG_TYPE.get(message, 0)) or (value and (known is None or value not in known)) \
                     or (not value and message in ("frame_start", "rx")):
                 errors.append(f"phy_profile {entry['id']}: -events entry {ref!r} does not resolve")
+        if "-rssi-reply-us" not in entry:
+            errors.append(f"phy_profile {entry['id']} lacks -rssi-reply-us (a figure in µs, or "
+                          f"'{bridle.RSSI_REPLY_PENDING}' until it is measured, which tools/release.py refuses)")
+        else:
+            try:
+                bridle.rssi_reply_bound_us(entry)
+            except ValueError as exc:
+                errors.append(str(exc))
         pre = entry.get("-preamble", {})
         if set(pre) != {"standard_bytes", "per_packet"}:
             errors.append(f"phy_profile {entry['id']}: -preamble must be {{standard_bytes, per_packet}}")
@@ -482,6 +497,36 @@ def _check_start_bound(sc: dict, errors: list[str]) -> None:
                       "rx_on command")
 
 
+def _check_rssi_deadlines(sc: dict, errors: list[str]) -> None:
+    """A scenario's deadline for an `rssi` reply is what the example allows, never shorter than the profile's stated
+    `get_rssi` reply bound (README.md §4 and §12): a scenario must not ask for a faster reply than the bound promises.
+    A bound that is still pending constrains nothing; a scenario for `any` profile or for two is held to the largest."""
+    names = {sc["profile"], *sc.get("requires_profiles", [])} - {"any"}
+    bounds = []
+    for entry in bridle._enum_entries("phy_profile").values():
+        if names and entry["id"] not in names:
+            continue
+        try:
+            bound = bridle.rssi_reply_bound_us(entry)
+        except (KeyError, ValueError):
+            continue  # check_structure() reports a missing or malformed bound
+        if bound is not None:
+            bounds.append(bound)
+    if not bounds:
+        return
+    bound = max(bounds)
+    asked = {st["host"]["seq"]: st["t_us"] for st in sc["steps"] if st.get("host", {}).get("msg_type") == "get_rssi"}
+    for st in sc["steps"]:
+        ev = st.get("expect", {})
+        if ev.get("msg_type") != "rssi" or ev["fields"].get("cmd_seq") not in asked:
+            continue
+        allowed = st["t_us"] - asked[ev["fields"]["cmd_seq"]]
+        if allowed < bound:
+            errors.append(f"{sc['name']}: the rssi reply to get_rssi seq {ev['fields']['cmd_seq']} has a deadline "
+                          f"{allowed} µs after the command, shorter than the profile's get_rssi reply bound "
+                          f"({bound} µs)")
+
+
 def check_scenarios(errors: list[str], data: dict | None = None) -> int:
     """scenarios.yaml (or `data`, a parsed copy a test has mutated): schema, encodable commands, known
     event fields, consistent air timing."""
@@ -510,6 +555,7 @@ def check_scenarios(errors: list[str], data: dict | None = None) -> int:
         _check_gfsk_transmissions(sc, errors)
         _check_param_range_details(sc, errors)
         _check_start_bound(sc, errors)
+        _check_rssi_deadlines(sc, errors)
         ids = {st["id"] for st in sc["steps"] if "id" in st}
         commands = list(sc["setup"]) + [st["host"] for st in sc["steps"] if "host" in st]
         for m in commands:
