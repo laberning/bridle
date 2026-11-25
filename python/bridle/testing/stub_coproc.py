@@ -55,6 +55,7 @@ The lockstep form has one bug per air-side check:
 - `cca-miss-once` (not a bug; C15, F8): the first clear-channel check of a boot finds the channel clear, as if it sampled
   a gap of the carrier, and the frame goes out; the check after it is right
 - `logs-first` (C16): logs keep their queue slots and `rx` events are dropped instead
+- `replies-take-no-slot` (C10): events keep QUEUE_DEPTH entries whatever waits and replies have only a fixed reserve besides, so a reply that waits unread beyond it is lost (the old accounting)
 - `param-during-tx` (C17): a radio param is applied while the radio transmits, not answered `busy`
 - `late-strobe-accepted` (C17): an `at_time` strobe whose first frame lies before the command is sent
 - `gfsk-sync-wrong` (F2): transmitted frames carry a sync word with its last byte flipped
@@ -98,6 +99,21 @@ The lockstep form has one bug per air-side check:
 - `rssi-loud-quiet` (C20, F10): `get_rssi` reads a loud level on a quiet channel, every time
 - `rssi-foreign-quiet` (not a bug; C20, F10): a conforming port whose first reading of a quiet channel after each
   receiver start is lifted by a foreign signal to a loud level; the check must pass
+- `forced-same-frequency-restarts` (C7, F6; scenarios `forced_rx_on_to_the_current_frequency_*` and their `gfsk_` forms): an
+  `rx_on` with `force` to the frequency the radio is already on is taken for a retune: the frame or preamble in progress is
+  reported as `rx_abort(forced_retune)` and the receiver restarts
+- `forced-cancel-ignored` (C7, F6; scenarios `forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune` and its `gfsk_`
+  form): an `rx_on` with `force` to the current frequency does not cancel the retune that waits
+- `forced-keeps-waiting-retune` (C7, F6; scenarios `forced_rx_on_replaces_a_waiting_retune` and its `gfsk_` form): an `rx_on`
+  with `force` to another frequency leaves the retune that waited behind the frame waiting, to be applied after the next frame
+- `force-ignored` (C7, C20, F10): an `rx_on` with `force` waits for the frame or preamble in progress, as one without it
+- `forced-retune-silent` (C7, C20, F10): an `rx_on` with `force` retunes at once but the reception it cuts is not reported
+  as `rx_abort`
+- `forced-abort-wrong-freq`, `forced-abort-wrong-reason` (C7, C20, F10): an `rx_on` with `force` reports the reception
+  it cuts as `rx_abort(forced_retune)` on the new frequency, or as `rx_abort(aborted_for_tx)`
+- `forced-gap-once` (not a bug; C20, F10): a conforming port whose first forced retune of each boot finds no reception in
+  progress: on 802.15.4 the frame ended (its `rx`) just before the command, on `gfsk_raw` the preamble's sync timeout
+  ran out (its `rx_abort(no_sync_after_preamble)`); the check takes the case again and reports it
 - `rssi-held-over-send` (C20, F10): after a `tx`, `get_rssi` answers with the level from before it until the next
   retune, a cache the send did not refresh
 - `waiting-outlives-idle` (scenario `a_later_command_replaces_one_that_waits`): an `idle` does not replace a retune that
@@ -248,6 +264,9 @@ class Stub:
 
 # === The lockstep form ===
 
+QUEUE_DEPTH = 24  # the `rx_queue_depth` the stub reports: the most events it keeps
+REPLY_RESERVE = 2  # bug `replies-take-no-slot`: the slots besides QUEUE_DEPTH that its replies may use
+
 RADIO_154 = {**bridle.RADIO_2G4, "radio": 0}
 # Radio 1 is the `gfsk_raw` radio of vector `ready_dual_band`.
 RADIO_GFSK = bridle.RADIO_868
@@ -256,7 +275,7 @@ SIM_READY = {**next(v for v in bridle.POSITIVE if v[0] == "ready_nrf52840_boot")
              "caps": {"bootloader": False, "usb_cdc": True},
              "info": [{"id": "fw_version", "value": "stub-sim"}, {"id": "radio", "value": RADIO_154},
                       {"id": "radio", "value": RADIO_GFSK},
-                      {"id": "rx_queue_depth", "value": 24},
+                      {"id": "rx_queue_depth", "value": QUEUE_DEPTH},
                       {"id": "reset_cause", "value": "pin"}]}
 
 
@@ -424,7 +443,7 @@ class GfskUnit:
                 self.s.reply(link, "ack", {"cmd_seq": seq})
         if msg == "rx_on":
             self.s.idle_other(1)
-            self.receive_on(f["freq_hz"], f["force"])
+            self.receive_on(f["freq_hz"], f["force"] and self.s.bug != "force-ignored")
         elif msg == "idle":
             self.stop_scan()
             self.go_idle()
@@ -448,7 +467,10 @@ class GfskUnit:
         if self.mode != "rx":
             self.start_rx(freq)
         elif freq == self.freq:
-            self.pending_tune = None  # an rx_on on the current frequency cancels a pending retune
+            if force and self.s.bug == "forced-same-frequency-restarts":
+                self.tune(freq, force)  # `force` read as a retune, though there is none to make
+            elif not (force and self.s.bug == "forced-cancel-ignored"):
+                self.pending_tune = None  # an rx_on on the current frequency cancels a pending retune
         else:
             self.tune(freq, force)
 
@@ -495,12 +517,12 @@ class GfskUnit:
             wait = self.cfg["timeout"] or self.LONGEST_WAIT_US
             self.s.at(self.s.now + wait, lambda: epoch == self.s.epoch and token == self.token and self.give_up(frame))
 
-    def give_up(self, frame: dict) -> None:
+    def give_up(self, frame: dict, restart: bool = True) -> None:
         if self.awaiting is not frame:
             return
         if "rx_abort" in self.s.mask:
             self.event("rx_abort", t_us=self.now32(), freq_hz=self.freq, reason="no_sync_after_preamble")
-        self.finish(restart=True)
+        self.finish(restart=restart)
 
     def on_start(self, frame: dict) -> None:
         self.consider(frame)
@@ -578,14 +600,18 @@ class GfskUnit:
             self.freq = freq
             return
         self.stop_scan()
+        if self.awaiting and force and self.s.bug == "forced-gap-once" and not self.s.gap_spent:
+            self.s.gap_spent = True
+            self.give_up(self.awaiting, restart=False)  # the preamble's sync timeout ran out just before the command
         if self.receiving and not force and self.s.bug != "gfsk-retune-cuts-frame":
             self.pending_tune = freq
             return
-        if self.receiving and "rx_abort" in self.s.mask:
-            self.event("rx_abort", t_us=self.now32(), freq_hz=self.freq, reason="forced_retune" if force else
-                       "aborted_for_tx")
+        if self.receiving and "rx_abort" in self.s.mask and not (force and self.s.bug == "forced-retune-silent"):
+            self.event("rx_abort", t_us=self.now32(), **self.s.abort_fields(self.freq, freq, force))
         self.receiving, self.awaiting, self.locked = False, None, None
         self.mode = "rx"
+        if force and self.s.bug != "forced-keeps-waiting-retune":
+            self.pending_tune = None  # the forced `rx_on` replaces a waiting retune (README.md section 2.2)
         self.retune(freq)
 
     def stop_scan(self) -> None:
@@ -763,6 +789,7 @@ class SimStub:
         self.rssi_held: dict[int, int] = {}  # bug `rssi-held-over-send`: per radio, the level from before its last tx
         self.quiet_reads: dict[tuple[int, int], int] = {}  # variant `rssi-foreign-quiet`: quiet readings per receiver start
         self.dip_spent = False  # variant `rssi-dip-first-once`: the one dip of this boot has happened
+        self.gap_spent = False  # variant `forced-gap-once`: the one gap of this boot has happened
         self.cca_missed = False  # variant `cca-miss-once`: the one missed clear-channel check of this boot has happened
         self.carrier_reads: dict[tuple[int, int], int] = {}  # variants `rssi-foreign-*`: readings of a carrier per receiver start
         self.pending_ack: tuple[int, int] | None = None  # bug `ack-after-retune`: the ack waits for the retune
@@ -826,19 +853,47 @@ class SimStub:
         if not self.held[link]:
             self.write(link, entry["msg"], entry["fields"])
             return
-        events = [e for e in self.queue if e["kind"] in EVENT_KINDS]
-        if entry["kind"] in EVENT_KINDS and len(events) >= 24:
-            logs = [e for e in events if e["kind"] == "log"]
-            if entry["kind"] == "log" or self.bug == "logs-first" or not logs:
-                if entry["kind"] == "log":
-                    self.stats["log_dropped"] += 1
-                elif self.bug != "overflow-silent":
-                    self.overflow += 1
-                    self.stats["rx_overflow"] += 1
+        if entry["kind"] == "reply":
+            self.queue.append({**entry, "link": link})
+            if self.bug == "replies-take-no-slot":
+                # The old accounting: events keep QUEUE_DEPTH entries whatever waits, and the reserve is all a reply has.
+                if len(self.queue) > QUEUE_DEPTH + REPLY_RESERVE:
+                    self.queue.pop()  # the reply that finds no slot is lost
                 return
-            self.queue.remove(logs[0])
-            self.stats["log_dropped"] += 1
+            while self.events() > self.event_limit():  # an owed reply has a slot: an event gives up its slot
+                self.drop_event(self.victim())
+            return
+        if entry["kind"] in EVENT_KINDS and self.events() >= self.event_limit():
+            logs = [e for e in self.queue if e["kind"] == "log"]
+            if entry["kind"] == "log" or self.bug == "logs-first" or not logs:
+                self.drop_event(entry)
+                return
+            self.drop_event(logs[0])
         self.queue.append({**entry, "link": link})
+
+    def events(self) -> int:
+        return sum(e["kind"] in EVENT_KINDS for e in self.queue)
+
+    def event_limit(self) -> int:
+        """The events kept now: QUEUE_DEPTH less one for each reply that waits unread (spec §3.2)."""
+        if self.bug == "replies-take-no-slot":
+            return QUEUE_DEPTH
+        return QUEUE_DEPTH - sum(e["kind"] == "reply" for e in self.queue)
+
+    def victim(self) -> dict:
+        """The event the queue gives up for a reply: a log first, else the newest."""
+        events = [e for e in self.queue if e["kind"] in EVENT_KINDS]
+        return next((e for e in events if e["kind"] == "log"), events[-1])
+
+    def drop_event(self, entry: dict) -> None:
+        """Count and drop `entry` (queued or not): a log in `log_dropped`, a received frame in `rx_overflow`."""
+        if entry in self.queue:
+            self.queue.remove(entry)
+        if entry["kind"] == "log":
+            self.stats["log_dropped"] += 1
+        elif self.bug != "overflow-silent":
+            self.overflow += 1
+            self.stats["rx_overflow"] += 1
 
     def hold(self, link: int, on: bool) -> None:
         self.held[link] = on
@@ -957,7 +1012,7 @@ class SimStub:
                 self.pending_ack = (link, seq)  # held back until the deferred retune is applied
             else:
                 self.reply(link, "ack", {"cmd_seq": seq})  # the ack comes first, before any retune or abort
-            self.receive_on(f["freq_hz"], f["force"])
+            self.receive_on(f["freq_hz"], f["force"] and self.bug != "force-ignored")
         elif msg == "idle":
             self.stop_scan()
             self.pending_scan = None  # an idle replaces a command that waits (README.md §2.2)
@@ -1095,7 +1150,9 @@ class SimStub:
         if self.mode != "rx":
             self.start_rx(freq)
         elif freq == self.freq and not was_scan:
-            if self.bug != "cancel-ignored":
+            if force and self.bug == "forced-same-frequency-restarts":
+                self.tune(freq, force)  # `force` read as a retune, though there is none to make
+            elif self.bug != "cancel-ignored" and not (force and self.bug == "forced-cancel-ignored"):
                 self.pending_tune = None
         elif freq != self.freq:
             self.tune(freq, force)
@@ -1234,20 +1291,34 @@ class SimStub:
             self.answer_rssi(link, seq, 0, self.freq, self.ready_at)
         self.held_rssi = []
 
+    def abort_fields(self, freq: int, new_freq: int, force: bool) -> dict:
+        """The `freq_hz` and `reason` of the `rx_abort` for a reception on `freq` that a retune to `new_freq` cuts, as the
+        bugs `forced-abort-wrong-freq` and `forced-abort-wrong-reason` misreport a forced one."""
+        if force and self.bug == "forced-abort-wrong-freq":
+            return {"freq_hz": new_freq, "reason": "forced_retune"}
+        if force and self.bug == "forced-abort-wrong-reason":
+            return {"freq_hz": freq, "reason": "aborted_for_tx"}
+        return {"freq_hz": freq, "reason": "forced_retune" if force else "aborted_for_tx"}
+
     def tune(self, freq: int, force: bool) -> None:
         if self.mode not in ("rx", "scan"):
             self.freq = freq
             return
         self.stop_scan()
+        if self.locked and force and self.bug == "forced-gap-once" and not self.gap_spent:
+            self.gap_spent = True
+            self.on_end(self.locked)  # the frame ended just before the command, which finds the next one's preamble
         if self.locked and not force and self.bug != "retune-cuts-frame":
             if not (self.bug == "retune-keeps-first" and self.pending_tune is not None):
                 self.pending_tune = freq
             return
         if self.locked:
-            if "rx_abort" in self.mask:
-                self.event("rx_abort", {"radio": 0, "t_us": self.now % (1 << 32), "freq_hz": self.freq,
-                                        "reason": "forced_retune" if force else "aborted_for_tx"})
+            if "rx_abort" in self.mask and not (force and self.bug == "forced-retune-silent"):
+                self.event("rx_abort", {"radio": 0, "t_us": self.now % (1 << 32),
+                                        **self.abort_fields(self.freq, freq, force)})
         self.mode = "rx"
+        if force and self.bug != "forced-keeps-waiting-retune":
+            self.pending_tune = None  # the forced `rx_on` replaces a waiting retune (README.md section 2.2)
         self.retune(freq)
 
     def stop_scan(self) -> None:
@@ -1447,7 +1518,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     bugs = ["no-link-err", "late-stats", "extra-log", "lax-errors", "ignore-magic",
             "sfd-ignored", "crc-always-ok", "tx-bad-fcs", "strobe-drift", "slow-turnaround", "retune-cuts-frame",
-            "late-rx", "overflow-silent", "scan-no-hold", "both-links", "cca-ignored", "cca-miss-once", "logs-first",
+            "late-rx", "overflow-silent", "scan-no-hold", "both-links", "cca-ignored", "cca-miss-once", "logs-first", "replies-take-no-slot",
+            "forced-same-frequency-restarts", "forced-cancel-ignored", "forced-keeps-waiting-retune",
             "param-during-tx", "late-strobe-accepted", "gfsk-sync-wrong", "gfsk-short-preamble", "gfsk-rx-len",
             "gfsk-no-timeout", "gfsk-retune-cuts-frame", "gfsk-scan-hops-in-preamble", "gfsk-cca-ignored", "gfsk-sends-twice", "gfsk-sends-nothing",
             "both-radios-active", "ack-after-retune", "gfsk-slow-turnaround", "refused-scan-idles", "no-ack-for-idle",
@@ -1457,7 +1529,8 @@ if __name__ == "__main__":
             "takeover-keeps-radios", "no-expiry", "rssi-cached", "rssi-no-reading", "rssi-not-held", "rssi-slow",
             "rssi-held-over-send", "rssi-blind", "rssi-loud", "rssi-foreign-first", "rssi-foreign-later", "rssi-stale-later", "rssi-dip-later", "rssi-dip-two-later", "rssi-dip-first-once", "rssi-loud-quiet", "rssi-foreign-quiet", "rssi-held-behind-retune", "rssi-scan-early", "rssi-scan-silent", "scan-dwell-not-extended", "scan-restarts-same-frequency", "reading-immediate", "reading-213us", "scan-cuts-frame", "rssi-stays-busy",
             "waiting-outlives-idle", "refused-drops-waiting", "refused-tx-idles", "min-psdu-ignored", "min-psdu-inclusive", "short-no-hold",
-            "short-not-counted"]
+            "short-not-counted", "force-ignored", "forced-retune-silent", "forced-abort-wrong-freq",
+            "forced-abort-wrong-reason", "forced-gap-once"]
     parser.add_argument("--bug", choices=bugs)
     parser.add_argument("--control-fd-in", type=int)
     parser.add_argument("--control-fd-out", type=int)

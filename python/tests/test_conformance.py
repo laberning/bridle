@@ -209,6 +209,41 @@ class ExternalTransmitterRunsF10(unittest.TestCase):
         self.assertIn("--ref-cmd", results["F10"].detail)
 
 
+class NoSfdCarrierAir(air.SimAirDriver):
+    """An external transmitter's carrier on the simulated air: energy that no 802.15.4 receiver takes for a frame (its
+    SFD is not the radio's)."""
+
+    carrier_is_receivable = False
+
+    def carrier(self, freq_hz, level_dbm, duration_us):
+        start, end = self.now_us(), self.now_us() + duration_us
+        while start < end:
+            _, _, start = self.send(freq_hz, bytes(125), at_us=start, level_dbm=level_dbm, sfd=air.IO_SFD ^ 0xFF)
+        return start
+
+
+class ForcedCaseWithoutAReception(unittest.TestCase):
+    def _run(self, receivable: bool) -> conformance.Result:
+        session = air.SimSession(STUB)
+        self.addCleanup(session.close)
+        driver = NoSfdCarrierAir(session)
+        driver.carrier_is_receivable = receivable
+        return {r.name: r for r in conformance.run(
+            conformance.Peer(conformance.SimLink(session, 0)), ["C20"], [], 0.0, driver,
+            conformance.Peer(conformance.SimLink(session, 1)))}["C20"]
+
+    def test_an_external_carrier_with_no_frame_leaves_the_forced_case_unjudged_and_says_so(self):
+        result = self._run(False)
+        self.assertEqual(result.status, "SKIP", str(result))  # a part not judged is not passed (ADR 0012)
+        self.assertTrue(result.detail.startswith("a forced rx_on during a reception was not judged (no frame_start on the external carrier"), result.detail)
+        self.assertIn("the carrier read at", result.detail)  # the cases that were observed and held are in the line
+
+    def test_a_reference_carrier_the_radio_does_not_report_fails_the_forced_case(self):
+        result = self._run(True)
+        self.assertEqual(result.status, "FAIL", str(result))
+        self.assertIn("did not report the carrier with `frame_start`", result.detail)
+
+
 class NoGfskReceiver(NoGfskAir):
     """A reference radio that neither sends nor receives `gfsk_raw`, as a real 802.15.4 reference board."""
 
@@ -468,7 +503,7 @@ class Lockstep(unittest.TestCase):
 
     def test_each_air_bug_fails_the_check_that_looks_for_it(self):
         cases = {"sfd-ignored": "C2", "crc-always-ok": "C3", "tx-bad-fcs": "C4", "strobe-drift": "C5",
-                 "slow-turnaround": "C6", "retune-cuts-frame": "C7", "late-rx": "C8", "overflow-silent": "C10",
+                 "slow-turnaround": "C6", "retune-cuts-frame": "C7", "late-rx": "C8", "overflow-silent": "C10", "replies-take-no-slot": "C10",
                  "scan-no-hold": "C13", "both-links": "C14", "cca-ignored": "C15", "logs-first": "C16",
                  "param-during-tx": "C17", "late-strobe-accepted": "C17",
                  "gfsk-sync-wrong": "F2", "gfsk-short-preamble": "F3", "gfsk-rx-len": "F4", "gfsk-no-timeout": "F5",
@@ -500,6 +535,79 @@ class Lockstep(unittest.TestCase):
                 for check in ("C20", "F10"):
                     self.assertEqual(results[check].status, "FAIL", str(results[check]))
                     self.assertIn(text, results[check].detail)
+
+    def test_a_port_that_ignores_force_fails_the_forced_case_of_each_profile(self):
+        # The retune waits for the reception in progress, so the `get_rssi` behind it is answered `busy`.
+        results = _sim("force-ignored", checks=["C20", "F10"])
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "FAIL", str(results[check]))
+            self.assertIn("a forced rx_on during a reception: get_rssi", results[check].detail)
+            self.assertIn("busy", results[check].detail)
+
+    def test_a_port_that_cuts_a_reception_without_reporting_it_fails_the_forced_case_at_once(self):
+        # Silent: no rx_abort. Wrong frequency: the abort names the new frequency, so the cut reception has none. Wrong
+        # reason: aborted_for_tx. Each is a fault of the port, never taken again as an attempt with nothing to abort.
+        for bug, text in (("forced-retune-silent", "ended with no rx_abort(forced_retune)"),
+                          ("forced-abort-wrong-freq", "ended with no rx_abort(forced_retune)"),
+                          ("forced-abort-wrong-reason", "was reported as rx_abort(aborted_for_tx), not forced_retune")):
+            with self.subTest(bug=bug):
+                results = _sim(bug, checks=["C20", "F10"])
+                for check in ("C20", "F10"):
+                    self.assertEqual(results[check].status, "FAIL", str(results[check]))
+                    self.assertIn("a forced rx_on during a reception: the reception", results[check].detail)
+                    self.assertIn(text, results[check].detail)
+                    self.assertNotIn("attempt 1:", results[check].detail)
+
+    def test_the_forced_rx_on_follows_the_carrier_by_a_seeded_random_delay_of_up_to_one_strobe_period(self):
+        draws, real = [], conformance.random.Random
+
+        class Recording(real):
+            def uniform(self, a, b):
+                value = super().uniform(a, b)
+                draws.append((self.seed_used, a, b, value))
+                return value
+
+            def __init__(self, seed):
+                super().__init__(seed)
+                self.seed_used = seed
+
+        with unittest.mock.patch.object(conformance.random, "Random", Recording):
+            results = _sim(checks=["C20"])
+        self.assertEqual(results["C20"].status, "PASS", str(results["C20"]))
+        self.assertEqual({(seed, a, b) for seed, a, b, _ in draws},
+                         {(conformance.RANDOM_PHASE_SEED, 0, conformance.RefRadioAirDriver.carrier_period_us())})
+        self.assertTrue(all(0 <= value <= b for _, _, b, value in draws))
+
+    def test_a_forced_retune_that_finds_no_reception_in_progress_is_taken_again_and_reported(self):
+        results = _sim("forced-gap-once", checks=["C20", "F10"])
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "PASS", str(results[check]))
+            self.assertIn("case a forced rx_on during a reception: 2 attempts (attempt 1: no reception in progress to "
+                          "abort)", results[check].detail)
+
+    def test_a_forced_case_with_no_reception_in_progress_in_any_attempt_fails(self):
+        with unittest.mock.patch.object(conformance, "forced_retune_fault",
+                                        return_value=conformance.NOTHING_IN_PROGRESS):
+            results = _sim(checks=["C20", "F10"])
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "FAIL", str(results[check]))
+            self.assertIn("none of 5 attempts found a reception in progress to abort", results[check].detail)
+            self.assertIn("case a forced rx_on during a reception: 5 attempts", results[check].detail)
+
+    def test_a_slow_reply_after_a_forced_retune_fails(self):
+        real = conformance._get_rssi
+
+        def late_after_force(bench, radio, prelude=None, seen=None):
+            level, reply_us = real(bench, radio, prelude, seen)
+            return level, reply_us + (1e6 if seen is not None else 0)  # `seen` is given only in the forced case
+
+        stated = {name: 3000 for name in (conformance.IEEE_154, conformance.GFSK)}
+        with unittest.mock.patch.object(conformance, "_get_rssi", late_after_force), \
+                unittest.mock.patch.object(bridle, "rssi_reply_bound_us", lambda entry: stated[entry["id"]]):
+            results = _sim(checks=["C20", "F10"])
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "FAIL", str(results[check]))
+            self.assertIn("get_rssi after a forced rx_on was answered after", results[check].detail)
 
     def test_readings_after_the_first_that_go_stale_fail_each_profile(self):
         # The first reading of each case is right; readings 2 to 5 return the quiet level from before the carrier,
@@ -538,9 +646,10 @@ class Lockstep(unittest.TestCase):
         # The reading that fell in the dip (attempt 1 of the first case) is made late; the retry must not hide it.
         real = conformance._get_rssi
 
-        def late_when_quiet(bench, radio, prelude=None):
-            level, reply_us = real(bench, radio, prelude)
-            return level, reply_us + (1e6 if level <= stub_coproc.QUIET_DBM else 0)
+        def late_when_quiet(bench, radio, prelude=None, seen=None):
+            level, reply_us = real(bench, radio, prelude, seen)
+            # The forced case reads a frequency that is quiet by design (`seen` is given only there).
+            return level, reply_us + (1e6 if level <= stub_coproc.QUIET_DBM and seen is None else 0)
 
         stated = {name: 3000 for name in (conformance.IEEE_154, conformance.GFSK)}
         with unittest.mock.patch.object(conformance, "_get_rssi", late_when_quiet), \
@@ -555,11 +664,12 @@ class Lockstep(unittest.TestCase):
         # Attempt 1 of the first case reads its first level in the dip; attempt 2 gets no reply.
         real, dipped = conformance._get_rssi, []
 
-        def no_reply_after_the_dip(bench, radio, prelude=None):
-            if prelude is not None and dipped:  # the first reading of the retune case, on its retry
+        def no_reply_after_the_dip(bench, radio, prelude=None, seen=None):
+            retune_case = prelude is not None and seen is None  # not the forced case, which reads a quiet frequency
+            if retune_case and dipped:  # the first reading of the retune case, on its retry
                 raise conformance.CheckFailed("get_rssi got no reply")
-            level, reply_us = real(bench, radio, prelude)
-            dipped.extend([True] if prelude is not None and level <= stub_coproc.QUIET_DBM else [])
+            level, reply_us = real(bench, radio, prelude, seen)
+            dipped.extend([True] if retune_case and level <= stub_coproc.QUIET_DBM else [])
             return level, reply_us
 
         with unittest.mock.patch.object(conformance, "_get_rssi", no_reply_after_the_dip):
@@ -664,6 +774,28 @@ class Lockstep(unittest.TestCase):
         results = _sim("scan-restarts-same-frequency", scenarios=names, checks=[])
         for name in names:
             self.assertEqual(results[f"scenario {name}"].status, "FAIL", str(results[f"scenario {name}"]))
+
+    FORCED_SAME_FREQUENCY = ["forced_rx_on_to_the_current_frequency_keeps_the_frame",
+                             "gfsk_forced_rx_on_to_the_current_frequency_keeps_the_preamble"]
+    FORCED_CANCELS = ["forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune",
+                      "gfsk_forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune"]
+    FORCED_REPLACES = ["forced_rx_on_replaces_a_waiting_retune", "gfsk_forced_rx_on_replaces_a_waiting_retune"]
+
+    def _forced_scenarios_fail_with(self, bug: str, names: list[str]) -> None:
+        for name in names:
+            self.assertEqual(self.good[f"scenario {name}"].status, "PASS", str(self.good[f"scenario {name}"]))
+        results = _sim(bug, scenarios=names, checks=[])
+        for name in names:
+            self.assertEqual(results[f"scenario {name}"].status, "FAIL", str(results[f"scenario {name}"]))
+
+    def test_a_forced_rx_on_to_the_current_frequency_that_restarts_the_receiver_fails_its_scenarios(self):
+        self._forced_scenarios_fail_with("forced-same-frequency-restarts", self.FORCED_SAME_FREQUENCY + self.FORCED_CANCELS)
+
+    def test_a_forced_rx_on_to_the_current_frequency_that_leaves_a_waiting_retune_fails_its_scenarios(self):
+        self._forced_scenarios_fail_with("forced-cancel-ignored", self.FORCED_CANCELS)
+
+    def test_a_forced_rx_on_that_leaves_a_waiting_retune_waiting_fails_its_scenarios(self):
+        self._forced_scenarios_fail_with("forced-keeps-waiting-retune", self.FORCED_REPLACES)
 
     def test_a_scan_that_cuts_the_frame_it_should_wait_for_fails_its_scenarios(self):
         names = ["get_rssi_behind_a_waiting_scan_is_busy", "gfsk_get_rssi_behind_a_waiting_scan_is_busy"]
@@ -1631,6 +1763,57 @@ class AttemptsHelper(unittest.TestCase):
             attempts.require(False, "too loud")
 
 
+class ForcedRetuneVerdict(unittest.TestCase):
+    """forced_retune_fault(): what the events around a forced `rx_on` say about the reception it cut (README.md §11)."""
+
+    FREQ = 2_450_000_000
+
+    @classmethod
+    def _event(cls, name: str, radio: int = 0, freq_hz: int | None = None, **fields) -> conformance.Message:
+        return conformance.Message(name, 0, {"radio": radio, "freq_hz": freq_hz or cls.FREQ, **fields}, 0.0)
+
+    def _verdict(self, *events: conformance.Message) -> str | None:
+        return conformance.forced_retune_fault(list(events), 0, self.FREQ)
+
+    def test_a_reported_forced_retune_holds(self):
+        self.assertIsNone(self._verdict(self._event("frame_start", stage="sync"),
+                                        self._event("rx_abort", reason="forced_retune")))
+
+    def test_a_reception_that_ended_or_never_began_was_not_in_progress(self):
+        for events in ((), (self._event("frame_start", stage="sync"), self._event("rx")),
+                       (self._event("frame_start", stage="preamble"),
+                        self._event("rx_abort", reason="no_sync_after_preamble")),
+                       (self._event("frame_start", stage="sync", freq_hz=2_425_000_000),)):
+            with self.subTest(events=[e.name for e in events]):
+                self.assertEqual(self._verdict(*events), conformance.NOTHING_IN_PROGRESS)
+
+    def test_a_reception_aborted_before_the_ack_of_the_rx_on_was_not_in_progress(self):
+        # A strobe frame the radio lost (no_end_after_sync) just before the command: the forced rx_on found the gap
+        # after it, which is no fault of the port.
+        ack = conformance.Message("ack", 0, {"cmd_seq": 7}, 0.0)
+        lost = (self._event("frame_start", stage="sync"), self._event("rx_abort", reason="no_end_after_sync"))
+        self.assertEqual(conformance.forced_retune_fault([*lost, ack], 0, self.FREQ, 7), conformance.NOTHING_IN_PROGRESS)
+        # After the ack the same abort is the reception the retune cut, reported with the wrong reason.
+        fault = conformance.forced_retune_fault([lost[0], ack, lost[1]], 0, self.FREQ, 7)
+        self.assertIn("rx_abort(no_end_after_sync), not forced_retune", fault)
+        # Without the ack the runner cannot place the abort, and judges it as the reception the retune cut.
+        self.assertIn("not forced_retune", conformance.forced_retune_fault(list(lost), 0, self.FREQ, 7))
+
+    def test_a_reception_cut_without_its_abort_is_a_fault(self):
+        for events, text in (
+                ((self._event("rx"), self._event("frame_start", stage="sync")), "frame_start(sync)"),
+                ((self._event("frame_start", stage="preamble"),
+                  self._event("rx_abort", reason="forced_retune", freq_hz=2_425_000_000)), "frame_start(preamble)"),
+                ((self._event("frame_start", stage="sync"), self._event("rx_abort", reason="forced_retune", radio=1)),
+                 "frame_start(sync)"),
+                ((self._event("frame_start", stage="sync"), self._event("rx_abort", reason="aborted_for_tx")),
+                 "rx_abort(aborted_for_tx)")):
+            with self.subTest(text=text):
+                fault = self._verdict(*events)
+                self.assertNotIn(fault, (None, conformance.NOTHING_IN_PROGRESS))
+                self.assertIn(text, fault)
+
+
 class QuietReadingRule(unittest.TestCase):
     """The quiet-channel rule of C20 and F10 (README.md §11): the median of the quiet readings below the threshold."""
 
@@ -1663,9 +1846,9 @@ class QuietReadingRule(unittest.TestCase):
         asked = []
         real = conformance._get_rssi
 
-        def spy(bench, radio, prelude=None):
+        def spy(bench, radio, prelude=None, seen=None):
             asked.append(bench.air.now_us())
-            return real(bench, radio, prelude)
+            return real(bench, radio, prelude, seen)
 
         with unittest.mock.patch.object(conformance, "_get_rssi", spy):
             _sim(checks=["C20"], scenarios=[])

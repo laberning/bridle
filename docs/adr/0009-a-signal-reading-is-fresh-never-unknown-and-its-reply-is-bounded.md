@@ -57,7 +57,22 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
 - **A conformance check holds a port to it** (C20 for 802.15.4, F10 for `gfsk_raw`; the external transmitter of README §11,
   `--ref-cmd`, supplies the carrier where the reference radio cannot send one): with the reference radio sending a
   carrier on the frequency from the moment the command arrives, a reading right after a retune, right after a send and on a
-  channel listened on for a long time must all see it, and each reply must come within the bound. A figure that is not
+  channel listened on for a long time must all see it, and each reply must come within the bound. A further case holds
+  a forced `rx_on` to it: with the radio in a reception on the carrier (a frame, or on `gfsk_raw` a preamble that waits
+  for its sync word), a forced retune is reported as `rx_abort(forced_retune)` and the `get_rssi` behind it is
+  answered within the bound, not `busy`. The runner tells from the radio's events whether a reception was in progress
+  when the retune came; a port that cut one without that abort fails at once, and only an attempt that found none is
+  taken again, up to 5 times. On the reference radio's carrier, a strobe of 32-byte frames, a frame is 40 bytes on the
+  air (5 of SHR, 1 of PHR, 32 of PSDU, 2 of FCS) at 32 µs each, 1280 µs, in a period of 1340 µs (60 µs of ramp). A
+  reception is in progress from the end of the SFD, 160 µs into the frame, to its last bit: 1120 µs of each period. A
+  command at a random instant finds none in 220 / 1340 = 16.4 % of attempts. The instant is random by construction: the
+  runner waits a seeded random delay of up to one strobe period (the seed that C13 uses for its random phase) between the
+  radio's report of the carrier and the forced `rx_on`, so the attempts are independent of each other and of the
+  carrier's phase, and a correct port fails 5 such attempts in a row in 0.164^5 = 1.2e-4 of runs (3 attempts would be
+  4.4e-3). The result line lists these attempts, so a series of runs shows the observed share next to the derived one.
+  Where the forced part cannot be judged (an external carrier that gives an 802.15.4 radio no `frame_start`), the check
+  is skipped with the reason and says which other parts were observed and held: a part not judged is not passed (ADR
+  0012). Five attempts without a reception in progress fail the check. A figure that is not
   stated is a placeholder (`pending`) that the checker accepts and the release build refuses (ADR 0012).
 - **The bounds of 0.8** are 650 µs for `ieee802154_oqpsk_250k` and 1100 µs for `gfsk_raw`. Each is the largest
   reading time measured over all runs on the final images, plus 25 %, rounded up to the next 50 µs: 508 µs x 1.25 = 635

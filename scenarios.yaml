@@ -2336,3 +2336,411 @@ scenarios:
         expect:
           msg_type: rx
           fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+  - name: forced_rx_on_to_the_current_frequency_keeps_the_frame
+    description: An `rx_on` with `force` to the frequency the radio is on is no retune, so the frame in progress is received, no `rx_abort` is sent and the radio goes on listening.
+    covers:
+      - C7
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {rx_abort: true}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 300
+        host:
+          msg_type: rx_on
+          seq: 26
+          fields: {radio: 0, freq_hz: 2450000000, force: true}
+      - t_us: 2000
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 2160
+          end_us: 2704
+      - t_us: 800
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 26}
+      - t_us: 1500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 4000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+  - name: gfsk_forced_rx_on_to_the_current_frequency_keeps_the_preamble
+    description: As the 802.15.4 scenario of the same name, with the `rx_on` during a preamble that waits for its sync word.
+    covers:
+      - F6
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {rx_abort: true}
+      - msg_type: rx_on
+        fields: {radio: 1, freq_hz: 868950000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 1024
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 213958
+          end_us: 223958
+      - t_us: 100000
+        host:
+          msg_type: rx_on
+          seq: 53
+          fields: {radio: 1, freq_hz: 868950000, force: true}
+      - t_us: 243958
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 8
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 246250
+          end_us: 256250
+      - t_us: 100500
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 53}
+      - t_us: 228958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 263958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+  - name: forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune
+    description: A retune waits behind a frame; an `rx_on` with `force` to the frequency the radio is on cancels it and aborts nothing, so the radio stays on that frequency and the frame is received.
+    covers:
+      - C7
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {rx_abort: true}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 200
+        host:
+          msg_type: rx_on
+          seq: 27
+          fields: {radio: 0, freq_hz: 2475000000, force: false}
+      - t_us: 300
+        host:
+          msg_type: rx_on
+          seq: 28
+          fields: {radio: 0, freq_hz: 2450000000, force: true}
+      - t_us: 1500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 1660
+          end_us: 2204
+      - t_us: 2500
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000105
+          fcs: good
+          sync_us: 2660
+          end_us: 3204
+      - t_us: 700
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 27}
+      - t_us: 800
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 28}
+      - t_us: 1500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+      - t_us: 4000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+  - name: gfsk_forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune
+    description: As the 802.15.4 scenario of the same name, during a preamble that waits for its sync word.
+    covers:
+      - F6
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {rx_abort: true}
+      - msg_type: rx_on
+        fields: {radio: 1, freq_hz: 868950000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 1024
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 213958
+          end_us: 223958
+      - t_us: 100000
+        host:
+          msg_type: rx_on
+          seq: 54
+          fields: {radio: 1, freq_hz: 869850000, force: false}
+      - t_us: 100100
+        host:
+          msg_type: rx_on
+          seq: 55
+          fields: {radio: 1, freq_hz: 868950000, force: true}
+      - t_us: 243958
+        air:
+          freq_hz: 869850000
+          preamble_bytes: 8
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 246250
+          end_us: 256250
+      - t_us: 270000
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 8
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 272292
+          end_us: 282292
+      - t_us: 100500
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 54}
+      - t_us: 100600
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 55}
+      - t_us: 228958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+      - t_us: 289700
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+  - name: forced_rx_on_replaces_a_waiting_retune
+    description: A retune waits behind a frame; an `rx_on` with `force` to another frequency replaces it, so the frame is `rx_abort(forced_retune)`, the radio listens on the forced frequency and the retune that waited never happens.
+    covers:
+      - C7
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {rx_abort: true}
+      - msg_type: rx_on
+        fields: {radio: 0, freq_hz: 2450000000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 200
+        host:
+          msg_type: rx_on
+          seq: 29
+          fields: {radio: 0, freq_hz: 2475000000, force: false}
+      - t_us: 300
+        host:
+          msg_type: rx_on
+          seq: 30
+          fields: {radio: 0, freq_hz: 2425000000, force: true}
+      - t_us: 1500
+        air:
+          freq_hz: 2425000000
+          psdu_hex: 01696f0a00fedcba123456000104
+          fcs: good
+          sync_us: 1660
+          end_us: 2204
+      - t_us: 2500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 01696f0a00fedcba123456000105
+          fcs: good
+          sync_us: 2660
+          end_us: 3204
+      - t_us: 700
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 29}
+      - t_us: 800
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 30}
+      - t_us: 1000
+        expect:
+          msg_type: rx_abort
+          fields: {radio: 0, freq_hz: 2450000000, reason: forced_retune}
+      - t_us: 4000
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+  - name: gfsk_forced_rx_on_replaces_a_waiting_retune
+    description: As the 802.15.4 scenario of the same name, during a preamble that waits for its sync word.
+    covers:
+      - F6
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {rx_abort: true}
+      - msg_type: rx_on
+        fields: {radio: 1, freq_hz: 868950000, force: false}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 1024
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 213958
+          end_us: 223958
+      - t_us: 100000
+        host:
+          msg_type: rx_on
+          seq: 56
+          fields: {radio: 1, freq_hz: 869850000, force: false}
+      - t_us: 100100
+        host:
+          msg_type: rx_on
+          seq: 57
+          fields: {radio: 1, freq_hz: 868250000, force: true}
+      - t_us: 150000
+        air:
+          freq_hz: 868250000
+          preamble_bytes: 8
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 152292
+          end_us: 162292
+      - t_us: 165000
+        air:
+          freq_hz: 869850000
+          preamble_bytes: 8
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 167292
+          end_us: 177292
+      - t_us: 100500
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 56}
+      - t_us: 100600
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 57}
+      - t_us: 101000
+        expect:
+          msg_type: rx_abort
+          fields: {radio: 1, freq_hz: 868950000, reason: forced_retune}
+      - t_us: 190000
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868250000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}

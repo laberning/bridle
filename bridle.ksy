@@ -724,7 +724,7 @@ enums:
     0x04:
       id: rx_queue_depth
       -required: "no"
-      doc: "u8, the event entries the co-processor keeps for `frame_start`, `rx`, `rx_abort`, `log` and `rx_overflow`; replies use entries reserved besides"
+      doc: "u8, the largest number of event entries (`frame_start`, `rx`, `rx_abort`, `log` and `rx_overflow`) the co-processor keeps; fewer are kept while replies wait unread, each reply waiting unread taking the place of one event, so that every accepted command has a slot for its reply whatever the host leaves unread (§6)"
     0x05:
       id: reset_cause
       -required: "always"
@@ -774,7 +774,9 @@ enums:
     0x0020: esp32h2
     0x0100: sx1262
   rx_abort_reason:
-    1: no_end_after_sync
+    1:
+      id: no_end_after_sync
+      doc: "A frame whose sync word or SFD was seen but whose end was not, or a frame the radio could not deliver intact"
     2: bad_phr
     3: aborted_for_tx
     4: forced_retune

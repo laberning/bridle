@@ -132,6 +132,9 @@ class AirDriver:
     min_lead_us = 0
     # How often a check that needs a continuous carrier tries: a driver whose train has gaps asks for more.
     carrier_attempts = 1
+    # Whether the carrier is made of frames a receiver detects (an SFD, a preamble): a check that needs a reception in
+    # progress on the carrier judges it only then. An external transmitter may hold an unmodulated carrier.
+    carrier_is_receivable = True
     # The level of a frame a check does not give one: the level the co-processor hears it at, in dBm.
     default_level_dbm = DEFAULT_LEVEL_DBM
     # How many dB the energy of the last carrier exceeds the level asked for: a reference radio's power steps

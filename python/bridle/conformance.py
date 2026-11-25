@@ -1002,10 +1002,15 @@ class RefRadioAirDriver(air.AirDriver):
         if len(frames) > 1 and any(a - b != 1 for a, b in zip(values, values[1:])):
             raise AirLimit("these frames cannot be a strobe: the varying bytes are not a counter that falls by one")
 
+    @classmethod
+    def carrier_period_us(cls) -> float:
+        """The period of the carrier's strobe: a 32-byte frame's airtime and the ramp between two frames."""
+        return air.frame_times(0, len(cls.CARRIER_TEMPLATE))[2] + cls.CARRIER_RAMP_US
+
     def carrier(self, freq_hz, level_dbm, duration_us):
         """Back-to-back 32-byte frames on `freq_hz` for about `duration_us`; returns once the first is
         on the air, so a command sent next finds the channel busy."""
-        period_us = air.frame_times(0, len(self.CARRIER_TEMPLATE))[2] + self.CARRIER_RAMP_US
+        period_us = self.carrier_period_us()
         duration_us += self.CARRIER_START_MARGIN_US
         count = max(1, min(self.STROBE_FRAMES_MAX, math.ceil(duration_us / period_us)))
         start = self.soonest_us(level_dbm)
@@ -1192,6 +1197,7 @@ class ExternalAirDriver(air.AirDriver):
     is reported as skipped with the reason, never passed."""
 
     carrier_attempts = 3  # an external transmitter's carrier may have gaps
+    carrier_is_receivable = False  # it may be unmodulated, which no 802.15.4 receiver takes for a frame (README.md §11)
     latency_slack_us = 20_000  # what a serial link adds to a reply time the runner measures
     power_overshoot_db = 10  # the carrier may be this much stronger than the check asks (README.md §11)
 
@@ -1371,7 +1377,7 @@ def check_c9(peer: Peer) -> str:
     peer.drain()
     before = _link_errors(peer)
     invalid = [bytes.fromhex(v["wire_hex"]) for v in _vectors() if not v["valid"]]
-    rng = random.Random(0x5EED)
+    rng = random.Random(RANDOM_PHASE_SEED)
     noise = [bytes(rng.randrange(1, 256) for _ in range(rng.randrange(3, 40))) + b"\x00" for _ in range(20)]
     oversize = bytes([0x55] * 600) + b"\x00"
     for wire in invalid + noise + [oversize]:
@@ -1615,11 +1621,13 @@ DRAIN_QUIET_US = 20_000
 DRAIN_MAX_US = 2_000_000
 FLOOD_MIN_FRAMES = 64  # C10 and C16 send at least this many frames, and four queues' worth
 FLOOD_SPACING_US = 1_000
+FLOOD_LATE_COMMANDS = 8  # C10 and C16 send this many commands behind the flood: more replies than any reserve holds (README.md §6)
 DEFAULT_QUEUE_DEPTH = 16  # `rx_queue_depth` when `ready` does not say (README.md §4)
 MAX_STROBE_JITTER_US = 50  # C5: the largest `strobe_jitter_us` a radio may advertise (in its radio descriptor)
 START_LATENCY_US = 1_000  # README.md §5
 TURNAROUND_US = profile_entry(IEEE_154)["-turnaround-us"]  # C6: the reply's start after the main frame's end
 SCAN_TRIALS = 30  # C13
+RANDOM_PHASE_SEED = 0x5EED  # the seed of every check that places its frames at random phase (C13, F7, C9, the forced retune of C20 and F10)
 CCA_MARGIN_DB = 12  # C15: how far above the threshold the carrier is (the check asks for at least 10)
 CCA_FREQ_HZ = 2_440_000_000  # channel 18, not among the scan's frequencies
 F868_CH2 = bridle.F868_CH2  # the io 868 MHz command channel, where the gfsk_raw checks work
@@ -1707,16 +1715,20 @@ def _start_receiving(peer: Peer, index: int, freq_hz: int) -> None:
     peer.pause(LISTEN_SETTLE_S)
 
 
+def _set_event_mask(peer: Peer, event_mask: tuple[str, ...]) -> None:
+    """Through `peer`: enable exactly the `event_mask` bits (device scope)."""
+    mask = {"radio": bridle.DEVICE_SCOPE, "params": [{"id": "event_mask", "value": {bit: True for bit in event_mask}}]}
+    ack, errors = peer.request("set_params", mask, "params_ack")
+    _require(ack is not None and not errors, f"event_mask {event_mask} refused")
+
+
 def _configure_154(bench: Bench, peer: Peer, radio: Radio154, event_mask: tuple[str, ...]) -> None:
     """Through `peer`: set the 802.15.4 radio up as an io-homecontrol host does (vector `set_params_io2g4`),
     enable the `event_mask` bits, and start receiving on channel 20."""
     params = _vector("set_params_io2g4")["params"]
     ack, errors = peer.request("set_params", {"radio": radio.index, "params": params}, "params_ack")
     _require(ack is not None and not errors, f"radio {radio.index} refuses the 802.15.4 setup of its vector")
-    mask = {"radio": bridle.DEVICE_SCOPE,
-            "params": [{"id": "event_mask", "value": {bit: True for bit in event_mask}}]}
-    ack, errors = peer.request("set_params", mask, "params_ack")
-    _require(ack is not None and not errors, f"event_mask {event_mask} refused")
+    _set_event_mask(peer, event_mask)
     _start_receiving(peer, radio.index, CH20)
 
 
@@ -1883,23 +1895,27 @@ def check_c8(bench: Bench) -> str:
     return f"{sends} transmissions among {len(received)} received frames, no ordering violation"
 
 
-def _flood(bench: Bench, radio: Radio154) -> tuple[int, list[Message], int, int]:
-    """Stop the host draining, send a hello and a get_stats, put more frames on the air than the
-    queue holds, and resume: (frames sent, everything received, hello's seq, get_stats' seq)."""
+def _flood(bench: Bench, radio: Radio154) -> tuple[int, list[Message], int, list[int]]:
+    """Stop the host draining, send a hello and a get_stats, put more frames on the air than the queue holds, send
+    `FLOOD_LATE_COMMANDS` more get_stats behind them, and resume: (frames sent, everything received, hello's seq, the
+    seqs of the get_stats). The late commands find the queue full of events and more replies waiting than a
+    co-processor reserves, so each reply needs a slot the events must give up (README.md §6)."""
     frames = min(max(FLOOD_MIN_FRAMES, 4 * radio.queue_depth), 255)  # one counter byte per frame
     bench.peer.link.hold(True)
     hello = bench.peer.send("hello", {})
-    stats = bench.peer.send("get_stats", {"reset_after_read": False})
+    stats = [bench.peer.send("get_stats", {"reset_after_read": False})]
     base = bench.air.soonest_us() + 1_000
     bench.air.send_series(CH20, [bytes([0x01, 0x69, 0x6F, frames - 1 - i]) for i in range(frames)],
                           spacing_us=FLOOD_SPACING_US, at_us=base)
     bench.air.sleep_us(base + frames * FLOOD_SPACING_US + SETTLE_US - bench.air.now_us())
+    stats += [bench.peer.send("get_stats", {"reset_after_read": False}) for _ in range(FLOOD_LATE_COMMANDS)]
     bench.peer.link.hold(False)
     return frames, bench.drain(), hello, stats
 
 
-def _replies_once(events: list[Message], hello: int, stats: int) -> None:
-    for name, seq in (("ready", hello), ("stats", stats)):
+def _replies_once(events: list[Message], hello: int, stats: list[int]) -> None:
+    """Every command sent while the host did not read has exactly one reply."""
+    for name, seq in (("ready", hello), *(("stats", seq) for seq in stats)):
         got = [e for e in events if e.name == name and e.fields.get("cmd_seq") == seq]
         _require(len(got) == 1, f"{len(got)} {name} answered the command sent while the host did not read, not 1")
 
@@ -1917,7 +1933,7 @@ def check_c10(bench: Bench) -> str:
     reported, _ = bench.peer.request("get_stats", {"reset_after_read": False}, "stats")
     _require(reported is not None and reported.fields["rx_overflow"] == dropped,
              f"stats.rx_overflow is {reported.fields['rx_overflow'] if reported else None}, not {dropped}")
-    return f"{frames} frames: {delivered} delivered, {dropped} counted; both replies arrived"
+    return f"{frames} frames: {delivered} delivered, {dropped} counted; {1 + len(stats)} replies arrived"
 
 
 def check_c13(bench: Bench) -> str:
@@ -1932,7 +1948,7 @@ def check_c13(bench: Bench) -> str:
     period_us, gap_us, count = strobe["period_ns"] / 1000, strobe["main_gap_ns"] / 1000, strobe["count"]
     seq = bench.peer.send("rx_scan", scan)
     _require(not [e for e in bench.settle(1_000) if e.name == "error" and e.fields["cmd_seq"] == seq], "rx_scan refused")
-    rng = random.Random(0x5EED)
+    rng = random.Random(RANDOM_PHASE_SEED)
     for trial in range(SCAN_TRIALS):
         freq = freqs[trial % len(freqs)]
         start = bench.air.soonest_us() + rng.uniform(0, dwell_us * len(freqs)) + 100
@@ -2031,6 +2047,39 @@ def _rssi_carrier_us(air_driver: air.AirDriver) -> int:
 # fall below the window's lower edge. The reference carrier is a strobe of frames with a gap of about 60 µs between two,
 # so a reading that lands in a gap reads quiet however fresh it is (ADR 0009): one of five may.
 RSSI_LATER_READINGS_BELOW_ALLOWED = 1
+
+
+# The forced retune case of C20 and F10 (README.md §11): how often it is taken when the forced `rx_on` found no reception
+# in progress to abort. The reference radio's carrier is a strobe of 32-byte frames: 1280 µs of airtime (SHR 160 µs, PHR,
+# PSDU and FCS) in a 1340 µs period. A reception is in progress from the SFD's end to the last bit, 1120 µs of each
+# period, so a command at a random instant finds none in 220 / 1340 = 16.4 % of attempts, and a correct port fails 5 such
+# attempts in a row in 0.164^5 = 1.2e-4 of runs (ADR 0009). Only such an attempt is taken again; any other fault fails
+# the case at once.
+FORCED_RETUNE_ATTEMPTS = 5
+NOTHING_IN_PROGRESS = "no reception in progress to abort"  # forced_retune_fault()'s verdict on an unjudged attempt
+
+
+def forced_retune_fault(events: list[Message], radio: int, freq_hz: int, ack_seq: int | None = None) -> str | None:
+    """The verdict on one forced `rx_on` from `freq_hz` to another frequency, from the events of `radio` on `freq_hz`
+    around it (from before it until after its reply), in the order they arrived: None when the reception it cut was
+    reported as `rx_abort(forced_retune)`, NOTHING_IN_PROGRESS when no reception was in progress (the last reception
+    ended with an `rx` or with `rx_abort(no_sync_after_preamble)`, or with another `rx_abort` that the radio queued
+    before the `ack` of the `rx_on`, whose `cmd_seq` is `ack_seq`: the ack comes before any effect of the command, §3.1,
+    so that reception ended before the retune; or none began), and otherwise the port's fault: a reception that began
+    with `frame_start` and was cut without `rx_abort(forced_retune)`, or one reported with another reason."""
+    ack_at = next((i for i, e in enumerate(events) if e.name == "ack" and e.fields.get("cmd_seq") == ack_seq), None)
+    on_freq = [(i, e) for i, e in enumerate(events) if e.name in ("frame_start", "rx", "rx_abort")
+               and e.fields["radio"] == radio and e.fields["freq_hz"] == freq_hz]
+    if any(e.name == "rx_abort" and e.fields["reason"] == "forced_retune" for _, e in on_freq):
+        return None
+    at, last = on_freq[-1] if on_freq else (None, None)
+    if last is None or last.name == "rx" or (last.name == "rx_abort" and (
+            last.fields["reason"] == "no_sync_after_preamble" or (ack_at is not None and at < ack_at))):
+        return NOTHING_IN_PROGRESS
+    if last.name == "frame_start":
+        return (f"the reception that began with frame_start({last.fields['stage']}) on {freq_hz} Hz ended with no "
+                f"rx_abort(forced_retune)")
+    return f"the reception on {freq_hz} Hz was reported as rx_abort({last.fields['reason']}), not forced_retune"
 
 
 def lower_edge_fault(levels: list[int], lower_dbm: int) -> str | None:
@@ -2167,15 +2216,22 @@ def _quiet_air_record(bench: Bench, radio: Radio154 | RadioGfsk, freqs: list[int
     return f"quiet air, {RSSI_QUIET_READINGS} readings each: " + "; ".join(parts)
 
 
-def _get_rssi(bench: Bench, radio: Radio154, prelude=None) -> tuple[int, float]:
+def _get_rssi(bench: Bench, radio: Radio154, prelude=None, seen: list[Message] | None = None) -> tuple[int, float]:
     """Send `get_rssi` (right after what `prelude` sends, without waiting for it): the level in the reply, and
-    the µs from the command to the reply as the host sees them (the bound of README.md §4 adds the link's own transit)."""
+    the µs from the command to the reply as the host sees them (the bound of README.md §4 adds the link's own transit).
+    Every message that arrives before the reply is appended to `seen` when it is given."""
     peer = bench.peer
     if prelude is not None:
         prelude()
     seq = peer.send("get_rssi", {"radio": radio.index})
     sent_at = peer.last_command_at
-    reply = peer.wait_for(ANSWER_TIMEOUT_S, lambda m: m.fields.get("cmd_seq") == seq)
+
+    def answers(msg: Message) -> bool:
+        if seen is not None:
+            seen.append(msg)
+        return msg.fields.get("cmd_seq") == seq
+
+    reply = peer.wait_for(ANSWER_TIMEOUT_S, answers)
     _require(reply is not None, "get_rssi got no reply")
     _require(reply.name == "rssi", f"get_rssi on a receiving radio was answered {reply.name}, {reply.fields}")
     return reply.fields["rssi_dbm"], (reply.at - sent_at) * 1e6
@@ -2270,13 +2326,64 @@ def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other
         bench.end_carrier()
         return readings
 
+    def forced_retune_in_reception() -> str | None:
+        """One attempt: a carrier holds the radio in "receiving" on `freq` (a frame in progress, or on `gfsk_raw` a
+        preamble that waits for its sync word), a forced `rx_on` to `other` follows, and the radio reports the
+        reception as `rx_abort(forced_retune)` and answers the `get_rssi` that follows. None when it did."""
+        listen_on(freq)
+        end = carrier(freq, carrier_us)
+        heard = bench.settle()  # the carrier is on, the radio reports having heard it
+        if not any(e.name == "frame_start" and e.fields["radio"] == radio.index and e.fields["freq_hz"] == freq
+                   for e in heard):
+            if bench.air.carrier_is_receivable or profile != IEEE_154:
+                raise CheckFailed(f"the radio listening on {freq} Hz did not report the carrier with `frame_start`")
+            # An external 802.15.4 carrier may be unmodulated or a preamble only, which has no SFD: no reception starts.
+            unjudged.append("no frame_start on the external carrier, so no reception was in progress")
+            bench.air.sleep_us(end - bench.air.now_us())
+            bench.end_carrier()
+            return None
+        # A random delay of up to one strobe period, so that the instant of the command is independent of the carrier's
+        # phase from one attempt to the next (ADR 0009).
+        bench.air.sleep_us(delays.uniform(0, RefRadioAirDriver.carrier_period_us()))
+        seen, sent = list(heard), []
+        forced_replies_us.append(_get_rssi(bench, radio, lambda: sent.append(bench.peer.send(
+            "rx_on", {"radio": radio.index, "freq_hz": other, "force": True})), seen)[1])
+        seen += bench.settle()
+        bench.air.sleep_us(end - bench.air.now_us())
+        bench.end_carrier()
+        fault = forced_retune_fault(seen, radio.index, freq, sent[0])
+        if fault is None or fault == NOTHING_IN_PROGRESS:
+            return fault  # judged and held, or not judged and taken again
+        raise CheckFailed(f"{fault} (README.md §3.1)")  # a fault of the port fails the case at once, never retried
+
+    # The forced case runs first, with the events its verdict needs on (`frame_start`, every `rx`, a bad one included,
+    # and `rx_abort`), and off again after it, as after the boot, so that the other cases see no event traffic. A case
+    # that fails leaves them on: the next check boots the co-processor, which clears them. A gap-free carrier (a
+    # simulator's, a continuous preamble) holds a reception for every attempt; the reference radio's strobe does not
+    # (FORCED_RETUNE_ATTEMPTS).
+    _set_event_mask(bench.peer, ("frame_start", "crc_error_rx", "rx_abort"))
+    delays = random.Random(RANDOM_PHASE_SEED)  # the delay before each forced rx_on, as C13 places its trains
+    forced_replies_us: list[float] = []  # of every attempt of the forced case, as for the others
+    unjudged: list[str] = []  # why the forced case was not judged, when it was not
+    forced = _Attempts("a forced rx_on during a reception", FORCED_RETUNE_ATTEMPTS)
+    forced.run(forced_retune_in_reception)
+    _set_event_mask(bench.peer, ())
+    forced.require(len(forced.failed) < forced.allowed,
+                   f"a forced rx_on during a reception: none of {forced.allowed} attempts found a reception in progress "
+                   f"to abort (README.md §3.1)")
+    if bound_us is not None:
+        for reply_us in forced_replies_us:
+            _require(reply_us <= bound_us + bench.air.latency_slack_us,
+                     f"get_rssi after a forced rx_on was answered after {reply_us:.0f} µs; the {profile} bound is "
+                     f"{bound_us} µs, {bound_us + bench.air.latency_slack_us:.0f} µs with the link's latency; {forced.clause()}")
+
     cases = [("right after a retune", after_retune), ("right after a send", after_send),
              ("on a channel listened on for a long time", after_long_listen)]
     if radio.caps.get("rx_scan"):
         cases.append(("during an rx_scan", during_scan))
     quiet_record = _quiet_air_record(bench, radio, [freq, other], threshold_dbm, plausible, listen_on)
-    slowest = 0.0
-    attempts_made = []
+    slowest = max(forced_replies_us, default=0.0)
+    attempts_made = [forced.clause()]
     for what, case in cases:
         # A carrier's gaps can put the first reading, or too many, below the lower edge: a driver says how often to try.
         # A retry is not a failure; the result says how many attempts each case took and why each earlier one failed.
@@ -2306,8 +2413,16 @@ def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other
     judged = (f"within the {bound_us} µs bound" if bound_us is not None else
               "the reply bound is still pending, so it was not judged")
     scan = "" if radio.caps.get("rx_scan") else " (the radio has no cap rx_scan: the scan case did not run)"
-    return (f"the carrier read at {carrier_dbm} dBm in {len(cases)} cases of {RSSI_READINGS} readings{scan}; slowest "
-            f"reply {slowest:.0f} µs, {judged}; {'; '.join(attempts_made)}; {quiet_record}")
+    # Every attempt of the forced case before the one that held found no reception in progress (any other fault fails at
+    # once), so its attempts clause counts them for a series of runs to compare with the share ADR 0009 derives.
+    forced_said = (f"a forced rx_on during a reception was not judged ({unjudged[0]})" if unjudged else
+                   "a forced rx_on during a reception was reported as rx_abort(forced_retune)")
+    detail = (f"{forced_said}; the carrier read at {carrier_dbm} dBm in {len(cases)} cases of {RSSI_READINGS} readings{scan}; slowest "
+              f"reply {slowest:.0f} µs, {judged}; {'; '.join(attempts_made)}; {quiet_record}")
+    if unjudged:
+        # What was not judged is not passed (ADR 0012): the check is skipped, and says which parts were observed and held.
+        raise Skip(f"{detail}; the other cases were observed and held")
+    return detail
 
 
 def check_c20(bench: Bench) -> str:
@@ -2572,9 +2687,7 @@ def _boot_gfsk(bench: Bench, event_mask: tuple[str, ...] = (), sync_timeout_us: 
                       values["rx_len"], values["sync_timeout_us"])
     ack, errors = peer.request("set_params", {"radio": radio.index, "params": params}, "params_ack")
     _require(ack is not None and not errors, f"radio {radio.index} refuses the gfsk_raw setup of its vector")
-    mask = {"radio": bridle.DEVICE_SCOPE, "params": [{"id": "event_mask", "value": {bit: True for bit in event_mask}}]}
-    ack, errors = peer.request("set_params", mask, "params_ack")
-    _require(ack is not None and not errors, f"event_mask {event_mask} refused")
+    _set_event_mask(peer, event_mask)
     _start_receiving(peer, radio.index, radio.freq_hz)
     bench.air.sync(peer, radio.index, radio.freq_hz)
     return radio
@@ -2708,7 +2821,7 @@ def check_f7(bench: Bench) -> str:
     freqs, dwell_us, hold_us = scan["freqs_hz"], scan["dwell_us"], scan["hold_us"]
     seq = bench.peer.send("rx_scan", scan)
     _require(not [e for e in bench.settle(1_000) if e.name == "error" and e.fields["cmd_seq"] == seq], "rx_scan refused")
-    rng = random.Random(0x5EED)
+    rng = random.Random(RANDOM_PHASE_SEED)
     payload = bytes(range(0xA0, 0xA0 + radio.rx_len))
     for trial in range(SCAN_TRIALS * len(freqs)):
         freq = freqs[trial % len(freqs)]
