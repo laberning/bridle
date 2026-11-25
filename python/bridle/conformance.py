@@ -615,6 +615,7 @@ class RefRadioAirDriver(air.AirDriver):
         self._power_want: int | None = None  # the power last asked for
         self.power_overshoot_db = 0  # see air.AirDriver
         self._fcs_corruption: bool | None = None  # whether the reference radio takes param 0x80
+        self._fcs_armed = False  # param 0x80 is set for the next frame, ahead of its dispatch
         self._device_offset: int | None = None  # reference t_us minus the co-processor's, mod 2^32
 
     @property
@@ -773,7 +774,7 @@ class RefRadioAirDriver(air.AirDriver):
         if radio is None or not (radio["caps"].get("strobe") and radio["caps"].get("scheduled_tx")):
             raise AirLimit("the reference radio needs an 802.15.4 radio with caps strobe and scheduled_tx")
         self.radio, self.tx_power_range = radio["radio"], (radio["tx_power_min_dbm"], radio["tx_power_max_dbm"])
-        self._sfd, self._power_want, self._fcs_corruption = air.IO_SFD, None, None
+        self._sfd, self._power_want, self._fcs_corruption, self._fcs_armed = air.IO_SFD, None, None, False
         for params, scope in ((_vector("set_params_io2g4")["params"], self.radio),
                               ([{"id": "event_mask", "value": {"crc_error_rx": True}}], bridle.DEVICE_SCOPE)):
             with self._refusals_as_limits("its setup"):
@@ -843,8 +844,7 @@ class RefRadioAirDriver(air.AirDriver):
                                f"in time: the `tx` may be sent at most {self.MAIN_AHEAD_MAX_US / 1000:.0f} ms before the "
                                "main frame and at least "
                                f"{(self.COMMAND_LEAD_US + self.DISPATCH_SLACK_US) / 1000:.0f} ms before the first")
-        busy = [*self._pending, *([self._inflight[1]] if self._inflight and self._inflight[1] else [])]
-        for other in busy:
+        for other in self._shots_ahead():
             gap = self.SEQUENTIAL_SPACING_US
             if not (shot.first_us >= other.end_us + gap or other.first_us >= shot.end_us + gap):
                 raise AirLimit(f"two frames closer than the reference radio can follow each other ({gap} µs): "
@@ -868,6 +868,42 @@ class RefRadioAirDriver(air.AirDriver):
         except _RefRefused:
             self._fcs_corruption = False
 
+    def _prepare(self, level_dbm: int, sfd: int, fcs_bad: bool) -> None:
+        """The steps the reference radio needs before a `tx` (power, SFD, FCS), each a command with a reply
+        that takes as long as the link does. A step already in place costs nothing."""
+        self._ensure_power(level_dbm)
+        if sfd != self._sfd:
+            self._set_param(self._sfd_param(sfd))
+            self._sfd = sfd
+        if fcs_bad and not self._fcs_armed:
+            self._set_param({"id": 0x80, "raw": "ffff"})  # the next frame's FCS, inverted
+            self._fcs_armed = True
+
+    def _shots_ahead(self) -> list[_Shot]:
+        """The shots the reference radio has not finished: the one in flight and those waiting for their turn."""
+        return [*self._pending, *([self._inflight[1]] if self._inflight and self._inflight[1] else [])]
+
+    def soonest_us(self, level_dbm: int | None = None, sfd: int = air.IO_SFD, fcs_bad: bool = False) -> float:
+        """The start of a frame or train asked for "as soon as possible": the lead after the steps before its
+        `tx`, not before them, so that the lead covers only the `tx` itself. A radio still busy with an
+        earlier shot is not touched; `_dispatch()` does the steps when it is its turn. The `tx` of a shot
+        behind another goes out when that one's `tx_done` arrives, so its lead starts at that shot's end:
+        a start before it would be refused, whatever the lead. The steps then come between that `tx_done`
+        and the `tx`, so each one it will need adds `DISPATCH_SLACK_US` to the lead."""
+        level = self.default_level_dbm if level_dbm is None else level_dbm
+        if fcs_bad and self._fcs_corruption is None:
+            self._probe_fcs_corruption()
+        if self._inflight is None and not self._pending and (not fcs_bad or self._fcs_corruption):
+            self._prepare(level, sfd, fcs_bad)
+        start = self.now_us() + self.min_lead_us
+        ahead = self._shots_ahead()
+        if not ahead:
+            return start
+        last = max(ahead, key=lambda s: s.end_us)
+        # The SFD put back after the last shot's `tx_done`, then this shot's power, SFD and FCS.
+        steps = (last.sfd != air.IO_SFD) + (level != last.level_dbm) + (sfd != air.IO_SFD) + fcs_bad
+        return max(start, last.end_us + self.min_lead_us + steps * self.DISPATCH_SLACK_US)
+
     def _dispatch(self) -> None:
         """Send the next `tx` when the reference radio is free and the shot is near enough. A train's first frame
         decides, not its main frame: the radio refuses a train whose first frame would start before the command
@@ -879,12 +915,8 @@ class RefRadioAirDriver(air.AirDriver):
         if self.now_us() < max(shot.first_us - self.DISPATCH_AHEAD_US, shot.main_us - self.MAIN_AHEAD_MAX_US):
             return
         self._pending.pop(0)
-        self._ensure_power(shot.level_dbm)
-        if shot.sfd != self._sfd:
-            self._set_param(self._sfd_param(shot.sfd))
-            self._sfd = shot.sfd
-        if shot.fcs_bad:
-            self._set_param({"id": 0x80, "raw": "ffff"})  # the next frame's FCS, inverted
+        self._prepare(shot.level_dbm, shot.sfd, shot.fcs_bad)
+        self._fcs_armed = False  # the tx below uses it up
         fields = {"radio": self.radio, "freq_hz": shot.freq_hz, "then_rx": True,
                   "t_main_us": int(round(shot.main_us)) % air.U32, "payload": shot.psdus[-1].hex()}
         if len(shot.psdus) > 1:
@@ -934,8 +966,8 @@ class RefRadioAirDriver(air.AirDriver):
                                    "of the spacing")
 
     def send(self, freq_hz, psdu, *, at_us=None, fcs_bad=False, sfd=air.IO_SFD, level_dbm=None):
-        at = self.now_us() + self.min_lead_us if at_us is None else at_us
         level = self.default_level_dbm if level_dbm is None else level_dbm
+        at = self.soonest_us(level, sfd, fcs_bad) if at_us is None else at_us
         self._schedule(_Shot(freq_hz, [psdu], at, level_dbm=level, sfd=sfd, fcs_bad=fcs_bad))
         return air.frame_times(at, len(psdu))
 
@@ -976,7 +1008,7 @@ class RefRadioAirDriver(air.AirDriver):
         period_us = air.frame_times(0, len(self.CARRIER_TEMPLATE))[2] + self.CARRIER_RAMP_US
         duration_us += self.CARRIER_START_MARGIN_US
         count = max(1, min(self.STROBE_FRAMES_MAX, math.ceil(duration_us / period_us)))
-        start = self.now_us() + self.min_lead_us
+        start = self.soonest_us(level_dbm)
         main = start + count * period_us
         frames = [self.CARRIER_TEMPLATE] * (count + 1)
         shot = _Shot(freq_hz, frames, main, period_us, period_us, level_dbm, carrier=True)
@@ -1812,7 +1844,7 @@ def check_c6(bench: Bench) -> str:
     is placed before the transmission it answers, which the transmission's `t_main_us` makes
     possible: a reference radio behind a link cannot react to a `tx_done` in 300 µs."""
     radio = _boot_154(bench)
-    start = bench.air.now_us() + bench.air.min_lead_us + SETTLE_US
+    start = bench.air.soonest_us() + SETTLE_US
     end = air.frame_times(start, len(EXAMPLE_PSDU))[2]
     reply = bytes.fromhex("01696f0a00aaaaaa55555500ffff")
     bench.air.send(CH20, reply, at_us=end + TURNAROUND_US)
@@ -1833,7 +1865,7 @@ def check_c8(bench: Bench) -> str:
     radio = _boot_154(bench)
     mark = len(bench.peer.recording)
     frames, sends, spacing_us = 60, 8, 5_000
-    base = bench.air.now_us() + bench.air.min_lead_us + 1_000
+    base = bench.air.soonest_us() + 1_000
     bench.air.send_series(CH20, [bytes([0x01, 0x69, 0x6F, frames - 1 - i]) for i in range(frames)],
                           spacing_us=spacing_us, at_us=base)
     for k in range(sends):
@@ -1858,7 +1890,7 @@ def _flood(bench: Bench, radio: Radio154) -> tuple[int, list[Message], int, int]
     bench.peer.link.hold(True)
     hello = bench.peer.send("hello", {})
     stats = bench.peer.send("get_stats", {"reset_after_read": False})
-    base = bench.air.now_us() + bench.air.min_lead_us + 1_000
+    base = bench.air.soonest_us() + 1_000
     bench.air.send_series(CH20, [bytes([0x01, 0x69, 0x6F, frames - 1 - i]) for i in range(frames)],
                           spacing_us=FLOOD_SPACING_US, at_us=base)
     bench.air.sleep_us(base + frames * FLOOD_SPACING_US + SETTLE_US - bench.air.now_us())
@@ -1903,7 +1935,7 @@ def check_c13(bench: Bench) -> str:
     rng = random.Random(0x5EED)
     for trial in range(SCAN_TRIALS):
         freq = freqs[trial % len(freqs)]
-        start = bench.air.now_us() + bench.air.min_lead_us + rng.uniform(0, dwell_us * len(freqs)) + 100
+        start = bench.air.soonest_us() + rng.uniform(0, dwell_us * len(freqs)) + 100
         train = [bytes([0, (count - 1 - k) >> 8, (count - 1 - k) & 0xFF]) for k in range(count)] + [EXAMPLE_PSDU]
         main_end = bench.air.send_series(freq, train, spacing_us=period_us, at_us=start, main_gap_us=gap_us)[-1][2]
         bench.air.sleep_us(main_end - bench.air.now_us() + SETTLE_US)
@@ -1941,7 +1973,7 @@ def check_c19(bench: Bench) -> str:
     before = counters()
     bench.settle()
     train = [bytes([0, (count - 1 - k) >> 8, (count - 1 - k) & 0xFF]) for k in range(count)] + [EXAMPLE_PSDU]
-    start = bench.air.now_us() + bench.air.min_lead_us + 100
+    start = bench.air.soonest_us() + 100
     end = bench.air.send_series(CH20, train, spacing_us=period_us, at_us=start, main_gap_us=gap_us)[-1][2]
     bench.air.sleep_us(end - bench.air.now_us() + SETTLE_US)
     events = bench.settle()
@@ -2634,7 +2666,7 @@ def check_f4(bench: Bench) -> str:
     full = bytes(range(0xA0, 0xA0 + radio.rx_len))
     for what, payload in (("a frame of rx_len bytes", full), ("a shorter frame", full[:12])):
         bench.peer.take()
-        last_bit = _send_gfsk(bench, radio, payload, at_us=bench.air.now_us() + bench.air.min_lead_us + 100)[2]
+        last_bit = _send_gfsk(bench, radio, payload, at_us=bench.air.soonest_us() + 100)[2]
         got = _rx_of(_wait_for_frame(bench, radio, last_bit), radio.freq_hz)
         _require(len(got) == 1, f"{what}: {len(got)} rx events, expected 1")
         rx, received = got[0], bytes.fromhex(got[0].fields["payload"])
@@ -2652,7 +2684,7 @@ def check_f5(bench: Bench) -> str:
         raise Skip("the profile reports no preamble")
     radio = _boot_gfsk(bench, ("frame_start", "rx_abort"), F5_SYNC_TIMEOUT_US)
     last_bit = _send_gfsk(bench, radio, b"", preamble_bytes=F5_PREAMBLE_BYTES, sync=b"",
-                          at_us=bench.air.now_us() + bench.air.min_lead_us + 100)[2]
+                          at_us=bench.air.soonest_us() + 100)[2]
     bench.air.sleep_us(last_bit - bench.air.now_us() + F5_SYNC_TIMEOUT_US + SETTLE_US + bench.air.latency_slack_us)
     bench.peer.poll()
     events = [e for e in bench.peer.take() if e.name in ("frame_start", "rx_abort", "rx")]
@@ -2680,7 +2712,7 @@ def check_f7(bench: Bench) -> str:
     payload = bytes(range(0xA0, 0xA0 + radio.rx_len))
     for trial in range(SCAN_TRIALS * len(freqs)):
         freq = freqs[trial % len(freqs)]
-        start = bench.air.now_us() + bench.air.min_lead_us + rng.uniform(0, dwell_us * len(freqs)) + 100
+        start = bench.air.soonest_us() + rng.uniform(0, dwell_us * len(freqs)) + 100
         last_bit = _send_gfsk(bench, radio, payload, preamble_bytes=F7_PREAMBLE_BYTES, freq_hz=freq, at_us=start)[2]
         got = _rx_of(_wait_for_frame(bench, radio, last_bit), freq)
         _require(len(got) == 1 and got[0].fields["payload"] == payload.hex(),

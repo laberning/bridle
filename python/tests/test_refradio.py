@@ -143,6 +143,20 @@ class Frames(unittest.TestCase):
         self.assertEqual([m.fields["crc"] for m in got], ["bad"])
         self.assertEqual(world.ref.fcs_xor, 0)  # consumed by the one frame
 
+    def test_a_corrupted_fcs_covers_only_the_frames_asked_for_also_behind_another_frame(self):
+        world, driver, bench = _bench()
+        self._listening(world, bench, driver, ("crc_error_rx",))
+        before = len(world.ref.air_log)
+        now = driver.now_us()
+        driver.send(CH20, PSDU, at_us=now + 10_000)  # sent to the radio: the next waits for its `tx_done`
+        driver.send(CH20, PSDU, at_us=now + 20_000)  # waiting its turn when the corrupted one is asked for
+        driver.send(CH20, PSDU, fcs_bad=True)
+        for fcs_bad in (False, True):
+            driver.sleep_us(100_000)
+            driver.send(CH20, PSDU, fcs_bad=fcs_bad)
+        driver.sleep_us(100_000)
+        self.assertEqual([bad for _, _, _, bad in world.ref.air_log[before:]], [False, False, True, False, True])
+
     def test_a_release_build_reference_radio_cannot_corrupt_an_fcs_and_the_check_is_skipped(self):
         _, driver, _ = _bench(dev_build=False)
         with self.assertRaises(conformance.AirLimit) as caught:
@@ -240,6 +254,81 @@ class CarrierPosition(unittest.TestCase):
         end = driver.carrier(CH20, -50, 20_000)
         inside = driver.to_device_us((start + end) / 2)
         self.assertEqual(driver.carrier_position(inside, start, end), air.CARRIER_POSITION_UNKNOWN)
+
+
+class StepsBeforeTheTx(unittest.TestCase):
+    """The steps before a `tx` (power) take as long as the link: the lead of a frame asked for "as soon as
+    possible" starts after them, not before (README.md §5, the radio refuses a first frame already due)."""
+
+    SLOW_REPLY_S = 0.038  # a set_params over the USB link, as measured on a bench
+
+    def _slow_params_bench(self):
+        world, driver, bench = _bench()
+        conformance._boot_154(bench)
+        real = world.ref._set_params
+        world.ref._set_params = lambda seq, f: world.schedule(world.now_us + self.SLOW_REPLY_S * 1e6, lambda: real(seq, f))
+        driver._power_want = None  # the next frame needs a power step
+        return world, driver
+
+    def test_a_carrier_is_sent_in_time_when_the_power_step_is_slow(self):
+        world, driver = self._slow_params_bench()
+        before = len(world.ref.air_log)
+        driver.carrier(CH20, -40, 100_000)  # a refusal of the radio (param_range, t_main_us) would raise AirLimit
+        driver.sleep_us(150_000)
+        self.assertGreater(len(world.ref.air_log), before)
+
+    def test_a_frame_asked_for_as_soon_as_possible_is_not_late_when_the_power_step_is_slow(self):
+        world, driver = self._slow_params_bench()
+        before = len(world.ref.air_log)
+        times = driver.send(CH20, PSDU, level_dbm=-40)  # a refusal of the radio (param_range, t_main_us) would raise AirLimit
+        driver.sleep_us(100_000)
+        self.assertEqual(len(world.ref.air_log), before + 1)
+        # On the reference radio's own clock the frame starts when send() said it would.
+        self.assertEqual(world.ref.air_log[before][1] + world.ref.epoch_us, round(times[0]))
+
+    def test_a_frame_with_a_corrupted_fcs_is_not_late_when_its_steps_are_slow(self):
+        world, driver = self._slow_params_bench()  # the power, the probe for param 0x80 and the param itself
+        before = len(world.ref.air_log)
+        driver.send(CH20, PSDU, level_dbm=-40, fcs_bad=True)  # a refusal of the radio would raise AirLimit
+        driver.sleep_us(100_000)
+        self.assertEqual([bad for _, _, _, bad in world.ref.air_log[before:]], [True])
+
+    def test_a_train_placed_by_a_check_after_a_carrier_at_another_level_is_not_late_when_the_power_step_is_slow(self):
+        world, driver = self._slow_params_bench()
+        end = driver.carrier(CH20, -60, 50_000)  # as C15 leaves the power: not the frames' default level
+        driver.sleep_us(end - driver.now_us() + 20_000)
+        count, period, gap = 8, 1000.0, 1036.0
+        train = [bytes([0, 0, count - 1 - k]) for k in range(count)] + [PSDU]
+        before = len(world.ref.air_log)
+        start = driver.soonest_us() + 100  # as C19 places its train; a refusal of the radio would raise AirLimit
+        times = driver.send_series(CH20, train, spacing_us=period, at_us=start, main_gap_us=gap)
+        driver.sleep_us(100_000)
+        self.assertEqual(len(world.ref.air_log), before + count + 1)
+        self.assertEqual(world.ref.air_log[before][1] + world.ref.epoch_us, round(times[0][0]))
+
+    def test_a_frame_asked_for_as_soon_as_possible_goes_after_the_shot_in_flight_not_before_it(self):
+        world, driver, bench = _bench()
+        conformance._boot_154(bench)
+        before = len(world.ref.air_log)
+        _, _, first_end = driver.send(CH20, PSDU, at_us=driver.now_us() + 100_000)
+        second = driver.send(CH20, PSDU)  # refused as two frames too close, or sent before the first's `tx_done`, if placed at now + lead
+        self.assertGreaterEqual(second[0], first_end + driver.min_lead_us)
+        driver.sleep_us(300_000)
+        self.assertEqual(len(world.ref.air_log), before + 2)
+        self.assertEqual(world.ref.air_log[before + 1][1] + world.ref.epoch_us, round(second[0]))
+
+    def test_a_frame_behind_the_shot_in_flight_leaves_room_for_the_slow_steps_its_dispatch_takes(self):
+        cases = {"another level": ({}, {"level_dbm": -40}), "a corrupted FCS": ({}, {"fcs_bad": True}),
+                 "another SFD": ({}, {"sfd": 0xA7}), "after another SFD": ({"sfd": 0xA7}, {})}
+        for what, (first, second) in cases.items():
+            with self.subTest(what):
+                world, driver = self._slow_params_bench()
+                before = len(world.ref.air_log)
+                driver.send(CH20, PSDU, at_us=driver.now_us() + 100_000, **first)
+                times = driver.send(CH20, PSDU, **second)  # the radio would refuse it (param_range, t_main_us)
+                driver.sleep_us(500_000)
+                self.assertEqual(len(world.ref.air_log), before + 2)
+                self.assertEqual(world.ref.air_log[before + 1][1] + world.ref.epoch_us, round(times[0]))
 
 
 class LongTrains(unittest.TestCase):

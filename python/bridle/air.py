@@ -148,6 +148,14 @@ class AirDriver:
         """Let `us` pass; everything the co-processor does meanwhile reaches its links."""
         raise NotImplementedError
 
+    def soonest_us(self, level_dbm: int | None = None, sfd: int = IO_SFD, fcs_bad: bool = False) -> float:
+        """The earliest start a check can ask of a frame or train, on the driver's clock, for a frame at
+        `level_dbm` (None: `default_level_dbm`) with `sfd`, and a bad FCS if `fcs_bad`: now plus `min_lead_us`.
+        A check that places something in the future starts from this and never from `now_us()`: a driver
+        whose radio needs steps before a frame (its power, its SFD) does them first, so that the lead covers
+        only the frame's own command."""
+        return self.now_us() + self.min_lead_us
+
     def send(self, freq_hz: int, psdu: bytes, *, at_us: float | None = None, fcs_bad: bool = False,
              sfd: int = IO_SFD, level_dbm: int | None = None) -> tuple[float, float, float]:
         """Send an 802.15.4 frame (`psdu` without FCS, which the radio appends) starting at `at_us`,
