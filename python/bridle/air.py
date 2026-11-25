@@ -115,6 +115,12 @@ class GfskAirFrame:
         return abs(self.measured_preamble_bytes - requested_bytes) <= tolerance_bytes + resolution_bytes
 
 
+# A port does not report when its clear-channel check sampled the channel, and its `t_main_start_us` is not held to the
+# air (README.md §3.2), so no driver of a carrier with gaps can place the check in a gap or on a frame (ADR 0009).
+CARRIER_POSITION_UNKNOWN = ("(the runner cannot tell whether its clear-channel check fell in a gap between the carrier's "
+                            "frames or on a frame)")
+
+
 class AirDriver:
     """A reference radio. Times are µs on the driver's own clock; `to_air_us` maps a co-processor
     `t_us` onto it, since the two clocks are not synchronized (README.md §5)."""
@@ -160,6 +166,13 @@ class AirDriver:
         frame train does. Returns when the carrier ends, on the driver's clock: a reference radio cannot
         receive until then."""
         raise NotImplementedError
+
+    def carrier_position(self, device_t_us: int, start_us: float, end_us: float) -> str:
+        """Where a transmission that started at the co-processor's `t_us` (a `tx_done`'s `t_main_start_us`) lies on
+        the carrier last held, as a phrase that continues "the port transmitted" in a result. The carrier was asked
+        for from `start_us` to `end_us` on the driver's clock. Only a driver whose carrier has no gaps can say more
+        than that it cannot tell (ADR 0009)."""
+        return CARRIER_POSITION_UNKNOWN
 
     def transmissions(self, since_us: float = 0.0) -> list[AirFrame]:
         """Every frame the co-processor started at or after `since_us`, oldest first."""
@@ -386,6 +399,15 @@ class SimAirDriver(AirDriver):
             _, _, end = self.send(freq_hz, bytes(longest), at_us=start, level_dbm=level_dbm)
             start = end
         return start
+
+    def carrier_position(self, device_t_us, start_us, end_us):
+        # The simulated carrier is frames back to back (see carrier()), and the simulated clocks are one clock.
+        at = self.to_air_us(device_t_us)
+        if at < start_us:
+            return f"before the carrier ({start_us - at:.0f} µs ahead of it)"
+        if at > end_us:
+            return f"after the carrier ({at - end_us:.0f} µs after its end)"
+        return "into the carrier, which has no gaps"
 
     def transmissions(self, since_us=0.0):
         return [f for f in self.session.air_log() if f.start_us >= since_us]

@@ -16,6 +16,8 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+import yaml
+
 from bridle import air
 from bridle import bridle
 from bridle import conformance
@@ -34,12 +36,15 @@ def _run(*bug: str, checks=None) -> dict[str, conformance.Result]:
     return {r.name: r for r in results}
 
 
-def _sim(*bug: str, checks=None, scenarios=None) -> dict[str, conformance.Result]:
-    """A run against the stub as a lockstep simulator: every air-side check and scenario."""
+def _sim(*bug: str, checks=None, scenarios=None, attempts: int = 1) -> dict[str, conformance.Result]:
+    """A run against the stub as a lockstep simulator: every air-side check and scenario. `attempts` is the number of
+    tries a carrier check gets (the simulated carrier has no gaps, so 1; a reference radio's strobe has some, so 3)."""
     session = air.SimSession(STUB + (["--bug", *bug] if bug else []))
     try:
+        driver = air.SimAirDriver(session)
+        driver.carrier_attempts = attempts
         results = conformance.run(conformance.Peer(conformance.SimLink(session, 0)), checks, scenarios, 0.0,
-                                  air.SimAirDriver(session), conformance.Peer(conformance.SimLink(session, 1)))
+                                  driver, conformance.Peer(conformance.SimLink(session, 1)))
     finally:
         session.close()
     return {r.name: r for r in results}
@@ -142,7 +147,8 @@ class NoGfskAir(air.SimAirDriver):
 
 
 class SimHook:
-    """A stand-in for the external transmitter that puts a `gfsk_raw` carrier onto the simulated air."""
+    """A stand-in for the external transmitter that puts a `gfsk_raw` carrier onto the simulated air, one that lasts
+    through all five readings of a case and ends when it is stopped, as a transmitter that runs until it is stopped does."""
 
     def __init__(self, driver: air.SimAirDriver):
         self.driver, self.started, self.stopped = driver, [], 0
@@ -150,10 +156,12 @@ class SimHook:
     def start(self, freq_hz: int) -> None:
         self.started.append(freq_hz)
         self.driver.carrier_end = air.SimAirDriver.send_gfsk(
-            self.driver, freq_hz, preamble_bytes=400, sync=b"", payload=b"", bitrate_bps=38_400, level_dbm=-78)[2]
+            self.driver, freq_hz, preamble_bytes=2000, sync=b"", payload=b"", bitrate_bps=38_400, level_dbm=-78)[2]
 
     def stop(self) -> None:
         self.stopped += 1
+        if self.started:
+            self.driver.session.request(f"air_cut {self.started[-1]}")  # the carrier ends at `stop`, as the hook contract says
 
 
 class ExternalTransmitterRunsF10(unittest.TestCase):
@@ -173,6 +181,25 @@ class ExternalTransmitterRunsF10(unittest.TestCase):
         results, hook = self._run(True)
         self.assertEqual(results["F10"].status, "PASS", str(results["F10"]))
         self.assertGreaterEqual(len(hook.started), 4)  # a carrier for each case of the check
+        self.assertGreaterEqual(hook.stopped, 4)
+
+    def test_the_stand_ins_carrier_ends_at_stop(self):
+        # README.md §11: the carrier stays until the `stop`, not past it, so a reading 1 ms after the `stop` is quiet.
+        session = air.SimSession(STUB)
+        self.addCleanup(session.close)
+        driver = NoGfskAir(session)
+        bench = conformance.Bench(conformance.Peer(conformance.SimLink(session, 0)), driver)
+        radio = conformance._boot_gfsk(bench)
+        hook = SimHook(driver)
+        hook.start(radio.freq_hz)
+        driver.sleep_us(50_000)
+        during = conformance._get_rssi(bench, radio)[0]
+        hook.stop()
+        driver.sleep_us(1_000)
+        after = conformance._get_rssi(bench, radio)[0]
+        self.assertGreaterEqual(during, conformance.F8_THRESHOLD_DBM)
+        self.assertLess(after, conformance.F8_THRESHOLD_DBM)
+        self.assertGreater(driver.carrier_end, driver.now_us(), "the frame alone would still be on the air")
 
     def test_without_it_f10_is_skipped_never_passed(self):
         results, _ = self._run(False)
@@ -262,6 +289,113 @@ class Lockstep(unittest.TestCase):
                     self.assertEqual(results[check].status, "FAIL", str(results[check]))
                     self.assertIn("not a fresh reading", results[check].detail)
 
+    def test_a_port_that_misses_the_carrier_or_answers_nonsense_fails_each_profile(self):
+        for bug, text in (("rssi-blind", "below the lower edge"), ("rssi-loud", "above the upper edge")):
+            with self.subTest(bug):
+                results = _sim(bug, checks=["C20", "F10"])
+                for check in ("C20", "F10"):
+                    self.assertEqual(results[check].status, "FAIL", str(results[check]))
+                    self.assertIn(text, results[check].detail)
+
+    def test_readings_after_the_first_that_go_stale_fail_each_profile(self):
+        # The first reading of each case is right; readings 2 to 5 return the quiet level from before the carrier,
+        # on every attempt.
+        results = _sim("rssi-stale-later", checks=["C20", "F10"], attempts=3)
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "FAIL", str(results[check]))
+            self.assertIn("readings 2, 3, 4, 5 of 5", results[check].detail)
+            self.assertIn("below the lower edge", results[check].detail)
+            self.assertIn("3 attempts (attempt 1: readings 2, 3, 4, 5 of 5", results[check].detail)
+
+    def test_one_dip_among_the_later_readings_passes_on_the_first_attempt(self):
+        results = _sim("rssi-dip-later", checks=["C20", "F10"], attempts=3)
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "PASS", str(results[check]))
+            self.assertRegex(results[check].detail, r"case right after a retune: 1 attempt;")
+            self.assertNotIn("2 attempts", results[check].detail)
+
+    def test_two_dips_among_the_later_readings_fail_every_attempt(self):
+        results = _sim("rssi-dip-two-later", checks=["C20", "F10"], attempts=3)
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "FAIL", str(results[check]))
+            self.assertIn("readings 2, 4 of 5", results[check].detail)
+            self.assertIn("3 attempts", results[check].detail)
+
+    def test_a_first_reading_in_a_dip_fails_that_attempt_and_the_retry_passes(self):
+        results = _sim("rssi-dip-first-once", checks=["C20", "F10"], attempts=3)
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "PASS", str(results[check]))
+            self.assertIn("case right after a retune: 2 attempts (attempt 1: reading 1, ", results[check].detail)
+            self.assertIn("below the lower edge", results[check].detail)
+            self.assertEqual(results[check].detail.count("attempts ("), 1)  # the other cases took one attempt
+            self.assertIn("case right after a send: 1 attempt;", results[check].detail)
+
+    def test_a_slow_reply_in_an_attempt_that_was_retried_still_fails(self):
+        # The reading that fell in the dip (attempt 1 of the first case) is made late; the retry must not hide it.
+        real = conformance._get_rssi
+
+        def late_when_quiet(bench, radio, prelude=None):
+            level, reply_us = real(bench, radio, prelude)
+            return level, reply_us + (1e6 if level <= stub_coproc.QUIET_DBM else 0)
+
+        stated = {name: 3000 for name in (conformance.IEEE_154, conformance.GFSK)}
+        with unittest.mock.patch.object(conformance, "_get_rssi", late_when_quiet), \
+                unittest.mock.patch.object(bridle, "rssi_reply_bound_us", lambda entry: stated[entry["id"]]):
+            results = _sim("rssi-dip-first-once", checks=["C20", "F10"], attempts=3)
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "FAIL", str(results[check]))
+            self.assertIn("right after a retune was answered after", results[check].detail)
+            self.assertIn("case right after a retune: 2 attempts (attempt 1: reading 1, ", results[check].detail)
+
+    def test_a_retry_that_fails_otherwise_still_reports_the_earlier_attempts(self):
+        # Attempt 1 of the first case reads its first level in the dip; attempt 2 gets no reply.
+        real, dipped = conformance._get_rssi, []
+
+        def no_reply_after_the_dip(bench, radio, prelude=None):
+            if prelude is not None and dipped:  # the first reading of the retune case, on its retry
+                raise conformance.CheckFailed("get_rssi got no reply")
+            level, reply_us = real(bench, radio, prelude)
+            dipped.extend([True] if prelude is not None and level <= stub_coproc.QUIET_DBM else [])
+            return level, reply_us
+
+        with unittest.mock.patch.object(conformance, "_get_rssi", no_reply_after_the_dip):
+            results = _sim("rssi-dip-first-once", checks=["C20"], attempts=3)
+        self.assertEqual(results["C20"].status, "FAIL", str(results["C20"]))
+        self.assertIn("right after a retune: get_rssi got no reply; case right after a retune: 2 attempts (attempt 1: "
+                      "reading 1, ", results["C20"].detail)
+
+    def test_only_the_lower_edge_is_retried(self):
+        # A median above the upper edge is the port's answer, not a gap of the carrier: one attempt, then the verdict.
+        results = _sim("rssi-loud", checks=["C20", "F10"], attempts=3)
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "FAIL", str(results[check]))
+            self.assertIn("above the upper edge", results[check].detail)
+            self.assertIn("case right after a retune: 1 attempt;", results[check].detail)
+
+    def test_a_port_that_reads_loud_on_a_quiet_channel_fails_each_profile(self):
+        results = _sim("rssi-loud-quiet", checks=["C20", "F10"])
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "FAIL", str(results[check]))
+            self.assertIn("a quiet channel reads", results[check].detail)
+
+    def test_one_foreign_loud_quiet_reading_does_not_fail_a_correct_port(self):
+        results = _sim("rssi-foreign-quiet", checks=["C20", "F10"])
+        for check in ("C20", "F10"):
+            self.assertEqual(results[check].status, "PASS", str(results[check]))
+
+    def test_foreign_signals_in_single_readings_do_not_fail_a_correct_port(self):
+        # The first reading lifted above the upper edge, or the second: the median of the five is still in the window.
+        for variant in ("rssi-foreign-first", "rssi-foreign-later"):
+            with self.subTest(variant):
+                results = _sim(variant, checks=["C20", "F10"])
+                for check in ("C20", "F10"):
+                    self.assertEqual(results[check].status, "PASS", str(results[check]))
+
+    def test_the_result_records_the_quiet_air(self):
+        for check in ("C20", "F10"):
+            self.assertIn("quiet air, 20 readings each", self.good[check].detail)
+            self.assertIn("0 at or above", self.good[check].detail)
+
     def test_a_level_held_over_a_send_fails_the_reading_right_after_the_send(self):
         results = _sim("rssi-held-over-send", checks=["C20", "F10"])
         for check in ("C20", "F10"):
@@ -297,6 +431,35 @@ class Lockstep(unittest.TestCase):
                 results = _sim(bug, scenarios=names, checks=[])
                 for name in names:
                     self.assertEqual(results[f"scenario {name}"].status, "FAIL", str(results[f"scenario {name}"]))
+
+    def test_a_reading_during_the_shortest_dwell_is_fresh_and_in_time(self):
+        gfsk = "gfsk_get_rssi_during_the_shortest_scan_dwell"
+        for name in (gfsk, "get_rssi_during_the_shortest_scan_dwell"):
+            self.assertEqual(self.good[f"scenario {name}"].status, "PASS", str(self.good[f"scenario {name}"]))
+
+    def test_the_shortest_dwell_scenarios_fail_on_each_bug_of_a_reading_during_a_scan(self):
+        names = ["gfsk_get_rssi_during_the_shortest_scan_dwell", "get_rssi_during_the_shortest_scan_dwell"]
+        for bug in ("scan-dwell-not-extended", "rssi-scan-early", "rssi-scan-silent"):
+            with self.subTest(bug):
+                results = _sim(bug, scenarios=names, checks=[])
+                for name in names:
+                    self.assertEqual(results[f"scenario {name}"].status, "FAIL", str(results[f"scenario {name}"]))
+
+    def test_the_shortest_dwell_scenarios_hold_for_any_reading_time(self):
+        names = ["gfsk_get_rssi_during_the_shortest_scan_dwell", "get_rssi_during_the_shortest_scan_dwell"]
+        for variant in ("reading-immediate", "reading-213us"):  # an already listening receiver, a receiver that settles
+            with self.subTest(variant):
+                results = _sim(variant, scenarios=names, checks=[])
+                for name in names:
+                    self.assertEqual(results[f"scenario {name}"].status, "PASS", str(results[f"scenario {name}"]))
+
+    def test_a_hop_to_the_frequency_the_radio_is_on_does_not_restart_it(self):
+        names = ["scan_on_one_frequency_keeps_a_frame_in_progress", "gfsk_scan_on_one_frequency_keeps_a_frame_in_progress"]
+        for name in names:
+            self.assertEqual(self.good[f"scenario {name}"].status, "PASS", str(self.good[f"scenario {name}"]))
+        results = _sim("scan-restarts-same-frequency", scenarios=names, checks=[])
+        for name in names:
+            self.assertEqual(results[f"scenario {name}"].status, "FAIL", str(results[f"scenario {name}"]))
 
     def test_a_scan_that_cuts_the_frame_it_should_wait_for_fails_its_scenarios(self):
         names = ["get_rssi_behind_a_waiting_scan_is_busy", "gfsk_get_rssi_behind_a_waiting_scan_is_busy"]
@@ -392,6 +555,45 @@ class Lockstep(unittest.TestCase):
         # C14 moves the host binding to the second link and back; C15 after it must still work.
         results = _sim(checks=["C14", "C15"], scenarios=[])
         self.assertEqual({r.status for r in results.values()}, {"PASS"})
+
+    def test_c14_waits_for_the_boot_after_each_soft_reset_before_it_sends_anything(self):
+        # README.md §2.2: after a `soft_reset` a host sends nothing until the co-processor has booted.
+        log = []
+        real_send, real_wait = conformance.Peer.send, conformance.wait_boot_ready
+
+        def send(peer, msg, fields=None, *args, **kwargs):
+            log.append(("send", msg, id(peer)))
+            return real_send(peer, msg, fields, *args, **kwargs)
+
+        def wait(peer, *args, **kwargs):
+            log.append(("boot", id(peer)))
+            return real_wait(peer, *args, **kwargs)
+
+        with unittest.mock.patch.object(conformance.Peer, "send", send), \
+                unittest.mock.patch.object(conformance, "wait_boot_ready", wait):
+            results = _sim(checks=["C14"], scenarios=[])
+        self.assertEqual(results["C14"].status, "PASS", str(results["C14"]))
+        resets = [i for i, entry in enumerate(log) if entry[:2] == ("send", "soft_reset")]
+        self.assertGreaterEqual(len(resets), 2)
+        for i in resets:
+            self.assertEqual(log[i + 1][0], "boot", f"a command followed the `soft_reset` before the boot: {log[i:i + 2]}")
+
+    def test_c14_fails_when_the_co_processor_does_not_boot_after_a_soft_reset(self):
+        armed = []  # C14's own resets come after its first look at the binding; the boot of the check's start is real
+        real_wait, real_link_in_use = conformance.wait_boot_ready, conformance._link_in_use
+
+        def link_in_use(*args, **kwargs):
+            armed.append(True)
+            return real_link_in_use(*args, **kwargs)
+
+        def wait(*args, **kwargs):
+            return None if armed else real_wait(*args, **kwargs)
+
+        with unittest.mock.patch.object(conformance, "wait_boot_ready", wait), \
+                unittest.mock.patch.object(conformance, "_link_in_use", link_in_use):
+            results = _sim(checks=["C14"], scenarios=[])
+        self.assertEqual(results["C14"].status, "FAIL", str(results["C14"]))
+        self.assertIn("did not boot after `soft_reset`", results["C14"].detail)
 
     def test_without_a_second_link_c14_is_skipped(self):
         session = air.SimSession(STUB)
@@ -663,8 +865,13 @@ class BootReady(unittest.TestCase):
             link.port_losses += 1
             original(data)
         link.write = write
-        with self.assertRaises(conformance.Skip):
-            conformance.play(conformance.Peer(link), scenario, 0.02)
+        was, conformance.BOOT_TIMEOUT_S = conformance.BOOT_TIMEOUT_S, 20.0  # as over USB: a port that went away needs seconds
+        try:
+            with self.assertRaises(conformance.Skip):
+                conformance.play(conformance.Peer(link), scenario, 0.02)
+        finally:
+            conformance.BOOT_TIMEOUT_S = was
+        self.assertEqual(link.opens, 1, "the deaf port was reopened until it answered, before the scenario returned")
 
     def test_c1_says_how_long_it_waited(self):
         was, conformance.BOOT_TIMEOUT_S = conformance.BOOT_TIMEOUT_S, 20.0
@@ -763,6 +970,148 @@ class BootReady(unittest.TestCase):
         link = Quiet()
         self.assertIsNone(conformance.wait_boot_ready(conformance.Peer(link), 5.0))
         self.assertGreaterEqual(link.time, 5.0)
+
+
+class ResetOnReenumeratingPort(unittest.TestCase):
+    """A USB co-processor that reboots takes its port away for seconds, and a command sent before it has booted again
+    is lost or reboots it once more (spec §2.2). The runner sends nothing between a reset and the boot `ready`, and
+    leaves the co-processor booted and answering after every scenario that reset it."""
+
+    class LosesPortAtReset(conformance.SimLink):
+        """The simulated co-processor behind a port that goes away for `away_s` when a reset command is written.
+        `commands` lists what was written. Like a serial port, the loss shows on the next read, which returns nothing;
+        what the co-processor wrote meanwhile (the `ack` and the boot `ready`) is read after it."""
+
+        can_reopen = True
+
+        def __init__(self, sim, away_s: float = 5.5, loses_port: bool = True, deaf_after_reset: bool = False):
+            """`deaf_after_reset`: after a reset nothing the host writes arrives any more (a co-processor that never
+            comes back)."""
+            super().__init__(sim, 0)
+            self.away_s, self.loses_port, self.gone, self.commands = away_s, loses_port, False, []
+            self.deaf_after_reset, self.deaf = deaf_after_reset, False
+
+        def write(self, data: bytes) -> None:
+            name = bridle.decode_message(bridle.cobs_decode(data.rstrip(b"\x00")))[0]
+            self.commands.append(name)
+            if self.deaf:
+                return
+            self.gone = self.gone or self.loses_port and name in conformance.RESET_COMMANDS
+            self.deaf = self.deaf_after_reset and name in conformance.RESET_COMMANDS
+            super().write(data)
+
+        def read_timed(self, timeout_s: float):
+            if self.gone:
+                self.gone = False
+                self.sim.advance(self.away_s * 1e6)
+                self.port_losses += 1
+                return []
+            return super().read_timed(timeout_s)
+
+        def reopen(self) -> None:
+            pass
+
+    SCENARIOS = {s["name"]: s for s in yaml.safe_load(conformance.data_path("scenarios.yaml").read_text())["scenarios"]}
+
+    def setUp(self):
+        self.session = air.SimSession(STUB)
+        self.addCleanup(self.session.close)
+
+    def _peer(self, **link_args):
+        self.link = self.LosesPortAtReset(self.session, **link_args)
+        peer = conformance.Peer(self.link)
+        self.session.advance(1)
+        peer.take()  # the boot `ready` of the simulator's own start
+        return peer
+
+    def test_no_command_reaches_the_co_processor_between_a_reset_and_its_ready(self):
+        peer = self._peer()
+        with self.assertRaisesRegex(conformance.Skip, "re-enumerated"):
+            conformance.play(peer, self.SCENARIOS["boot_handshake"], 0.0)
+        # The scenario's later `hello` (2.1 s) and `soft_reset` (4.2 s) are not sent when the port comes back; the only
+        # command after the reset is the `hello` that proves the reopened port answers.
+        self.assertEqual(self.link.commands, ["soft_reset", "hello"])
+
+    def test_the_next_scenarios_setup_is_accepted_after_the_reset_scenario_was_skipped(self):
+        peer = self._peer()
+        with self.assertRaises(conformance.Skip):
+            conformance.play(peer, self.SCENARIOS["boot_handshake"], 0.0)
+        conformance._apply_setup(peer, self.SCENARIOS["tx_while_transmitting_is_busy"])  # raises when not accepted
+        self.assertEqual(self.link.commands.count("soft_reset"), 1, "the co-processor was rebooted once, not twice")
+        conformance.play(peer, self.SCENARIOS["liveness_stats_reply"], 0.02)  # its `get_stats` is answered, not met by a reboot
+
+    def test_a_reset_scenario_that_fails_leaves_the_co_processor_answering(self):
+        peer = self._peer(loses_port=False)
+        scenario = {"setup": [], "steps": [
+            {"t_us": 0, "reset": {}},
+            {"t_us": 100_000, "expect": {"msg_type": "ready", "seq": 0, "fields": {"cmd_seq": 7}}}]}
+        with self.assertRaises(conformance.CheckFailed):
+            conformance.play(peer, scenario, 0.0)
+        self.assertEqual(self.link.commands, ["soft_reset", "hello"])
+
+    def test_a_step_due_together_with_the_reset_is_not_sent(self):
+        peer = self._peer()
+        scenario = {"setup": [], "steps": [
+            {"t_us": 0, "reset": {}},
+            {"t_us": 0, "host": {"msg_type": "get_stats", "seq": 1, "fields": {"reset_after_read": False}}},
+            {"t_us": 100_000, "expect": {"msg_type": "ready", "seq": 0, "fields": {"cmd_seq": 0}}}]}
+        with self.assertRaisesRegex(conformance.Skip, "re-enumerated"):
+            conformance.play(peer, scenario, 0.0)
+        self.assertEqual(self.link.commands, ["soft_reset", "hello"], "the get_stats due with the reset went out")
+
+    def test_on_a_lost_port_the_probe_waits_for_the_boot_ready(self):
+        peer = self._peer()
+        with self.assertRaises(conformance.Skip):
+            conformance.play(peer, self.SCENARIOS["boot_handshake"], 0.0)
+        flow = [(r["dir"], r["msg_type"], r["fields"].get("cmd_seq")) for r in peer.recording]
+        reset = flow.index(("host_to_coproc", "soft_reset", None))
+        boot = flow.index(("coproc_to_host", "ready", 0), reset)
+        self.assertLess(boot, flow.index(("host_to_coproc", "hello", None), reset), flow)
+
+    def test_a_failed_recovery_keeps_the_scenarios_own_reason(self):
+        peer = self._peer(loses_port=False, deaf_after_reset=True)
+        scenario = {"setup": [], "steps": [
+            {"t_us": 0, "reset": {}},
+            {"t_us": 100_000, "expect": {"msg_type": "ready", "seq": 0, "fields": {"cmd_seq": 7}}}]}
+        with self.assertRaises(conformance.CheckFailed) as failed:
+            conformance.play(peer, scenario, 0.0)
+        self.assertIn("does not answer `hello` after the scenario's reset", str(failed.exception))
+        self.assertIn("the scenario had failed: ", str(failed.exception))
+        self.assertIn("cmd_seq", str(failed.exception))
+
+    def test_a_scenario_without_a_reset_sends_no_probe(self):
+        peer = self._peer()
+        conformance.play(peer, self.SCENARIOS["liveness_stats_reply"], 0.02)
+        self.assertEqual(self.link.commands, ["get_stats"])
+
+    def test_a_host_reset_command_counts_as_a_reset_step(self):
+        self.assertTrue(conformance._resets({"t_us": 0, "host": {"msg_type": "soft_reset", "seq": 2, "fields": {}}}))
+        self.assertTrue(conformance._resets({"t_us": 0, "host": {"msg_type": "enter_bootloader", "seq": 2, "fields": {}}}))
+        self.assertTrue(conformance._resets({"t_us": 0, "reset": {}}))
+        self.assertFalse(conformance._resets({"t_us": 0, "host": {"msg_type": "hello", "seq": 2, "fields": {}}}))
+
+
+class ResultOrder(unittest.TestCase):
+    """`run()` returns the results in the order they ran: the scenarios, then the checks."""
+
+    def test_scenario_lines_come_before_the_check_lines_that_sum_them_up(self):
+        link = conformance.ProcessLink(STUB)
+        try:
+            results = conformance.run(conformance.Peer(link), ["C7", "C12"], FAST_SCENARIOS)
+        finally:
+            link.close()
+        names = [r.name for r in results]
+        self.assertEqual(names[0], "scenario liveness_stats_reply")
+        self.assertEqual([n for n in names if not n.startswith("scenario ")], ["C12", "C7"])
+        self.assertLess(max(i for i, n in enumerate(names) if n.startswith("scenario ")),
+                        min(i for i, n in enumerate(names) if not n.startswith("scenario ")))
+
+    def test_without_a_co_processor_the_skipped_scenarios_are_still_listed_first(self):
+        names = [r.name for r in conformance.run(None)]
+        first_check = next(i for i, n in enumerate(names) if not n.startswith("scenario "))
+        self.assertTrue(all(n.startswith("scenario ") for n in names[:first_check]))
+        self.assertFalse(any(n.startswith("scenario ") for n in names[first_check:]))
+        self.assertGreater(first_check, 0)
 
 
 class ClockAndLinks(unittest.TestCase):
@@ -900,5 +1249,227 @@ class Matching(unittest.TestCase):
             self._match([self._expect("stats", 50)], [self._msg("stats", 10), self._msg("rx", 20)])
 
 
+class SignalReadingRule(unittest.TestCase):
+    """The one rule of C20 and F10 (README.md §11): the first reading and at least four of the five at or above the lower
+    edge, the median of the readings at or below the upper edge."""
+
+    LOWER, UPPER = -75, -53
+
+    def fault(self, levels):
+        return conformance.signal_reading_fault(levels, self.LOWER, self.UPPER)
+
+    def test_readings_in_the_window_hold(self):
+        self.assertIsNone(self.fault([-63, -63, -64, -63, -62]))
+
+    def test_one_foreign_loud_reading_that_is_not_the_first_does_not_fail(self):
+        self.assertIsNone(self.fault([-63, -49, -63, -63, -63]))
+
+    def test_a_loud_first_reading_alone_does_not_fail(self):
+        self.assertIsNone(self.fault([-49, -63, -63, -63, -63]))
+
+    def test_two_loud_readings_of_five_do_not_fail(self):
+        self.assertIsNone(self.fault([-49, -50, -63, -63, -63]))
+
+    def test_three_loud_readings_of_five_fail_on_the_median(self):
+        self.assertIn("median", self.fault([-49, -50, -48, -63, -63]))
+
+    def test_a_first_reading_below_the_lower_edge_fails_however_the_others_read(self):
+        self.assertIn("reading 1,", self.fault([-90, -63, -63, -63, -63]))
+        self.assertIn("reading 1,", self.fault([-90, -63, -63, -90, -63]))
+
+    def test_one_later_reading_below_the_lower_edge_holds(self):
+        for place in range(1, 5):
+            with self.subTest(place=place):
+                levels = [-63] * 5
+                levels[place] = -90
+                self.assertIsNone(self.fault(levels))
+
+    def test_two_later_readings_below_the_lower_edge_fail(self):
+        self.assertIn("readings 3, 4 of 5", self.fault([-63, -63, -90, -90, -63]))
+        self.assertIn("readings 2, 3, 4, 5 of 5", self.fault([-63, -90, -90, -90, -90]))
+
+    def test_a_reading_at_the_lower_edge_is_not_below_it(self):
+        self.assertIsNone(self.fault([-75, -90, -75, -75, -75]))
+
+    def test_a_constant_loud_value_fails(self):
+        self.assertIn("median", self.fault([-30] * 5))
+
+    def test_an_even_number_of_readings_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.fault([-63, -63])
+
+
+class AttemptsClause(unittest.TestCase):
+    """How a case of C20 and F10 reports its attempts (README.md §11)."""
+
+    def test_one_attempt(self):
+        self.assertEqual(conformance._attempts_clause("right after a retune", [], 3), "case right after a retune: 1 attempt")
+
+    def test_a_retry_names_the_reason_of_each_earlier_attempt(self):
+        self.assertEqual(conformance._attempts_clause("x", ["why 1"], 3), "case x: 2 attempts (attempt 1: why 1)")
+        self.assertEqual(conformance._attempts_clause("x", ["why 1", "why 2"], 3),
+                         "case x: 3 attempts (attempt 1: why 1; attempt 2: why 2)")
+
+    def test_when_every_attempt_failed_the_last_reason_is_the_verdicts(self):
+        self.assertEqual(conformance._attempts_clause("x", ["a", "b", "c"], 3), "case x: 3 attempts (attempt 1: a; attempt 2: b)")
+
+
+class CarrierRetryReport(unittest.TestCase):
+    """How a case of C15 and F8 reports its attempts, with the same code as C20 and F10 (README.md §11)."""
+
+    INTO = "the port transmitted into the carrier, which has no gaps"
+
+    def test_a_clean_run_takes_one_attempt_per_case(self):
+        results = _sim(checks=["C15", "F8"], attempts=3)
+        for check in ("C15", "F8"):
+            self.assertEqual(results[check].status, "PASS", str(results[check]))
+            self.assertIn("case carrier on freq_hz: 1 attempt", results[check].detail)
+            self.assertNotIn("attempts (", results[check].detail)
+        self.assertIn("case carrier on freq_hz while rx_scan listens elsewhere: 1 attempt", results["C15"].detail)
+
+    def test_a_port_that_transmits_into_the_carrier_once_passes_on_the_retry_and_says_where(self):
+        results = _sim("cca-miss-once", checks=["C15", "F8"], attempts=3)
+        for check in ("C15", "F8"):
+            self.assertEqual(results[check].status, "PASS", str(results[check]))
+            self.assertIn(f"case carrier on freq_hz: 2 attempts (attempt 1: {self.INTO})", results[check].detail)
+            self.assertEqual(results[check].detail.count("attempts ("), 1)
+        self.assertIn("case carrier on freq_hz while rx_scan listens elsewhere: 1 attempt", results["C15"].detail)
+
+    def test_a_port_that_always_transmits_into_the_carrier_fails_with_every_attempt_listed(self):
+        for bug, check in (("cca-ignored", "C15"), ("gfsk-cca-ignored", "F8")):
+            result = _sim(bug, checks=[check], attempts=3)[check]
+            self.assertEqual(result.status, "FAIL", str(result))
+            self.assertIn(f"expected error(channel_busy), got a tx_done: {self.INTO}", result.detail)
+            self.assertIn(f"case carrier on freq_hz: 3 attempts (attempt 1: {self.INTO}; attempt 2: {self.INTO})",
+                          result.detail)
+
+    def test_a_conclusion_after_a_retry_that_fails_still_lists_the_earlier_attempt(self):
+        # The level and "nothing on the air" are judged after the attempts: their failure carries the clause too.
+        clause = f"case carrier on freq_hz: 2 attempts (attempt 1: {self.INTO})"
+        with unittest.mock.patch.object(air.SimAirDriver, "power_overshoot_db", -30):  # every level is implausible
+            results = _sim("cca-miss-once", checks=["C15", "F8"], attempts=3)
+        for check in ("C15", "F8"):
+            self.assertEqual(results[check].status, "FAIL", str(results[check]))
+            self.assertIn("channel_busy reports", results[check].detail)
+            self.assertIn(clause, results[check].detail)
+        heard = [air.AirFrame(0, 0, 0, 0, 0, b"")]
+        with unittest.mock.patch.object(air.SimAirDriver, "transmissions", lambda self, since_us=0.0: heard), \
+                unittest.mock.patch.object(air.SimAirDriver, "gfsk_transmissions", lambda self, since_us=0.0: heard):
+            results = _sim("cca-miss-once", checks=["C15", "F8"], attempts=3)
+        for check in ("C15", "F8"):
+            self.assertEqual(results[check].status, "FAIL", str(results[check]))
+            self.assertIn(f"the co-processor transmitted on a busy channel; {clause}", results[check].detail)
+
+    def test_a_driver_with_one_attempt_gives_a_transmission_into_the_carrier_no_retry(self):
+        result = _sim("cca-miss-once", checks=["C15"], attempts=1)["C15"]
+        self.assertEqual(result.status, "FAIL", str(result))
+        self.assertIn("case carrier on freq_hz: 1 attempt", result.detail)
+
+    def test_the_report_is_one_helper_for_all_four_checks(self):
+        # Breaking the helper's clause breaks C15 and F8 as it breaks C20 and F10: there is no second copy.
+        with unittest.mock.patch.object(conformance, "_attempts_clause", lambda what, failed, allowed: "BROKEN"):
+            results = _sim("cca-miss-once", checks=["C15", "F8", "C20", "F10"], attempts=3)
+        for check in ("C15", "F8", "C20", "F10"):
+            self.assertIn("BROKEN", results[check].detail, check)
+            self.assertNotIn("1 attempt", results[check].detail, check)
+
+    def test_the_simulator_places_a_transmission_before_in_or_after_the_carrier(self):
+        driver = air.SimAirDriver(unittest.mock.Mock())
+        driver.now_us = lambda: 5_000.0
+        self.assertEqual(driver.carrier_position(5_000, 1_000.0, 9_000.0), "into the carrier, which has no gaps")
+        self.assertEqual(driver.carrier_position(5_000, 6_000.0, 9_000.0), "before the carrier (1000 µs ahead of it)")
+        self.assertEqual(driver.carrier_position(5_000, 1_000.0, 4_000.0), "after the carrier (1000 µs after its end)")
+
+    def test_a_driver_whose_carrier_has_gaps_says_it_cannot_tell_where_the_check_fell(self):
+        self.assertEqual(air.AirDriver().carrier_position(5_000, 0.0, 9_000.0), air.CARRIER_POSITION_UNKNOWN)
+        self.assertIn("cannot tell", air.CARRIER_POSITION_UNKNOWN)
+
+
+class AttemptsHelper(unittest.TestCase):
+    """The loop and the clause of `_Attempts` (README.md §11)."""
+
+    def test_the_attempts_stop_at_the_first_that_passes(self):
+        reasons = iter(["why 1", None])
+        attempts = conformance._Attempts("x", 3)
+        attempts.run(lambda: next(reasons))
+        self.assertEqual(attempts.clause(), "case x: 2 attempts (attempt 1: why 1)")
+
+    def test_every_attempt_is_taken_when_none_passes(self):
+        attempts = conformance._Attempts("x", 3)
+        attempts.run(lambda: "no")
+        self.assertEqual(attempts.clause(), "case x: 3 attempts (attempt 1: no; attempt 2: no)")
+
+    def test_a_check_that_fails_in_an_attempt_names_the_attempts_before_it(self):
+        reasons = iter(["why 1"])
+
+        def attempt():
+            why = next(reasons, None)
+            if why is None:
+                raise conformance.CheckFailed("got no reply")
+            return why
+
+        with self.assertRaises(conformance.CheckFailed) as caught:
+            conformance._Attempts("x", 3).run(attempt)
+        self.assertEqual(str(caught.exception), "x: got no reply; case x: 2 attempts (attempt 1: why 1)")
+
+    def test_a_failure_in_the_first_attempt_has_no_clause(self):
+        def attempt():
+            raise conformance.CheckFailed("got no reply")
+
+        with self.assertRaises(conformance.CheckFailed) as caught:
+            conformance._Attempts("x", 3).run(attempt)
+        self.assertEqual(str(caught.exception), "x: got no reply")
+
+    def test_a_conclusion_that_fails_carries_the_clause(self):
+        attempts = conformance._Attempts("x", 3)
+        attempts.run(lambda: None)
+        with self.assertRaisesRegex(conformance.CheckFailed, "^too loud; case x: 1 attempt$"):
+            attempts.require(False, "too loud")
+
+
+class QuietReadingRule(unittest.TestCase):
+    """The quiet-channel rule of C20 and F10 (README.md §11): the median of the quiet readings below the threshold."""
+
+    THRESHOLD = -75
+
+    def fault(self, levels):
+        return conformance.quiet_reading_fault(levels, self.THRESHOLD)
+
+    def test_a_quiet_series_holds(self):
+        self.assertIsNone(self.fault([-95, -94, -95, -96, -95]))
+
+    def test_two_loud_readings_of_five_do_not_fail(self):
+        self.assertIsNone(self.fault([-30, -40, -95, -95, -95]))
+
+    def test_three_loud_readings_of_five_fail_on_the_median(self):
+        self.assertIn("a quiet channel reads", self.fault([-30, -40, -50, -95, -95]))
+
+    def test_a_constant_loud_level_fails(self):
+        self.assertIn("a quiet channel reads -30 dBm", self.fault([-30] * 5))
+
+    def test_a_median_at_the_threshold_fails(self):
+        self.assertIsNotNone(self.fault([-75, -75, -75, -95, -95]))
+
+    def test_an_even_number_of_readings_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.fault([-95, -95])
+
+    def test_the_quiet_check_takes_as_many_readings_as_a_case_at_the_same_spacing(self):
+        self.assertEqual(conformance.RSSI_READINGS, 5)
+        asked = []
+        real = conformance._get_rssi
+
+        def spy(bench, radio, prelude=None):
+            asked.append(bench.air.now_us())
+            return real(bench, radio, prelude)
+
+        with unittest.mock.patch.object(conformance, "_get_rssi", spy):
+            _sim(checks=["C20"], scenarios=[])
+        first = asked[:conformance.RSSI_READINGS]
+        self.assertEqual(len(first), conformance.RSSI_READINGS)
+        self.assertEqual({round(b - a, -3) for a, b in zip(first, first[1:])}, {conformance.RSSI_SPACING_US})
+
+
 if __name__ == "__main__":
     unittest.main()
+

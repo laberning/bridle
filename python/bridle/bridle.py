@@ -158,6 +158,29 @@ def field_index(msg: str, field: str) -> int:
     return next(i for i, f in enumerate(seq) if f["id"] == field)
 
 
+# === Timing limits of a `tx` (README.md §5, "Parameter limits") ===
+
+AT_TIME_MIN_US = 1_000  # an `at_time` main frame starts at least this long after its command arrives
+AT_TIME_MAX_US = 1_100_000  # and at most this long; also the longest strobe, `count · period_ns`
+
+
+def untimely_tx(f: dict, main_after_arrival_us: float, ramp_us: float) -> bool:
+    """Whether the `at_time` limits refuse a `tx` with `t_main_us` (`param_range` naming `t_main_us`): its main
+    frame starts `main_after_arrival_us` after the command arrives, outside AT_TIME_MIN_US to AT_TIME_MAX_US; its
+    strobe is longer than AT_TIME_MAX_US (`count · period_ns`); or its first strobe frame starts less than the
+    radio's ramp-up (`ramp_us`) after the command arrives. A `tx` without `t_main_us` is never refused here."""
+    if "t_main_us" not in f:
+        return False
+    if not AT_TIME_MIN_US <= main_after_arrival_us <= AT_TIME_MAX_US:
+        return True
+    strobe = f.get("strobe")
+    if strobe is None:
+        return False
+    first_after_arrival_ns = (main_after_arrival_us * 1000 - strobe["main_gap_ns"]
+                              - (strobe["count"] - 1) * strobe["period_ns"])
+    return strobe["count"] * strobe["period_ns"] > AT_TIME_MAX_US * 1000 or first_after_arrival_ns < ramp_us * 1000
+
+
 # === Framing ===
 
 def crc16_kermit(data: bytes) -> int:

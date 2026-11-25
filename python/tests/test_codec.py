@@ -79,5 +79,31 @@ class VersionRule(unittest.TestCase):
         self.assertFalse(bridle.coproc_supports((2, 9), (1, 3)))
 
 
+class TxTimingLimits(unittest.TestCase):
+    """The `at_time` limits of README.md §5, "Parameter limits", that the simulators share."""
+
+    RAMP_US = 40
+    STROBE = {"count": 100, "period_ns": 1_000_000, "main_gap_ns": 1_000_000}  # first frame 100 ms before the main
+
+    def untimely(self, main_after_arrival_us, strobe=None, timed=True):
+        f = {"t_main_us": 0, **({"strobe": strobe} if strobe else {})} if timed else {}
+        return bridle.untimely_tx(f, main_after_arrival_us, self.RAMP_US)
+
+    def test_the_main_frame_starts_between_1_ms_and_1_1_s_after_the_command(self):
+        self.assertEqual([self.untimely(us) for us in (999, 1_000, 1_100_000, 1_100_001)], [True, False, False, True])
+
+    def test_the_first_strobe_frame_starts_at_least_the_ramp_up_after_the_command(self):
+        self.assertTrue(self.untimely(100_039, self.STROBE))
+        self.assertFalse(self.untimely(100_040, self.STROBE))
+
+    def test_a_strobe_is_at_most_1_1_s_long(self):
+        exactly = {"count": 1100, "period_ns": 1_000_000, "main_gap_ns": 100_000}  # its first frame 0.9 ms after arrival
+        self.assertFalse(self.untimely(1_100_000, exactly))
+        self.assertTrue(self.untimely(1_100_000, {**exactly, "period_ns": 1_000_001}))  # first frame still in time
+
+    def test_a_tx_without_a_time_is_not_judged(self):
+        self.assertFalse(self.untimely(0, self.STROBE, timed=False))
+
+
 if __name__ == "__main__":
     unittest.main()

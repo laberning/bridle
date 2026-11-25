@@ -229,6 +229,71 @@ class Carrier(unittest.TestCase):
         self.assertTrue(all(len(f[2]) == 32 for f in frames))
 
 
+class CarrierPosition(unittest.TestCase):
+    """The reference radio's carrier has gaps, and the runner cannot tell whether a port's clear-channel check fell in
+    one (README.md §11, ADR 0009): the clause says so and claims no more."""
+
+    def test_a_transmission_during_the_reference_carrier_is_not_placed_in_a_gap_or_a_frame(self):
+        _, driver, bench = _bench()
+        conformance._boot_154(bench)
+        start = driver.now_us()
+        end = driver.carrier(CH20, -50, 20_000)
+        inside = driver.to_device_us((start + end) / 2)
+        self.assertEqual(driver.carrier_position(inside, start, end), air.CARRIER_POSITION_UNKNOWN)
+
+
+class LongTrains(unittest.TestCase):
+    """A train's first frame, not its main frame, decides when the `tx` is sent: the radio refuses a train that could
+    not begin on time (README.md §5)."""
+
+    def test_the_carrier_of_five_signal_readings_is_sent_in_time_for_its_first_frame(self):
+        world, driver, bench = _bench()
+        conformance._boot_154(bench)
+        duration = conformance._rssi_carrier_us(driver) + driver.latency_slack_us  # what C20 asks for
+        self.assertGreater(duration, driver.DISPATCH_AHEAD_US)
+        before = len(world.ref.air_log)
+        driver.carrier(CH20, -50, duration)  # a refusal of the radio (param_range, t_main_us) would raise AirLimit
+        driver.sleep_us(duration)
+        self.assertGreaterEqual(world.ref.air_log[-1][1] - world.ref.air_log[before][1], duration)
+
+    def test_a_long_train_far_ahead_is_sent_no_earlier_than_the_radio_takes_its_main_frame(self):
+        world, driver, bench = _bench()
+        conformance._boot_154(bench)
+        count, period = 600, 1340.0  # 804 ms of strobe: sent DISPATCH_AHEAD_US before its first frame, too early
+        frames = [bytes([0, c >> 8, c & 0xFF]) for c in range(count - 1, -1, -1)] + [PSDU]
+        start = driver.now_us() + 1_500_000
+        sent = [name for name, _ in world.ref.received].count("tx")
+        driver.send_series(CH20, frames, spacing_us=period, at_us=start)  # a refusal would raise AirLimit
+        driver.sleep_us(start + count * period + 20_000 - driver.now_us())
+        self.assertEqual([name for name, _ in world.ref.received].count("tx"), sent + 1)
+        self.assertEqual(world.ref.air_log[-1][2], PSDU)
+
+    def test_a_train_that_cannot_be_sent_in_time_is_a_limit_before_the_radio_sees_it(self):
+        world, driver, bench = _bench()
+        conformance._boot_154(bench)
+        sent = [name for name, _ in world.ref.received].count("tx")
+        with self.assertRaisesRegex(conformance.AirLimit, "cannot be sent in time"):
+            driver.carrier(CH20, -50, 990_000)  # the train alone fills the `at_time` limit, the lead time cannot fit
+        with self.assertRaisesRegex(conformance.AirLimit, "count · period"):
+            driver.carrier(CH20, -50, 1_300_000)  # more than 1.1 s of frames
+        frames = [bytes([0, 0, c]) for c in range(19, -1, -1)] + [PSDU]  # main frame 22 ms ahead, first 2 ms
+        with self.assertRaisesRegex(conformance.AirLimit, "sooner than the reference radio's command"):
+            driver.send_series(CH20, frames, spacing_us=1000, at_us=driver.now_us() + 2_000)
+        self.assertEqual([name for name, _ in world.ref.received].count("tx"), sent)
+
+    def test_the_reference_radio_refuses_a_train_whose_first_frame_is_before_the_command(self):
+        world, driver, bench = _bench()
+        conformance._boot_154(bench)
+        main = int(driver.now_us() + 90_000)
+        strobe = {"count": 433, "period_ns": 1_340_000, "main_gap_ns": 1_340_000, "counter_unit_ns": 1_340_000,
+                  "template": "a5" * 32, "counter_offset": 0, "counter_width": 1, "counter_adjust": 0}
+        seq = driver._command("tx", {"radio": 0, "freq_hz": CH20, "then_rx": True, "t_main_us": main % air.U32,
+                                     "payload": "a5" * 32, "strobe": strobe})
+        driver.sleep_us(20_000)
+        refusal = driver._refused[seq].fields
+        self.assertEqual((refusal["code"], refusal["detail"]), ("param_range", bridle.field_index("tx", "t_main_us")))
+
+
 class CarrierPower(unittest.TestCase):
     def test_a_carrier_is_never_weaker_than_asked_though_the_steps_round_down(self):
         world, driver, bench = _bench()

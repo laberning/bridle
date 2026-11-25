@@ -181,9 +181,18 @@ class FakeCoproc(conformance.Link):
         frames.append((round(main_us), bytes.fromhex(f["payload"])))
         return frames
 
+    def _refuse_untimely(self, seq: int, f: dict, main_us: float) -> bool:
+        """Refuse a `tx` that breaks the `at_time` limits of README.md §5 (bridle.untimely_tx)."""
+        if bridle.untimely_tx(f, main_us - self.world.now_us, RAMP_US):
+            self.emit("error", {"cmd_seq": seq, "code": "param_range", "detail": bridle.field_index("tx", "t_main_us")})
+            return True
+        return False
+
     def _tx(self, seq: int, f: dict) -> None:
         w = self.world
         main_us = self.world_us(f["t_main_us"]) if "t_main_us" in f else w.now_us + IMMEDIATE_US
+        if self._refuse_untimely(seq, f, main_us):
+            return
         frames = self._frames_of(f, main_us)
         self.freq = f["freq_hz"]
         self.listening = False

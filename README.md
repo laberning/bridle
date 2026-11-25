@@ -141,7 +141,7 @@ the UART binding through a USB-UART adapter.
 | Item | UART (required) | USB CDC-ACM (optional) |
 |---|---|---|
 | Signalling | 1 000 000 baud, 8N1, no flow control, 3.3 V logic. A port may offer 115 200, 230 400, 460 800 or 921 600 as a build option; host and co-processor are then set to the same rate, which the protocol cannot negotiate. A host that receives with `ieee802154_oqpsk_250k` and leaves `rx_min_psdu` at 0 uses 460 800 baud or more: another transmitter's strobe (§5) can put a frame on the air every millisecond, each reaches the host as a `frame_start` and an `rx`, and a slower link cannot carry them, so the event queue overflows. A host that sets `rx_min_psdu` to its smallest frame is not sent the short frames of a foreign strobe, and the strobe costs the link nothing. | USB full speed; the line coding is ignored, except the 1200-baud rule below |
-| Reset | Host GPIO to the co-processor's reset input, active low, one pulse of 10 ms. The host never pulses twice within 1 s: several bootloaders treat a double reset as "stay in bootloader". A reset also clears the host link claim (below). | No reset line: the host uses `soft_reset`, which also clears the claim; it says `hello` first, because only a `hello` takes a claim another host released or let expire. The host never sets the line coding to 1200 baud, because UF2 bootloaders treat that as "enter bootloader". |
+| Reset | Host GPIO to the co-processor's reset input, active low, one pulse of 10 ms. The host never pulses twice within 1 s: several bootloaders treat a double reset as "stay in bootloader". A reset also clears the host link claim (below). | No reset line: the host uses `soft_reset`, which also clears the claim. Its `ack` can be lost here, because the host's operating system may discard unread input when the port drops at the reboot. The host says `hello` first, because only a `hello` takes a claim another host released or let expire. The host never sets the line coding to 1200 baud, because UF2 bootloaders treat that as "enter bootloader". |
 | After boot | The co-processor sends an unsolicited `ready` | The unsolicited `ready` is usually lost while the port enumerates, so the host sends `hello` after opening the port |
 | Closing | No signal: the co-processor cannot tell that the host is gone | The host closing the port drops DTR and RTS together, a signal the co-processor sees. DTR low with RTS high is a host that keeps the port open but does not read; it is not a close |
 | Latency | The wire time of the bytes | Up to 1 ms per direction (USB frame timing). Nothing in this protocol depends on it: strobe timing, turnaround and scanning run on the co-processor. |
@@ -205,7 +205,10 @@ does not exist is answered with `error(no_such_radio, index)`.
 §3.1, the plain `ack` for a command with nothing to report (`rx_on`, `rx_scan`, `idle`,
 `soft_reset`, `enter_bootloader`), or an `error`. The reply is queued once the command has passed
 its checks, before any effect the protocol defers (a command that waits, below). A `soft_reset` or `enter_bootloader`
-co-processor sends its `ack` (draining its event queue and link) before it reboots. Replies other
+co-processor sends its `ack` (draining its event queue and link) before it reboots. After
+`soft_reset` a host sends no command until the co-processor has booted, except the `hello` with which §2.1 and §8.1
+find that out, and after `enter_bootloader` it sends no Bridle command until a boot `ready` arrives; a command sent
+meanwhile, after either, may be lost without a reply. Replies other
 than `tx_done` and the `cmd_seq` 0 replies leave in the order of their commands (a `tx_done`
 follows its transmission), so a host may match replies it did not wait for first-in, first-out.
 
@@ -226,9 +229,10 @@ known `msg_type` (`unknown_type`), the body layout (`bad_length`), the radio ind
 **A command answered with `error` has changed nothing.** The radio's configuration, what it is doing and what it has
 queued are as they were before the command: a radio that was receiving still receives on the same frequency, a scan
 keeps scanning, a command that waits (below) still waits, a transmission in progress goes on, and nothing was
-sent. The one exception is `error(channel_busy)` (§5): the clear-channel check is part of the `tx`, so the `tx` has
-begun and the radio is then in RX on `freq_hz` if `then_rx` was set and idle otherwise. A host never needs an
-`rx_on` to repair a refusal.
+sent. There are two exceptions. `error(channel_busy)` (§5): the clear-channel check is part of the `tx`, so the `tx` has
+begun and the radio is then in RX on `freq_hz` if `then_rx` was set and idle otherwise. `error(radio_fault)`: it always
+leaves the radio idle, as its definition in the error-code table of §3.2 says. A host never needs an `rx_on` to repair
+a refusal.
 
 **A command that waits.** A command that waits is acked at once and takes effect later. In this version these are an
 `rx_on` that retunes without `force` and an `rx_scan`, each arriving while a frame is arriving, which take effect when
@@ -283,7 +287,7 @@ behaviour.
 | `0x06` | `tx` | Transmit a payload, optionally after a strobe or with a given preamble length (§5) | `tx_done` or `error` |
 | `0x07` | `get_rssi` | A fresh reading of the signal level on the frequency a receiving radio listens on, taken after the command arrives (§3.1); `error(not_receiving)` while it is idle, `error(busy)` while it transmits or a command waits behind a frame or a transmission (§2.2) | `rssi` or `error` |
 | `0x08` | `get_stats` | Read device-wide counters | `stats` or `error` |
-| `0x09` | `soft_reset` | Reboot the co-processor; it answers `ack` first, then the boot `ready` follows | `ack` or `error` |
+| `0x09` | `soft_reset` | Reboot the co-processor; it answers `ack` first, then the boot `ready` follows. A boot `ready` with `reset_cause` `soft` confirms a `soft_reset` whether or not its `ack` was seen | `ack` or `error` |
 | `0x0A` | `enter_bootloader` | Reboot into the bootloader (device cap `bootloader`); it answers `ack` first. The body is a fixed 4-byte magic, so a corrupted command can't trigger it. | `ack` or `error` |
 | `0x0B` | *retired* | Never reused; a message of this type is answered `error(unknown_type)` | `error` |
 <!-- /generated -->
@@ -316,7 +320,8 @@ behaviour.
   asked for: `get_rssi` is answered `error(busy)` at once, and the bound below holds without exception. The host asks
   again once the frame or transmission is over.
 - **During an `rx_scan`** the reading is of the frequency the scan is on at that moment. `rssi` does not say which, so a
-  host cannot attribute the reading to a channel and must not use it as the level of one; a host that needs the level of
+  host cannot attribute the reading to a channel and must not use it as the level of one (a dwell that is too short for a
+  reading is extended, see `rx_scan` details below); a host that needs the level of
   a given frequency uses `rx_on` first.
 - **Every value is a level.** `rssi_dbm` is a measurement in dBm, and there is no value for "unknown" or "not
   available". A radio that cannot take a reading answers `error(radio_fault)`, so a host never has to decide whether a
@@ -337,6 +342,11 @@ treats the frame as gone. During a transmission it is acked at once and applied 
   `dwell_us`, wrapping at the end.
 - A frame in progress is never cut off: a dwell that expires while a frame is arriving waits for
   it to end or abort, as for `rx_on` without `force`.
+- A hop to the frequency the radio is already on does not restart the receiver, and a frame in progress there is not
+  interrupted.
+- A `get_rssi` during a scan may need longer than a short dwell. The radio may extend the current dwell once for each
+  requested reading, by no more than the time it needs to take that reading, and the reply stays within the `get_rssi`
+  reply bound of the profile (§4); the scan then goes on with the next frequency of the list.
 - After any frame on the current frequency ends (`rx`, or `rx_abort` not caused by a `tx`), the
   radio stays there for `hold_us` from that end. Each further frame restarts the hold. Scanning
   then resumes with the next frequency in the list. A frame that `rx_min_psdu` (§4) drops is a
@@ -405,9 +415,6 @@ the time its first preamble bit went on the air: measured, or the hardware time 
 the chip's start latency as calibrated by the port, which documents the calibration. Conformance holds
 `t_main_end_us` to the air (C6); no check judges `t_main_start_us`.
 
-An unsolicited `error(radio_fault)` leaves the radio idle; a host treats it as a lost radio and
-resyncs with a hardware reset.
-
 **Device capabilities** (`ready.caps`, 32 bits):
 
 <!-- generated from bridle.ksy by bridle gen-docs: device_caps -->
@@ -445,7 +452,7 @@ Bits not listed are reserved and sent as 0. What an io-homecontrol host requires
 | 4 | `busy` | — (the radio is transmitting and the command would change or use it: a second `tx`, a radio-scope `set_params`; or `get_rssi` during a transmission or while a command waits behind a frame or a transmission, §2.2) |
 | 5 | `not_configured` | — (`tx`/`rx_on`/`rx_scan`/`get_rssi` before the radio's profile and its required params were set) |
 | 6 | `unsupported` | The TLV id for `set_params`, otherwise the bit of the missing capability |
-| 7 | `radio_fault` | Chip-specific code (also: a `get_rssi` the radio cannot take a reading for, §3.1) |
+| 7 | `radio_fault` | Chip-specific code (also: a `get_rssi` the radio cannot take a reading for, §3.1). The radio is idle afterwards, whether the error is unsolicited or answers a command. |
 | 8 | `payload_too_long` | — (longer than the radio's `max_payload`) |
 | 9 | `no_such_radio` | The radio index |
 | 10 | `link_in_use` | — (a command on a link other than the host link, §2.1) |
@@ -745,8 +752,8 @@ takes the place of an `rx`.
   missing reply within 100 ms is a lost link.
 - A `link_in_use` in answer to a command mid-session means another host has taken the co-processor: the host
   treats it as a lost link.
-- On a lost link, a missing `tx_done` or `ack` (a command unanswered for 2 s), an unsolicited
-  `error(radio_fault)`, `error(not_configured)` to a command that follows a configuration, or repeated message-counter gaps, the host resets the
+- On a lost link, a missing `tx_done` or `ack` (a command unanswered for 2 s; a `soft_reset` is excepted, which a boot
+  `ready` with `reset_cause` `soft` confirms, §3.1), an `error(radio_fault)` (unsolicited or answering a command), `error(not_configured)` to a command that follows a configuration, or repeated message-counter gaps, the host resets the
   co-processor (reset line on UART, `soft_reset` on USB CDC-ACM, §2.1) and repeats the handshake. A reset takes the
   claim back at once; a host without a reset line keeps retrying its `hello` (every 60 s, say) until the link is free.
 - An unsolicited `ready` means the co-processor rebooted. Its `reset_cause` says why, and the host
@@ -1077,19 +1084,37 @@ radio can make it (`--frame-level-dbm` names another): a bench is about delivery
 lost under the other traffic on the band, 1 to 1.5 percent of them at about -55 dBm against 0.03
 percent at about -27 dBm.
 
+A hardware run is exposed to foreign signals on the band (Wi-Fi, other 2.4 GHz and 868 MHz traffic), so in C20 and F10,
+after the quiet-channel readings and before the readings of the carrier, the runner records, with the carrier off, how many of 20 quiet readings on each frequency the check uses
+are at or above the window's lower edge and at or above its upper edge and prints the counts in the check's result line;
+the record is informative and judges nothing.
+
+The runner takes each case of C15, F8, C20 and F10 again, up to the number of attempts its air driver allows (3 for the
+reference radio and for `--ref-cmd`): in C20 and F10 when the readings of an attempt break the lower-edge rule, in C15 and
+F8 when the port transmitted instead of refusing with `error(channel_busy)`. The result line holds one clause per case,
+`case <name>: <n> attempt` or `case <name>: <n> attempts (attempt 1: <why>; attempt 2: <why>)`, where `<why>` is what the
+rule found, or, in C15 and F8, that the port transmitted; a retry is not a failure. Whether the port's clear-channel
+check fell in a gap between the carrier's frames or on a frame the runner cannot tell, and the clause says so (ADR 0009);
+with a simulator, whose carrier has no gaps, it says that the port transmitted into the carrier. The lower-edge rule tolerates one later reading in a gap of the carrier
+because the reference radio's carrier has gaps (ADR 0009). A carrier from `--ref-cmd` has gaps of its own, and the
+tolerance holds for it only when they put no larger share of a correct port's readings below the lower edge than the
+reference radio's carrier does; the runner does not measure that share, so the operator does (ADR 0009 says how).
+
 On USB the runner copes with what a real port does: a co-processor that resets drops off the bus and
 comes back, so a serial link reopens its port (twice: the first open after a re-attach is
 sometimes deaf), a link that stays silent after a reset is reopened, `--boot-timeout-s` lengthens
 the wait for the boot `ready` (re-enumeration takes seconds, so C1's 2 s only means something over a
 UART; its result line says how long it allowed, and a scenario that resets the co-processor in real
-time is skipped, not failed, when the port went away at the reset), and holding the host's reading (C10, C16) drops DTR and keeps RTS high, because not reading does not stop the
+time is skipped, not failed, when the port went away at the reset, and it sends nothing more after the reset; every
+scenario that reset the co-processor leaves it booted and answering before the next scenario or check starts), and holding the host's reading (C10, C16) drops DTR and keeps RTS high, because not reading does not stop the
 operating system draining the port, and a port with both lines low is closed (§2.1). A UART has no such line, so those two checks run over USB. C7 passes when the retune and
 command-timing scenarios do; each is one of its rules. Each check's pass criterion is written once, in the
 runner, for every co-processor and every kind of air, so the check that qualifies a simulator is
 the one that qualifies a board. C16 needs a co-processor that sends `log` events (a development
 build); with `--release-build` it also requires that none of them is `info` or `debug`.
 
-It prints one line per check and scenario, and exits non-zero when one fails. `--expect FILE`
+It prints one line per check and scenario, in the order they ran (the scenarios first, then the checks; C7, C18 and F6 sum up
+scenario lines printed above them), and exits non-zero when one fails. `--expect FILE`
 compares the results with a list of `NAME STATUS`, one per line, with the first words of the reason
 after a `SKIP`, and fails on any difference: a check that quietly turns into a skip breaks the
 build.
@@ -1123,9 +1148,9 @@ build.
 | C6 | Turnaround | With `then_rx`, a reply that starts the profile's turnaround bound (§4 table) after the main frame ends is received |
 | C7 | Retune guard and command timing | `rx_on` to another frequency during a reception is acked at once and applied after the frame; a newer `rx_on` replaces the pending retune and one to the current frequency cancels it; with `force` the retune is immediate and the frame is `rx_abort(forced_retune)`; `idle` during a reception is acked and drops the frame with neither `rx` nor `rx_abort`; `rx_on`, `idle` and `rx_scan` during a transmission are acked at once and applied after it; a later command replaces one that waits and a refused one does not (§2.2, scenarios `a_later_command_replaces_one_that_waits` and `a_refused_command_leaves_a_waiting_one_waiting`); a frame that starts just after the profile's `rx_on` start latency is received |
 | C13 | Scan | Vector `rx_scan_io_idle`. A reference radio sends an 8-frame train (vector `tx_io_short_wake_strobe`) and its main frame, on each listed frequency in turn, 30 times at random phase. Every main frame is received, no strobe frame after the first received one is missed, and scanning resumes after `hold_us` |
-| C15 | Clear-channel check (only with radio cap `cca`) | Vector `tx_cca`. With the reference radio sending a continuous frame train on `freq_hz` at least 10 dB above the threshold: `error(channel_busy)` with a plausible level, and nothing on the air. With the channel quiet: the frame is sent within the start-latency bound. While `rx_scan` has the radio on another frequency, the check still measures `freq_hz` |
+| C15 | Clear-channel check (only with radio cap `cca`) | Vector `tx_cca`. With the reference radio sending a continuous frame train on `freq_hz` at least 10 dB above the threshold: `error(channel_busy)` with a plausible level, and nothing on the air. With the channel quiet: the frame is sent within the start-latency bound. While `rx_scan` has the radio on another frequency, the check still measures `freq_hz`. A carrier has gaps a clear-channel check may sample, so the runner repeats a case in which the frame went out up to the driver's number of attempts, and reports for each case how many attempts it took and why each earlier one failed |
 | C19 | Short frames | Vector `set_params_io2g4_min_psdu` (`rx_min_psdu` 6) is accepted and echoed, with `frame_start`, CRC-error `rx` and `rx_abort` enabled. A reference radio sends a strobe of 510 frames of 5 bytes (vector `tx_io_wake_strobe`'s schedule) and its main frame: the host gets the main frame's `frame_start` and `rx` and no other event, `stats.rx_short` rises by the strobe frames the radio heard (at least 98 percent of them), `stats.rx_ok` by one and `rx_crc_err` and `rx_abort` not at all. A frame of exactly 6 bytes is reported. `rx_min_psdu` 128 is `param_range` naming the param, and on a `gfsk_raw` radio the param is `unsupported` |
-| C20 | Signal reading | Vector `rssi`. With a quiet channel `get_rssi` reads below the vector `tx_cca` threshold. With the reference radio sending a continuous frame train at least 10 dB above it, switched on when the command arrives, a `get_rssi` right after an `rx_on` that retunes to the carrier's frequency, one right after a `tx` with `then_rx` on it (in lockstep the carrier starts after the send, so a level held over from before it reads quiet), one on a channel the radio has listened on for 500 ms, and (radio cap `rx_scan`) one during an `rx_scan` over that frequency all answer `rssi` with a level between the threshold and the carrier's level (a reading, not a cached level or a level that means "no reading"), and each reply comes within the profile's `get_rssi` reply bound (§4 table), plus the link's own latency when the runner is not in lockstep. While the bound is pending the runner reports the longest reply and does not judge it. The carrier may come from the external transmitter (`--ref-cmd`, §11) in place of the reference radio. Scenarios `get_rssi_behind_a_waiting_retune_is_busy` and `get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(busy)` at once, and a reading follows once the frame is over |
+| C20 | Signal reading | Vector `rssi`. With a quiet channel the median of five `get_rssi` readings, 40 ms apart, is below the vector `tx_cca` threshold. With the reference radio sending a continuous frame train at least 10 dB above it, switched on when the command arrives, a `get_rssi` right after an `rx_on` that retunes to the carrier's frequency, one right after a `tx` with `then_rx` on it (in lockstep the carrier starts after the send, so a level held over from before it reads quiet), one on a channel the radio has listened on for 500 ms, and (radio cap `rx_scan`) one during an `rx_scan` over that frequency all answer `rssi` (a reading, not a cached level or a level that means "no reading"). In each of these cases five readings are taken in a row, 40 ms apart, while the carrier is on: the first reading and at least four of the five are at or above the threshold (the window's lower edge), and the median of the five is at most the carrier's level plus the carrier's overshoot and 10 dB (the upper edge), so a foreign signal that lifts a reading or two above the upper edge cannot fail a port, nor can a gap in the carrier that drops one later reading below the lower edge, while a first reading below the lower edge fails it, and so do two later ones (the reasoning is in ADR 0009). The runner repeats a case up to the driver's number of attempts when its readings break the lower-edge rule and reports for each case how many attempts it took and why each earlier one failed. Each reply comes within the profile's `get_rssi` reply bound (§4 table), plus the link's own latency when the runner is not in lockstep. While the bound is pending the runner reports the longest reply and does not judge it. The carrier may come from the external transmitter (`--ref-cmd`, §11) in place of the reference radio. Scenario `get_rssi_during_the_shortest_scan_dwell`: a reading during a scan over two frequencies with a 200 µs dwell is answered within the scenario's deadline and the scan goes on. Scenarios `get_rssi_behind_a_waiting_retune_is_busy` and `get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(busy)` at once, and a reading follows once the frame is over |
 <!-- /generated -->
 
 **Profile `gfsk_raw`:**
@@ -1142,7 +1167,7 @@ build.
 | F7 | Scan | Vector `rx_scan_io868_idle`: a frame with a 1024-byte preamble on each listed frequency in turn is received every time |
 | F8 | Clear-channel check (only with radio cap `cca`) | As C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio. The runner reports the start latency and does not judge it: a chip's own figure is a measurement, and scenario `gfsk_cca_busy_and_clear` is where a simulator is held to the bound of §5 |
 | F9 | Turnaround (needs a lockstep simulator) | With `then_rx`, a reply that starts the profile's turnaround bound (§4 table) after the main frame's end as `tx_done` reports it is received; the reply is placed from the observed `tx_done`, so a prompt radio is held to the bound |
-| F10 | Signal reading | As C20, with a `gfsk_raw` carrier (a preamble with no sync word) of at least 10 dB above the 868 MHz threshold of F8, on the command channel, and the retune to the third channel of vector `rx_scan_io868_idle`. The reply is judged against the `gfsk_raw` bound of the §4 table. The carrier comes from the reference radio when it sends `gfsk_raw`, otherwise from the external transmitter (`--ref-cmd`, §11); with neither the check is skipped. Scenarios `gfsk_get_rssi_behind_a_waiting_retune_is_busy` and `gfsk_get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(busy)` at once, and a reading follows once the frame is over |
+| F10 | Signal reading | As C20, with the same rule for its readings, and with a `gfsk_raw` carrier (a preamble with no sync word) of at least 10 dB above the 868 MHz threshold of F8, on the command channel, and the retune to the third channel of vector `rx_scan_io868_idle`. The reply is judged against the `gfsk_raw` bound of the §4 table. The carrier comes from the reference radio when it sends `gfsk_raw`, otherwise from the external transmitter (`--ref-cmd`, §11); with neither the check is skipped. Scenario `gfsk_get_rssi_during_the_shortest_scan_dwell`: the same with a carrier on both frequencies from before the command, which every fresh reading sees however long the radio takes for it; a radio whose reading outlasts the dwell extends it once. Scenarios `gfsk_get_rssi_behind_a_waiting_retune_is_busy` and `gfsk_get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(busy)` at once, and a reading follows once the frame is over |
 <!-- /generated -->
 
 ### 11.1 Simulator control channel

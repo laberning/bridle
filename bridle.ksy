@@ -611,7 +611,7 @@ enums:
       -replies: [stats]
     0x09:
       id: soft_reset
-      doc: "Reboot the co-processor; it answers `ack` first, then the boot `ready` follows"
+      doc: "Reboot the co-processor; it answers `ack` first, then the boot `ready` follows. A boot `ready` with `reset_cause` `soft` confirms a `soft_reset` whether or not its `ack` was seen"
       -replies: [ack]
     0x0a:
       id: enter_bootloader
@@ -800,7 +800,7 @@ enums:
       doc: "The TLV id for `set_params`, otherwise the bit of the missing capability"
     7:
       id: radio_fault
-      doc: "Chip-specific code (also: a `get_rssi` the radio cannot take a reading for, §3.1)"
+      doc: "Chip-specific code (also: a `get_rssi` the radio cannot take a reading for, §3.1). The radio is idle afterwards, whether the error is unsolicited or answers a command."
     8:
       id: payload_too_long
       doc: "— (longer than the radio's `max_payload`)"

@@ -16,7 +16,7 @@ protocol was first ported for did exactly this.
 - **State the effect per command and per error.** What the specification did. A new command or error would need its own
   sentence, and a port could not tell from the text whether a case that was not listed was free.
 - **Leave the state after a refusal to the port.** A host then treats every refusal as "state unknown".
-- **One general rule with one stated exception** (chosen).
+- **One general rule with its exceptions stated** (chosen).
 
 ## Decision
 
@@ -24,8 +24,9 @@ protocol was first ported for did exactly this.
   queued are as they were: a radio that was receiving still receives on the same frequency, a scan keeps scanning, a
   command that waits still waits, a transmission in progress goes on, and nothing was sent. The rule is
   stated once, in README §2.2, and the descriptions of single commands refer to it.
-- **`error(channel_busy)` is the one exception.** The clear-channel check is part of the `tx`, so the `tx` has begun: the
-  radio is then in RX on `freq_hz` if `then_rx` was set, and idle otherwise.
+- **Two exceptions.** `error(channel_busy)`: the clear-channel check is part of the `tx`, so the `tx` has begun and the
+  radio is then in RX on `freq_hz` if `then_rx` was set, and idle otherwise. `error(radio_fault)`: it always leaves the
+  radio idle, unsolicited or as the answer to a command (stated once, with the error code in README §3.2).
 - **Conformance** (C17) checks it: on a radio that was receiving, a refusal by unsupported capability, `payload_too_long`
   and `param_range` leaves it receiving.
 

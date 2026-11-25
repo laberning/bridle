@@ -71,5 +71,61 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   stated), so a host's reply timeout is the bound plus its own transit, not a per-firmware constant.
 - A host reading during an `rx_scan` gets the level of the frequency the scan is on at that moment, and `rssi` does not name
   it, so the host cannot attribute the reading to a channel and does not use it as the level of one; a host that needs a
-  given frequency sends `rx_on` first. C20 and F10 check that a reading during a scan over one frequency is still fresh.
+  given frequency sends `rx_on` first. A dwell shorter than a reading takes may be extended once per requested reading,
+  by no more than the reading needs, and the reply stays within the bound (README §3.1, `rx_scan` details); otherwise the
+  shortest allowed dwell would keep a reading from ever being fresh. The scenario `gfsk_get_rssi_during_the_shortest_scan_dwell`
+  and its 802.15.4 counterpart check it, with two frequencies so that a hop falls due during a reading that outlasts the
+  dwell. A hop to the frequency the radio is already on does not restart the receiver (README §3.1), which the
+  scenarios `scan_on_one_frequency_keeps_a_frame_in_progress` and `gfsk_scan_on_one_frequency_keeps_a_frame_in_progress`
+  check. C20 and F10 check that a reading during a scan over one frequency is still fresh.
+- The reading rule of C20 and F10: the first of five readings, 40 ms apart, and at least four of the five are at or above
+  the window's lower edge; the upper edge is judged on the median of the five; the quiet-channel check is judged on the
+  median of five quiet readings. The rule is stated once, in the criterion of C20 (F10 says "as C20"), and in
+  `RSSI_LATER_READINGS_BELOW_ALLOWED` and `lower_edge_fault()` of the runner. The first reading is taken right after the
+  event under test, so a stale or cached level shows there; a port whose later readings go stale has four below the
+  edge and fails.
+- **Why one reading of five may fall below the lower edge.** The reference radio's carrier is a strobe of 32-byte
+  frames, one every 1340 µs, with a gap of about 60 µs between two frames (its transmitter ramps up), and a reading that
+  lands in a gap reads the quiet level however fresh it is. Measured on a bench, with readings taken right after a
+  retune against this carrier: 15 of 400 readings were below the lower edge (8 of 200 on one nRF52840 port, 7 of 200
+  on another), a share of about 4 %. The readings are 40 ms apart, far more than a frame, so they are taken as
+  independent. With that share, q = 15/400, an attempt of a correct port fails when its first reading is in a gap
+  (q, 3.75 %) or two or more of its four later ones are (0.8 %): 4.5 % per attempt. A case takes up to three
+  attempts, so a correct port fails a case about once in 10 000 (0.045^3 = 9 x 10^-5) and a check of four cases about
+  4 times in 10 000. "Every reading" would have failed an attempt 17 % of the time (1 - (1 - q)^5), a case 0.5 % of the
+  time and a check of four cases 2 % of the time. A port whose later readings go stale fails every attempt of
+  every case, and a port that answers from a cache fails the first reading of every attempt.
+- **The tolerance is a property of the reference carrier.** The share of 4 % is that of a strobe with a 60 µs gap every
+  1340 µs, not of any carrier. A conformance run whose carrier comes from elsewhere, for example an external
+  transmitter behind `--ref-cmd`, shows the tolerance is justified only by measuring it: take 400 readings of a port
+  known to be correct, each 40 ms apart and the first of each series right after a retune as in the first case of C20,
+  against that carrier, and count those below the lower edge. The tolerance holds for that carrier if the count is at
+  most 24. The limit is the 99th percentile of the binomial distribution of 400 readings at the reference carrier's
+  gap share, q = 15/400, which was measured as the 8 of 200 and 7 of 200 readings below the lower edge right after a
+  retune, on two nRF52840 ports against the reference carrier: 24 is the smallest count whose probability of being
+  exceeded is at most 1 % (P(count at most 24) = 0.990, at most 23 = 0.983). It is not the reference's own 15: a count
+  of 400 readings scatters around its share, and a carrier whose share equals the reference's would count more than
+  15 in 43 of 100 measurements. A carrier with that share counts at most 24 in 99 of 100, while one with twice the
+  share (7.5 %) passes the measurement in 15 of 100. If the reference carrier changes, its share is measured again the
+  same way and the limit derived again by the same method. A carrier at the limit, 6 %, would let a
+  correct port fail a case about 5 times in 10 000 (0.079^3) and a check of four cases about 2 times in 1 000, still a
+  tenth of what "every reading" costs with the reference carrier. With a larger count the carrier needs fewer or
+  shorter gaps before the run is a conformance result; the rule is not loosened for it.
+- **Retries are reported.** A case of C20 and F10 whose readings break the lower-edge rule is taken again, up to the air
+  driver's attempts (3 for the reference radio and for `--ref-cmd`), and the result line says for each case how many
+  attempts it took and why each earlier one failed (`case <name>: <n> attempts (attempt 1: <why>; ...)`), so a run that
+  needed retries is visible, and a carrier that needs many of them is noticed. A retry is not a failure. C15 and F8
+  retry the same way, with one report from the same code, when the port transmits into the carrier instead of
+  refusing with `error(channel_busy)`, because the carrier's gaps may let a clear-channel check find the channel
+  clear.
+- **The runner does not say where in the carrier a port transmitted.** The clause of an earlier attempt of C15 and F8
+  says that the port transmitted, and that the runner cannot tell whether its clear-channel check fell in a gap
+  between the carrier's frames or on a frame. What decides is the instant the port sampled the channel, and the port
+  does not report it: it lies before the start of the transmission by the port's own measurement window and
+  turnaround, which the runner does not know and which, at 128 µs for an 802.15.4 energy detection (8 symbol periods
+  in IEEE 802.15.4), is longer than the gap of about 60 µs. The start itself does not help either: `t_main_start_us` may be
+  the port's calibrated estimate and no check holds it to the air (README §3.2), and the two boards' clocks are tied
+  only by a calibration frame at the start of the check and part from then on at a rate no part of this specification
+  bounds. With a simulator the clocks are one clock and the carrier has no gaps, so the clause says that the port
+  transmitted into the carrier.
 - A host that meets `busy` behind a waiting command asks again once the frame or transmission is over.

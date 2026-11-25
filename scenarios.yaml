@@ -2150,3 +2150,189 @@ scenarios:
         expect:
           msg_type: rx
           fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+  - name: gfsk_get_rssi_during_the_shortest_scan_dwell
+    description: A reading during an rx_scan over two frequencies whose dwell is the shortest allowed (200 µs). A carrier
+      is on both frequencies from 500 µs after the scan began, before the command arrives, and stays past the last
+      deadline, so a reading cached or taken before the command reads quiet and every fresh reading reads the carrier,
+      however long the radio takes for it. A radio whose reading takes longer than the remaining dwell extends that
+      dwell once; the scan goes on.
+    covers:
+      - F10
+      - F7
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_scan
+        fields: {radio: 1, dwell_us: 200, hold_us: 0, freqs_hz: [868950000, 868250000]}
+    steps:
+      - t_us: 500
+        air: {freq_hz: 868950000, preamble_bytes: 60, end_us: 13000}
+      - t_us: 500
+        air: {freq_hz: 868250000, preamble_bytes: 60, end_us: 13000}
+      - t_us: 1100
+        host:
+          msg_type: get_rssi
+          seq: 61
+          fields: {radio: 1}
+      - t_us: 4500
+        expect:
+          msg_type: rssi
+          fields: {cmd_seq: 61, radio: 1, rssi_dbm: -60}
+      - t_us: 6000
+        host:
+          msg_type: get_rssi
+          seq: 62
+          fields: {radio: 1}
+      - t_us: 13500
+        expect:
+          msg_type: rssi
+          fields: {cmd_seq: 62, radio: 1, rssi_dbm: -60}
+  - name: get_rssi_during_the_shortest_scan_dwell
+    description: As the gfsk_raw scenario of the same name, on 802.15.4. The frames on both frequencies have a bad FCS, so
+      the host hears nothing of them.
+    covers:
+      - C20
+      - C13
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_scan
+        fields: {radio: 0, dwell_us: 200, hold_us: 0, freqs_hz: [2450000000, 2475000000]}
+    steps:
+      - t_us: 500
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c
+          fcs: bad
+          sync_us: 660
+          end_us: 4756
+      - t_us: 500
+        air:
+          freq_hz: 2475000000
+          psdu_hex: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c
+          fcs: bad
+          sync_us: 660
+          end_us: 4756
+      - t_us: 1100
+        host:
+          msg_type: get_rssi
+          seq: 61
+          fields: {radio: 0}
+      - t_us: 2000
+        host:
+          msg_type: get_rssi
+          seq: 62
+          fields: {radio: 0}
+      - t_us: 3500
+        expect:
+          msg_type: rssi
+          fields: {cmd_seq: 61, radio: 0, rssi_dbm: -60}
+      - t_us: 5000
+        expect:
+          msg_type: rssi
+          fields: {cmd_seq: 62, radio: 0, rssi_dbm: -60}
+  - name: scan_on_one_frequency_keeps_a_frame_in_progress
+    description: A scan over one frequency hops to the frequency the radio is already on; that does not restart the
+      receiver, so a frame that arrives across the hops is received.
+    covers:
+      - C13
+    profile: ieee802154_oqpsk_250k
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 0
+          params:
+            - {id: phy_profile, value: ieee802154_oqpsk_250k}
+            - {id: sfd, value: 86}
+            - {id: tx_power_dbm, value: 8}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_scan
+        fields: {radio: 0, dwell_us: 200, hold_us: 0, freqs_hz: [2450000000]}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 2450000000
+          psdu_hex: 01696f0a00fedcba123456000103
+          fcs: good
+          sync_us: 160
+          end_us: 704
+      - t_us: 1500
+        expect:
+          msg_type: rx
+          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+  - name: gfsk_scan_on_one_frequency_keeps_a_frame_in_progress
+    description: As the 802.15.4 scenario of the same name. Detecting a preamble takes longer than the shortest dwell, so
+      a receiver that restarted at every hop to the frequency it is on would never see the frame.
+    covers:
+      - F7
+    profile: gfsk_raw
+    setup:
+      - msg_type: set_params
+        fields:
+          radio: 1
+          params:
+            - {id: phy_profile, value: gfsk_raw}
+            - {id: bitrate_bps, value: 38400}
+            - {id: fdev_hz, value: 19200}
+            - {id: rx_bw_hz, value: 117300}
+            - {id: pulse_shape, value: gaussian_bt_1_0}
+            - {id: sync_word, value: 57fd99}
+            - {id: rx_len, value: 48}
+            - {id: preamble_detect_bits, value: 8}
+            - {id: sync_timeout_us, value: 250000}
+      - msg_type: set_params
+        fields:
+          radio: 255
+          params:
+            - id: event_mask
+              value: {}
+      - msg_type: rx_scan
+        fields: {radio: 1, dwell_us: 200, hold_us: 0, freqs_hz: [868950000]}
+    steps:
+      - t_us: 0
+        air:
+          freq_hz: 868950000
+          preamble_bytes: 1024
+          sync_hex: 57fd99
+          payload_hex: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f
+          sync_us: 213958
+          end_us: 223958
+      - t_us: 228958
+        expect:
+          msg_type: rx
+          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
