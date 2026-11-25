@@ -30,8 +30,8 @@ release before then is carried to 1.0 and beyond, so a feature that no port has 
   §11. A hook that failed, timed out or gave an unusable report did not observe its part: the check is reported as
   skipped, which is not a pass. A part that nothing on the bench could observe was not judged, and the result line
   names it; a part that was not judged has not been passed.
-- **A release states every figure it refers to.** A figure that is not measured yet is a placeholder (today, the
-  `-rssi-reply-us` of a profile is `pending`). `tools/check_spec.py` accepts the placeholder, and `tools/release.py`
+- **A release states every figure it refers to.** A figure that is not measured yet is a placeholder (the
+  `-rssi-reply-us` of a profile can be `pending`). `tools/check_spec.py` accepts the placeholder, and `tools/release.py`
   refuses to build a release while one is open, so a release cannot go out with an empty figure.
 
 ## Consequences

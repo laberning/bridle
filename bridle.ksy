@@ -739,7 +739,7 @@ enums:
       -turnaround-us: 300
       -rx-start-us: 1000
       -tx-start-us: {plain: 1000, cca: 1000}
-      -rssi-reply-us: pending
+      -rssi-reply-us: 650
       -preamble: {standard_bytes: 4, per_packet: false}
     1:
       id: gfsk_raw
@@ -750,7 +750,7 @@ enums:
       -turnaround-us: 1000
       -rx-start-us: 3000
       -tx-start-us: {plain: 1000, cca: 3000}
-      -rssi-reply-us: pending
+      -rssi-reply-us: 1100
       -preamble: {standard_bytes: 8, per_packet: true}
   pulse_shape:
     0: none

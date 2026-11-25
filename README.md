@@ -537,15 +537,16 @@ starts the main frame of a `tx` within its `tx` latency after the command arrive
 <!-- generated from bridle.ksy by bridle gen-docs: phy_start -->
 | Profile | `rx_on` to listening | `tx` to main frame | `tx` with `cca` to main frame | `get_rssi` reply |
 |---|---|---|---|---|
-| `ieee802154_oqpsk_250k` | 1000 µs | 1000 µs | 1000 µs | *to be measured* |
-| `gfsk_raw` | 3000 µs | 1000 µs | 3000 µs | *to be measured* |
+| `ieee802154_oqpsk_250k` | 1000 µs | 1000 µs | 1000 µs | 650 µs |
+| `gfsk_raw` | 3000 µs | 1000 µs | 3000 µs | 1100 µs |
 <!-- /generated -->
 
 The last column is the bound on the `get_rssi` reply: from the arrival of the command's last byte at the co-processor to
 the first byte of the reply being queued, the transit over the link and the host's processing outside it. It includes the
 wait for a receiver that is still starting, so it is stated per profile and holds right after a retune and a transmission
-as well as on a channel listened on for a long time (§3.1). A figure that is not measured yet reads "to be measured", and
-no release is built while one does (§10.5).
+as well as on a channel listened on for a long time (§3.1). The figures are the measured maximum plus 25 %, rounded up
+to the next 50 µs ([ADR 0009](docs/adr/0009-a-signal-reading-is-fresh-never-unknown-and-its-reply-is-bounded.md)). A
+figure that is not stated reads "to be measured", and no release is built while one does (§10.5).
 
 On `gfsk_raw` the `frame_start(sync)` time may be derived: a chip that reports only a preamble and
 the end of a frame gives the earliest time the sync word could have ended. On 802.15.4 param `sfd`
@@ -1014,7 +1015,7 @@ capability, a param or a required behaviour enters the specification together wi
 it, and a release is cut only when at least one port has passed that check. Only a pass counts: a check that the runner
 reports as skipped, for lack of a reference radio, an external transmitter or a simulator, has not been passed. A feature that no port implements, or that no
 check covers, is not released: it stays out, or is retired (§10.1). A release also states every figure it refers to:
-`tools/release.py` refuses to build one while a profile's `get_rssi` reply bound (§4) is still to be measured.
+`tools/release.py` refuses to build one while a profile's `get_rssi` reply bound (§4) is not stated.
 
 A release attaches three files, built byte-reproducibly from the tagged commit:
 

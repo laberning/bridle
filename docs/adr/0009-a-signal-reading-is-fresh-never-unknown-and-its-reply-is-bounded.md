@@ -58,7 +58,28 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   `--ref-cmd`, supplies the carrier where the reference radio cannot send one): with the reference radio sending a
   carrier on the frequency from the moment the command arrives, a reading right after a retune, right after a send and on a
   channel listened on for a long time must all see it, and each reply must come within the bound. A figure that is not
-  measured yet is a placeholder (`pending`) that the checker accepts and the release build refuses (ADR 0012).
+  stated is a placeholder (`pending`) that the checker accepts and the release build refuses (ADR 0012).
+- **The bounds of 0.8** are 650 µs for `ieee802154_oqpsk_250k` and 1100 µs for `gfsk_raw`. Each is the largest
+  reading time measured over all runs on the final images, plus 25 %, rounded up to the next 50 µs: 508 µs x 1.25 = 635
+  µs gives 650 µs, and 859 µs x 1.25 = 1073.75 µs gives 1100 µs. The measuring build of one port logged, after each
+  reading it answered, the time from the main-loop pass before the command to the reply being queued, on the port's own
+  clock. That span contains the one the bound defines (the command's last byte in to the reply's first byte queued)
+  and so bounds it from above; the host's clock and the link are in none of it. It ran on two nRF52840 boards
+  (802.15.4) and on one nRF52840 board with an SX1262 (`gfsk_raw` at 868 MHz), 500 readings per case, board and profile
+  in four cases: right after a retune (the command in the same write as the `rx_on`), right after a transmission (a
+  `get_rssi` timed to land just after its end, and asked again at once after a `busy`), on a channel listened on for 500
+  ms, and during an `rx_scan` with the shortest dwell. Correctness runs of 200 readings per case with the reference
+  radio's carrier (settled, retune, send, retune-delay pairs) on the two 802.15.4 boards, with the same build, reached
+  508 µs (board A, send) and 480 µs (board B); these are the larger 802.15.4 figures. Median / 99th percentile / maximum
+  in µs:
+
+  | Board and profile | Retune | Send | Long | Scan |
+  |---|---|---|---|---|
+  | A, 802.15.4 | 441 / 446 / 447 | 196 / 437 / 439 | 196 / 201 / 201 | 217 / 268 / 324 |
+  | B, 802.15.4 | 458 / 463 / 465 | 207 / 401 / 452 | 207 / 212 / 212 | 227 / 285 / 303 |
+  | B, `gfsk_raw` | 857 / 859 / 859 | 273 / 720 / 722 | 270 / 275 / 275 | 808 / 832 / 834 |
+
+  A port is held to the bound, not to these figures.
 - **A bridge firmware's own settle figures stay inside the firmware.** A host carries none of them.
 
 ## Consequences
@@ -67,7 +88,7 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   be judged.
 - A port that answered from a cache or with a level that meant "no reading" has to change, which is allowed in a 0.y
   version; a port that already waited for its receiver passes unchanged.
-- The bound is a figure per profile in the specification and in the generated headers (`RSSI_REPLY_US`, present once it is
+- The bound is a figure per profile in the specification and in the generated headers (`RSSI_REPLY_US`, present when it is
   stated), so a host's reply timeout is the bound plus its own transit, not a per-firmware constant.
 - A host reading during an `rx_scan` gets the level of the frequency the scan is on at that moment, and `rssi` does not name
   it, so the host cannot attribute the reading to a channel and does not use it as the level of one; a host that needs a
