@@ -20,15 +20,16 @@ release before then is carried to 1.0 and beyond, so a feature that no port has 
 
 ## Decision
 
-- **Nothing is in a release that no port has passed a conformance check for.** A code, a capability, a param or a required
-  behaviour enters the specification together with the check of README §11 that holds a port to it, and a release is cut
-  only when at least one port has passed that check. Only a pass counts: a check that the runner reports as skipped (no
-  reference radio, no external transmitter or watcher, no simulator) has not been passed. A feature that no port
-  implements or that no check covers stays out, or is retired.
+- **Two levels of evidence, named per check: "passed on hardware" and "passed on the simulator by a port's own code".** A
+  check that the bench can run on hardware needs the hardware pass. A check that cannot run on hardware in principle, or
+  not on the bench the release was checked on, may rest on the simulator pass, and the release's conformance list says
+  so for each such check with the reason. A skip is never written as a pass. A feature with no pass of either kind is
+  not in the release. A code, a capability, a param or a required behaviour enters the specification together with the
+  check of README §11 that holds a port to it.
 - **A check passes only when every part its criterion judges was observed and held.** This holds as well when external
   hooks (`--ref-cmd`, `--watch-cmd`) stand in for a reference radio; which parts a hook can observe is stated in README
   §11. A hook that failed, timed out or gave an unusable report did not observe its part: the check is reported as
-  skipped, which is not a pass. A part that nothing on the bench could observe was not judged, and the result line
+  skipped. A part that nothing on the bench could observe was not judged, and the result line
   names it; a part that was not judged has not been passed.
 - **A release states every figure it refers to.** A figure that is not measured yet is a placeholder (the
   `-rssi-reply-us` of a profile can be `pending`). `tools/check_spec.py` accepts the placeholder, and `tools/release.py`
@@ -36,10 +37,16 @@ release before then is carried to 1.0 and beyond, so a feature that no port has 
 
 ## Consequences
 
-- A new feature costs its check and a port that passes it before it is released; in a development version it can be in
-  `main` without being released.
+- A new feature costs its check; in a development version it can be in `main` without being released.
 - The first release after a placeholder is added is the one that carries the measured figure.
-- A check that no available setup can run is a gap in the evidence, not a pass; the runner's external-transmitter hook
+- A check that no available setup can run is a gap in the evidence; the runner's external-transmitter hook
   (`--ref-cmd`, README §11) exists so that a check such as F10 can run on a board without a reference radio of its own band.
 - The rule is a statement of what a release contains; no tool can decide that a port has passed a check, so a release
-  review verifies it.
+  review verifies it and writes the release's conformance list.
+- The conformance list is `release/CONFORMANCE.md`, one table per port: the port's public name, the exact version or
+  commit and the date of the runs, and for each check of README §11 its level (`hardware`, `simulator` with the reason,
+  or `not passed` with the reason). `make release-check` refuses a missing file, a check without a row and a level
+  without its reason; it does not judge whether the pass is true.
+- The list is committed with the release but is not one of the checksummed release files, so correcting it after
+  a tag does not change the files that hosts and firmware pin; the pinned files carry the specification, and the list is
+  the review's statement about it.

@@ -4,7 +4,7 @@
 #   make check          everything that checks the repository (the Kaitai compile, the spec checker, the
 #                       Python tests, the wire guard, yamllint)
 #   make release        build dist/ (the C++ headers zip, the wheel, SHA256SUMS), byte-reproducibly
-#   make release-check  dist/ equals the committed release/SHA256SUMS
+#   make release-check  dist/ equals the committed release/SHA256SUMS, and release/CONFORMANCE.md is complete
 #   make site           render the specification and the ADRs to build/site/
 #
 # The pinned tools (Kaitai compiler, Python venv) are installed under build/tools/ by tools/spec-tools.sh.
@@ -65,9 +65,10 @@ release:
 	@$(PY) tools/release.py dist
 
 # The sums of a release are committed in release/SHA256SUMS before the tag; a release that differs is a
-# different release.
+# different release. The conformance list (release/CONFORMANCE.md) is outside the sums; only its shape is checked.
 release-check: release
 	@diff -u release/SHA256SUMS dist/SHA256SUMS && echo "release-check: dist/ matches release/SHA256SUMS"
+	@$(PY) tools/conformance_list.py release/CONFORMANCE.md
 
 site:
 	@$(TOOLS) setup

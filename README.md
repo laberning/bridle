@@ -39,6 +39,7 @@ offers works with a host that needs those profiles, whichever chip it runs on.
 | [`tools/check_spec.py`](https://github.com/laberning/bridle/blob/main/tools/check_spec.py) | Proves `.ksy`, vectors, scenarios, schemas, reference codec and the tables on this page agree, and enforces the single-source rule below |
 | [`docs/adr/`](https://github.com/laberning/bridle/tree/main/docs/adr) | The decisions behind the protocol and this repository, also on the site |
 | [`release/SHA256SUMS`](https://github.com/laberning/bridle/blob/main/release/SHA256SUMS) | The sums of the release files (§10.5) |
+| [`release/CONFORMANCE.md`](https://github.com/laberning/bridle/blob/main/release/CONFORMANCE.md) | The release's conformance list (§10.5): per port, the level of every check; `make release-check` verifies its shape |
 | [`python/tests/`](https://github.com/laberning/bridle/tree/main/python/tests), [`tools/tests/`](https://github.com/laberning/bridle/tree/main/tools/tests) | Tests (`make check`): every guard of `check_spec.py` fails on the edit it exists to catch, the C++ headers compile, the session linter passes every scenario and reports each fixture in `python/tests/sessions/` (one trace per rule), and the conformance runner passes a scripted stand-in and reports each bug injected into it |
 | [`tools/requirements-dev.txt`](https://github.com/laberning/bridle/blob/main/tools/requirements-dev.txt) | Python dependencies of the checks and the release build. `check_spec.py` also needs the Kaitai Struct compiler 0.11 (the Java release, so Java 8 or later) on `PATH`, or a parser generated with it passed as `--ksy-python`. |
 
@@ -1011,11 +1012,11 @@ release version of `pyproject.toml`. A tag never moves.
   `meta` (`-migration: none` with a `-migration-reason`) that no step is possible and why;
   `tools/check_spec.py` fails otherwise.
 
-**What a release contains.** Nothing is in a release that no port has passed a conformance check for. A code, a
-capability, a param or a required behaviour enters the specification together with the check of §11 that holds a port to
-it, and a release is cut only when at least one port has passed that check. Only a pass counts: a check that the runner
-reports as skipped, for lack of a reference radio, an external transmitter or a simulator, has not been passed. A feature that no port implements, or that no
-check covers, is not released: it stays out, or is retired (§10.1). A release also states every figure it refers to:
+**What a release contains.** Nothing is in a release that no port has passed a conformance check for: on hardware, or,
+where the check cannot run on hardware in principle or not on the bench the release was checked on, on the simulator by
+the port's own code. The release's conformance list (`release/CONFORMANCE.md`) names the level of each check and the
+reason for every simulator pass and every check not passed; a skipped check is never a pass (ADR 0012 states the rule). A feature with no pass of
+either kind is not released: it stays out, or is retired (§10.1). A release also states every figure it refers to:
 `tools/release.py` refuses to build one while a profile's `get_rssi` reply bound (§4) is not stated.
 
 A release attaches three files, built byte-reproducibly from the tagged commit:
@@ -1026,6 +1027,8 @@ A release attaches three files, built byte-reproducibly from the tagged commit:
 - `bridle_protocol-<version>-py3-none-any.whl`: the Python package with the reference codec, the session
   tools and the conformance runner (commands `bridle`, `bridle-session`, `bridle-conformance`);
 - `SHA256SUMS`: the sums of both, which the tagged commit also holds in `release/SHA256SUMS`.
+
+The conformance list is committed beside the sums but is not one of the three files: a correction to it changes no checksum.
 
 ## 11. Conformance
 
@@ -1062,7 +1065,7 @@ carrier is a `gfsk_raw` preamble (no sync word) at the bit rate and deviation of
 radio under test reports it as a preamble. The operator sets its level so that the co-processor hears it at least 12 and at most 32 dB above the
 check's threshold (C20 uses the threshold of vector `tx_cca`, F10 the 868 MHz threshold of F8). Alone, `--ref-cmd` runs
 C20 on an 802.15.4 radio and F10 on a `gfsk_raw` radio and skips every check that needs frames on the air (F8 runs
-with `--watch-cmd`, below). Together with `--ref-port` it supplies the carrier that the reference radio cannot send (`gfsk_raw`, F10). F8 also needs to watch the
+with `--watch-cmd`, below). Together with `--ref-port` it supplies the carrier that the reference radio cannot send (`gfsk_raw`: F10, and F8 with `--watch-cmd`). F8 also needs to watch the
 air for what the co-processor sends: without a reference radio that receives `gfsk_raw` and without a watcher
 (`--watch-cmd`, below) it is never passed: it is reported as skipped, or as failed when the co-processor does not
 refuse the send into the carrier. The runner stops the carrier after every check, also one that ended early.

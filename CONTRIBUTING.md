@@ -39,10 +39,33 @@ In this order, because a tag whose release job fails is used up (a tag never mov
    `-migration-reason`) that none is possible; `make check` fails otherwise. A linter rule added in the version
    carries its `Since` in `python/bridle/session.py`.
 2. `make release`, then copy `dist/SHA256SUMS` to `release/SHA256SUMS`.
-3. Commit.
-4. `make check` and `make release-check`.
+3. Write `release/CONFORMANCE.md` from the conformance runs of the ports the release rests on (format below). It is
+   not one of the checksummed files, so a later correction to it needs no new sums. Commit.
+4. `make check` and `make release-check`. The release check also verifies the shape of the conformance list and
+   refuses without the file and prints every `not passed` row (`<port>: <check>: <reason>`) for the review to weigh; it
+   cannot judge whether a pass is true, so the review of the release does that.
 5. Tag the commit `bridle-v<release version>` (annotated).
 6. Push the commit and the tag. The release job checks that the tag equals the release version, runs the checks,
    rebuilds the files, fails unless they match `release/SHA256SUMS`, and attaches them to the GitHub release.
+
+The conformance list has one section per port, named by its public name:
+
+```markdown
+## <port name>
+
+Version: <exact version or commit the runs used>
+Date: <YYYY-MM-DD of the runs>
+Setup: <optional: the reference radio and hooks, e.g. "reference radio: a second co-processor of the same port",
+"external transmitter (--ref-cmd)", "external watcher (--watch-cmd)">
+
+| Check | Level | Reason |
+|---|---|---|
+| C1 | hardware | |
+| F10 | simulator | <why it cannot run on hardware, or not on the bench of the release> |
+| F8 | not passed | <why> |
+```
+
+Every check of `conformance.yaml` has one row per port. The level is `hardware`, `simulator` or `not passed`; the last
+two need a reason (ADR 0012). The file names nothing about the bench beyond the setup line.
 
 The site is published from `main` by its own workflow once the repository is public and Pages is on.

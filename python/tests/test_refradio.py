@@ -510,5 +510,17 @@ class Link(unittest.TestCase):
         self.assertEqual(conformance.PumpedLink(Inner(), None).port_losses, 3)  # a reset scenario is skipped, not failed
 
 
+class GfskChecks(unittest.TestCase):
+    """The reference radio is 802.15.4 only: a `gfsk_raw` check that needs it to send or to receive `gfsk_raw` skips
+    for that reason, before anything goes to either radio."""
+
+    def test_a_check_that_needs_gfsk_raw_from_or_to_the_reference_radio_skips_with_the_reason(self):
+        _, _, bench = _bench()
+        for check, what in ((conformance.check_f2, "receives"), (conformance.check_f4, "sends")):
+            with self.subTest(check.__name__), \
+                    self.assertRaisesRegex(conformance.AirLimit, f"no reference radio that {what} gfsk_raw"):
+                check(bench)
+
+
 if __name__ == "__main__":
     unittest.main()

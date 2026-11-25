@@ -106,6 +106,10 @@ class CarrierHookCommand(unittest.TestCase):
             driver.send(2_440_000_000, b"")
         with self.assertRaises(conformance.Skip):
             driver.gfsk_transmissions()
+        for check, what in ((conformance.check_f2, "receives"), (conformance.check_f4, "sends")):
+            with self.subTest(check.__name__), \
+                    self.assertRaisesRegex(conformance.AirLimit, f"no reference radio that {what} gfsk_raw"):
+                check(conformance.Bench(None, driver, hook=hook))
 
 
 class CarrierLeftOn(unittest.TestCase):
@@ -143,6 +147,8 @@ class CarrierLeftOn(unittest.TestCase):
 
 class NoGfskAir(air.SimAirDriver):
     """A simulator whose reference radio cannot send `gfsk_raw`, as a real 802.15.4 reference board."""
+
+    sends_gfsk = False
 
     def send_gfsk(self, *args, **kwargs):
         raise conformance.AirLimit("this reference radio has an 802.15.4 radio")
@@ -246,6 +252,8 @@ class ForcedCaseWithoutAReception(unittest.TestCase):
 
 class NoGfskReceiver(NoGfskAir):
     """A reference radio that neither sends nor receives `gfsk_raw`, as a real 802.15.4 reference board."""
+
+    hears_gfsk = False
 
     def gfsk_transmissions(self, since_us=0.0):
         raise conformance.AirLimit("this reference radio has an 802.15.4 radio")
@@ -379,6 +387,44 @@ class ExternalWatcherRunsF8(unittest.TestCase):
         self.assertEqual(result.status, "PASS", str(result))
         self.assertEqual(process.calls, [])
         self.assertNotIn("the watcher saw", result.detail)
+
+
+class Ieee154OnlyReference(NoGfskReceiver):
+    """The bench of `--ref-port` with an 802.15.4-only reference radio: it cannot tie its clock to the port on a
+    `gfsk_raw` frequency, and refuses the frame it would try with `param_range`."""
+
+    def sync(self, peer, radio, freq_hz):
+        raise conformance.AirLimit("the reference radio refused a tx: param_range 0")
+
+
+class Ieee154ReferenceWithExternalHooks(unittest.TestCase):
+    """`--ref-port` (802.15.4 only) together with `--ref-cmd` and `--watch-cmd`: a `gfsk_raw` frame goes only to a
+    reference radio that has `gfsk_raw`; the checks that can use the external hooks do, the others skip for the true
+    reason."""
+
+    @classmethod
+    def setUpClass(cls):
+        session = air.SimSession(STUB)
+        try:
+            driver = Ieee154OnlyReference(session)
+            hook = SimHook(driver)
+            watcher = conformance.WatchHook(["w"], run=SimWatcher(driver), clock=lambda: driver.now_us() / 1e6)
+            cls.results = {r.name: r for r in conformance.run(
+                conformance.Peer(conformance.SimLink(session, 0)), ["F2", "F3", "F4", "F5", "F7", "F8", "F10"], [], 0.0,
+                driver, conformance.Peer(conformance.SimLink(session, 1)), hook=hook, watcher=watcher)}
+        finally:
+            session.close()
+
+    def test_f8_and_f10_run_through_the_external_transmitter_and_watcher(self):
+        for name in ("F8", "F10"):
+            self.assertEqual(self.results[name].status, "PASS", str(self.results[name]))
+
+    def test_the_checks_that_need_the_reference_radio_to_send_or_hear_gfsk_skip_with_the_true_reason(self):
+        for name, what in (("F2", "receives"), ("F3", "receives"), ("F4", "sends"), ("F5", "sends"), ("F7", "sends")):
+            with self.subTest(name):
+                self.assertEqual(self.results[name].status, "SKIP", str(self.results[name]))
+                self.assertIn(f"no reference radio that {what} gfsk_raw", self.results[name].detail)
+                self.assertNotIn("param_range", self.results[name].detail)
 
 
 class WatchHookCommand(unittest.TestCase):

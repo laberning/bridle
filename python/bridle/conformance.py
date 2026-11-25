@@ -18,7 +18,8 @@
     bridle-conformance --port DUT --ref-cmd COMMAND           an external transmitter that holds a carrier: the runner
                                                           calls COMMAND FREQ_HZ start (returns once the carrier is on
                                                           the air) and COMMAND FREQ_HZ stop; with --ref-port it gives the
-                                                          carrier of the checks the reference radio cannot (F10)
+                                                          carrier of the checks the reference radio cannot (F10;
+                                                          F8 with --watch-cmd)
     bridle-conformance --port DUT --ref-cmd COMMAND --watch-cmd COMMAND
                                                           an external watcher of the co-processor's transmissions:
                                                           COMMAND FREQ_HZ start (returns once it listens) and
@@ -571,6 +572,7 @@ class RefRadioAirDriver(air.AirDriver):
     skips the check with the reason.
     """
 
+    sends_gfsk = hears_gfsk = False  # its radio is 802.15.4
     carrier_attempts = 3  # a train of frames has a gap of a few percent: a clear-channel check may land in one
     min_lead_us = 30_000  # a command's round trip plus the reference radio's own 1 ms minimum, with room
     latency_slack_us = 60_000  # the links' latency, both ways (tens of ms under WSL2's usbipd): what a check allows where it
@@ -1197,6 +1199,7 @@ class ExternalAirDriver(air.AirDriver):
     is reported as skipped with the reason, never passed."""
 
     carrier_attempts = 3  # an external transmitter's carrier may have gaps
+    sends_gfsk = hears_gfsk = False  # a carrier is all it gives
     carrier_is_receivable = False  # it may be unmodulated, which no 802.15.4 receiver takes for a frame (README.md §11)
     latency_slack_us = 20_000  # what a serial link adds to a reply time the runner measures
     power_overshoot_db = 10  # the carrier may be this much stronger than the check asks (README.md §11)
@@ -2689,7 +2692,8 @@ def _boot_gfsk(bench: Bench, event_mask: tuple[str, ...] = (), sync_timeout_us: 
     _require(ack is not None and not errors, f"radio {radio.index} refuses the gfsk_raw setup of its vector")
     _set_event_mask(peer, event_mask)
     _start_receiving(peer, radio.index, radio.freq_hz)
-    bench.air.sync(peer, radio.index, radio.freq_hz)
+    if bench.air.sends_gfsk or bench.air.hears_gfsk:
+        bench.air.sync(peer, radio.index, radio.freq_hz)  # a reference radio that has no `gfsk_raw` has no clock to tie here
     return radio
 
 
@@ -2710,15 +2714,23 @@ def _gfsk_carrier(bench: Bench, radio: RadioGfsk, freq_hz: int, duration_us: flo
     `bench.end_carrier()`. Neither: the check is skipped."""
     carrier_bytes = max(int((duration_us + bench.air.latency_slack_us) * radio.bitrate_bps
                             / (air.GFSK_BITS_PER_BYTE * 1e6)) + 1, 1)
-    try:
+    if bench.air.sends_gfsk:
         return _send_gfsk(bench, radio, b"", preamble_bytes=carrier_bytes, sync=b"", freq_hz=freq_hz,
                           level_dbm=level_dbm)[2]
-    except AirLimit:
-        if bench.hook is None:
-            raise AirLimit("a gfsk_raw carrier needs a reference radio that sends gfsk_raw (--sim) or an external "
-                           "transmitter (--ref-cmd)") from None
-        bench.hook.start(freq_hz)
-        return bench.air.now_us() + duration_us + bench.air.latency_slack_us
+    if bench.hook is None:
+        raise AirLimit("a gfsk_raw carrier needs a reference radio that sends gfsk_raw (--sim) or an external "
+                       "transmitter (--ref-cmd)")
+    bench.hook.start(freq_hz)
+    return bench.air.now_us() + duration_us + bench.air.latency_slack_us
+
+
+def _need_gfsk_air(bench: Bench, *, sends: bool = False, hears: bool = False) -> None:
+    """Skip the check, with the true reason, when it needs the reference radio to send `gfsk_raw` frames (`sends`) or
+    to receive them (`hears`) and the bench's has no such radio."""
+    missing = [what for what, needed, has in (("sends", sends, bench.air.sends_gfsk), ("receives", hears, bench.air.hears_gfsk))
+               if needed and not has]
+    if missing:
+        raise AirLimit(f"no reference radio that {' or '.join(missing)} gfsk_raw on this bench")
 
 
 def _gfsk_capture_us(radio: RadioGfsk) -> float:
@@ -2737,6 +2749,7 @@ def _wait_for_frame(bench: Bench, radio: RadioGfsk, last_bit_us: float) -> list[
 def check_f2(bench: Bench) -> str:
     """TX: the reference receiver sees the configured sync word followed by exactly the payload, at the
     configured bit rate (a receiver cannot tell the deviation, which F1's echo covers)."""
+    _need_gfsk_air(bench, hears=True)
     radio = _boot_gfsk(bench)
     payload = bytes.fromhex(bridle.EXAMPLE_GFSK_PAYLOAD)
     since = bench.air.now_us()
@@ -2754,6 +2767,7 @@ def check_f2(bench: Bench) -> str:
 def check_f3(bench: Bench) -> str:
     """Preamble: `tx` with an explicit `preamble_bytes` 8 and 1024 (no param sets a default), and with 0 (the
     profile's standard 8 bytes), is sent with a preamble within ±1 byte of what the radio was asked for."""
+    _need_gfsk_air(bench, hears=True)
     radio = _boot_gfsk(bench)
     standard = profile_entry(GFSK)["-preamble"]["standard_bytes"]
     longest = radio.descriptor["max_preamble_bytes"]
@@ -2775,6 +2789,7 @@ def check_f3(bench: Bench) -> str:
 def check_f4(bench: Bench) -> str:
     """RX: a frame sent by the reference radio arrives as `rx` with exactly `rx_len` bytes after the sync word and
     CRC state `not_checked`, whatever its length: one that is shorter is followed by what else was on the air."""
+    _need_gfsk_air(bench, sends=True)
     radio = _boot_gfsk(bench)
     full = bytes(range(0xA0, 0xA0 + radio.rx_len))
     for what, payload in (("a frame of rx_len bytes", full), ("a shorter frame", full[:12])):
@@ -2793,6 +2808,7 @@ def check_f4(bench: Bench) -> str:
 def check_f5(bench: Bench) -> str:
     """Preamble event and timeout: a preamble with no sync word gives `frame_start(stage preamble)`, then
     `rx_abort(no_sync_after_preamble)` no sooner than `sync_timeout_us` after it, and nothing else."""
+    _need_gfsk_air(bench, sends=True)
     if "frame_start.preamble" not in profile_entry(GFSK)["-events"]:
         raise Skip("the profile reports no preamble")
     radio = _boot_gfsk(bench, ("frame_start", "rx_abort"), F5_SYNC_TIMEOUT_US)
@@ -2815,6 +2831,7 @@ def check_f5(bench: Bench) -> str:
 def check_f7(bench: Bench) -> str:
     """Scan: vector `rx_scan_io868_idle` against a frame with a 1024-byte preamble on each listed frequency in
     turn, at random phase: every frame is received."""
+    _need_gfsk_air(bench, sends=True)
     radio = _boot_gfsk(bench, sync_timeout_us=F7_SYNC_TIMEOUT_US)
     _require(radio.caps.get("rx_scan"), "the radio does not offer cap rx_scan")
     scan = {**_vector("rx_scan_io868_idle"), "radio": radio.index}
@@ -2835,15 +2852,6 @@ def check_f7(bench: Bench) -> str:
             f"{len(freqs)} frequencies, every one received")
 
 
-def _reference_hears_gfsk(bench: Bench) -> bool:
-    """Whether the reference radio, if there is one, receives `gfsk_raw`."""
-    try:
-        bench.air.gfsk_transmissions(bench.air.now_us())
-    except AirLimit:
-        return False
-    return True
-
-
 def check_f8(bench: Bench) -> str:
     """Clear-channel check: as C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference
     radio or the external transmitter. At or above the threshold `error(channel_busy)` with a plausible level and
@@ -2854,7 +2862,9 @@ def check_f8(bench: Bench) -> str:
     count and not decoded): not observed is never a pass."""
     radio = _boot_gfsk(bench)
     _require(radio.caps.get("cca"), "the radio does not offer cap cca")
-    watcher = None if _reference_hears_gfsk(bench) else bench.watcher
+    watcher = None if bench.air.hears_gfsk else bench.watcher
+    if not bench.air.hears_gfsk and watcher is None:
+        raise AirLimit("no reference radio that receives gfsk_raw and no external watcher (--watch-cmd) on this bench")
     carrier_dbm = F8_THRESHOLD_DBM + CCA_MARGIN_DB
     fields = {"cca_threshold_dbm": F8_THRESHOLD_DBM, "payload": bridle.EXAMPLE_GFSK_PAYLOAD}
     if watcher is not None:

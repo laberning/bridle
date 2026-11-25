@@ -135,6 +135,11 @@ class AirDriver:
     # Whether the carrier is made of frames a receiver detects (an SFD, a preamble): a check that needs a reception in
     # progress on the carrier judges it only then. An external transmitter may hold an unmodulated carrier.
     carrier_is_receivable = True
+    # Whether the reference radio sends `gfsk_raw` frames, and whether it receives them. A check that needs a `gfsk_raw`
+    # frame from the reference radio or its reception of the port's transmissions asks here, never by trying: a radio
+    # with an 802.15.4 PHY only refuses a `gfsk_raw` frame by its own error, which says nothing of the bench.
+    sends_gfsk = True
+    hears_gfsk = True
     # The level of a frame a check does not give one: the level the co-processor hears it at, in dBm.
     default_level_dbm = DEFAULT_LEVEL_DBM
     # How many dB the energy of the last carrier exceeds the level asked for: a reference radio's power steps
