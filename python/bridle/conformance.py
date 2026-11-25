@@ -19,6 +19,11 @@
                                                           calls COMMAND FREQ_HZ start (returns once the carrier is on
                                                           the air) and COMMAND FREQ_HZ stop; with --ref-port it gives the
                                                           carrier of the checks the reference radio cannot (F10)
+    bridle-conformance --port DUT --ref-cmd COMMAND --watch-cmd COMMAND
+                                                          an external watcher of the co-processor's transmissions:
+                                                          COMMAND FREQ_HZ start (returns once it listens) and
+                                                          COMMAND FREQ_HZ stop (prints what it saw); it stands in for
+                                                          a reference radio that receives gfsk_raw in F8
 
 Options: --path-loss-db N (with --ref-port: the bench's loss between the two radios, so a level asked
 of the reference radio is the level the co-processor hears; default 40; --frame-level-dbm N: the level
@@ -43,6 +48,7 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
+import json
 import math
 import os
 import random
@@ -1059,6 +1065,96 @@ class CarrierHook:
             self._call(freq_hz, "stop")
 
 
+@dataclass(frozen=True)
+class Sighting:
+    """One transmission on the channel that an external watcher reported (README.md §11)."""
+    t_s: float  # seconds after the watcher's `start` returned, on the watcher's clock
+    level_dbm: float
+
+
+class WatchHook:
+    """A receiver the runner does not know, driven by a command line (`--watch-cmd`): the runner appends the
+    frequency in Hz and `start` or `stop` to it. `start` returns once the watcher listens on that frequency; `stop`
+    returns once it has stopped and prints its report, one JSON object per transmission on the channel, then a last
+    line `{"transmissions": N}` (README.md §11). The runner names no device, script or project and trusts the
+    watcher's times to `TOLERANCE_S` only: it counts the sightings inside the window between the two calls, widened
+    by that, and never places one."""
+
+    TIMEOUT_S = 30.0
+    TOLERANCE_S = 1.0  # how far a watcher's clock may be off; a sighting further outside the window is not counted
+
+    def __init__(self, argv: list[str], run=subprocess.run, clock=time.monotonic):
+        self.argv, self._run, self._clock = argv, run, clock
+        self.active: int | None = None
+        self._began = 0.0
+
+    def _call(self, freq_hz: int, action: str) -> str:
+        try:
+            done = self._run([*self.argv, str(freq_hz), action], capture_output=True, text=True, timeout=self.TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Skip(f"the --watch-cmd could not be run for `{action} {freq_hz}`: {exc}; "
+                       "the transmissions of the co-processor were not observed") from exc
+        if done.returncode:
+            raise Skip(f"the --watch-cmd failed for `{action} {freq_hz}` (exit {done.returncode}): "
+                       f"{(done.stderr or done.stdout).strip()[:80]}; the transmissions of the co-processor were not observed")
+        return done.stdout or ""
+
+    def start(self, freq_hz: int) -> None:
+        """Listen on `freq_hz`; a watcher already listening is stopped first and its report dropped."""
+        self.abandon()
+        self._call(freq_hz, "start")
+        self.active, self._began = freq_hz, self._clock()
+
+    def stop(self) -> list[Sighting]:
+        """Stop listening and return the sightings inside the window since `start`. A report that is missing, malformed
+        or whose count does not match its lines is a watcher that did not observe: Skip, never an empty list."""
+        _require(self.active is not None, "the watcher was not started")
+        freq_hz, self.active = self.active, None
+        window_s = self._clock() - self._began
+        report = self._call(freq_hz, "stop")
+        sightings, announced = self._parse(report)
+        if announced != len(sightings):
+            raise Skip(f"the --watch-cmd report lists {len(sightings)} transmissions and announces {announced}; "
+                       "the transmissions of the co-processor were not observed")
+        return [s for s in sightings if -self.TOLERANCE_S <= s.t_s <= window_s + self.TOLERANCE_S]
+
+    def abandon(self) -> None:
+        """Stop the watcher that is listening, if any, and drop its report."""
+        if self.active is not None:
+            freq_hz, self.active = self.active, None
+            self._call(freq_hz, "stop")
+
+    @staticmethod
+    def _parse(report: str) -> tuple[list[Sighting], int]:
+        """The sightings and the count of the last line. Anything else is a report the runner cannot use."""
+        def unusable(why: str):
+            return Skip(f"the --watch-cmd report is unusable ({why}); the transmissions of the co-processor were not observed")
+
+        def number(value) -> bool:
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+        lines = [line for line in report.splitlines() if line.strip()]
+        if not lines:
+            raise unusable("no report")
+        sightings, announced = [], None
+        for line in lines:
+            if announced is not None:
+                raise unusable("lines after the count")
+            try:
+                item = json.loads(line)
+            except ValueError:
+                raise unusable(f"not JSON: {line[:40]!r}") from None
+            if isinstance(item, dict) and set(item) == {"transmissions"} and type(item["transmissions"]) is int:
+                announced = item["transmissions"]
+            elif isinstance(item, dict) and number(item.get("t_s")) and number(item.get("level_dbm")):
+                sightings.append(Sighting(float(item["t_s"]), float(item["level_dbm"])))
+            else:
+                raise unusable(f"neither a sighting nor the count: {line[:40]!r}")
+        if announced is None:
+            raise unusable("the last line `{\"transmissions\": N}` is missing")
+        return sightings, announced
+
+
 class ExternalAirDriver(air.AirDriver):
     """No reference radio: only a carrier from a `CarrierHook` (`--ref-cmd`). Everything that needs frames on the air
     is reported as skipped with the reason, never passed."""
@@ -1511,6 +1607,7 @@ class Bench:
     peer2: Peer | None = None
     release_build: bool = False
     hook: CarrierHook | None = None  # an external transmitter that holds a carrier (`--ref-cmd`)
+    watcher: WatchHook | None = None  # an external receiver of the co-processor's transmissions (`--watch-cmd`)
 
     def end_carrier(self) -> None:
         """Stop the carrier of the external transmitter, if one is on."""
@@ -2593,15 +2690,30 @@ def check_f7(bench: Bench) -> str:
             f"{len(freqs)} frequencies, every one received")
 
 
+def _reference_hears_gfsk(bench: Bench) -> bool:
+    """Whether the reference radio, if there is one, receives `gfsk_raw`."""
+    try:
+        bench.air.gfsk_transmissions(bench.air.now_us())
+    except AirLimit:
+        return False
+    return True
+
+
 def check_f8(bench: Bench) -> str:
     """Clear-channel check: as C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference
-    radio. At or above the threshold `error(channel_busy)` with a plausible level and nothing on the air; on a
-    quiet channel the frame is sent. The start latency is recorded, not judged (README.md §5 and its scenario
-    `gfsk_cca_busy_and_clear` bound it for a simulator; a chip's own value is a measurement)."""
+    radio or the external transmitter. At or above the threshold `error(channel_busy)` with a plausible level and
+    nothing on the air; on a quiet channel the frame is sent. The start latency is recorded, not judged (README.md §5
+    and its scenario `gfsk_cca_busy_and_clear` bound it for a simulator; a chip's own value is a measurement). A
+    reference radio that receives `gfsk_raw` watches the air; without one, the external watcher (`--watch-cmd`)
+    does, and judges the counts of README.md §11 (no transmission while busy, exactly one on the quiet channel, by
+    count and not decoded): not observed is never a pass."""
     radio = _boot_gfsk(bench)
     _require(radio.caps.get("cca"), "the radio does not offer cap cca")
+    watcher = None if _reference_hears_gfsk(bench) else bench.watcher
     carrier_dbm = F8_THRESHOLD_DBM + CCA_MARGIN_DB
     fields = {"cca_threshold_dbm": F8_THRESHOLD_DBM, "payload": bridle.EXAMPLE_GFSK_PAYLOAD}
+    if watcher is not None:
+        watcher.start(radio.freq_hz)  # listening before the carrier, so a frame the port sends into it is seen
     case = _busy_case(
         bench, "carrier on freq_hz", lambda: _gfsk_carrier(bench, radio, radio.freq_hz, SETTLE_US, carrier_dbm),
         lambda: bench.peer.request("tx", {"radio": radio.index, "freq_hz": radio.freq_hz, "then_rx": False, **fields},
@@ -2614,13 +2726,30 @@ def check_f8(bench: Bench) -> str:
     bench.air.sleep_us(case.carrier_end - bench.air.now_us())
     bench.end_carrier()
     bench.settle()
-    case.attempts.require(not bench.air.gfsk_transmissions(case.since), "the co-processor transmitted on a busy channel")
-    _, sent_at = _transmit(bench, radio, freq_hz=radio.freq_hz, then_rx=False, **fields)
-    frames = bench.air.gfsk_transmissions(sent_at)
-    _require(len(frames) == 1, f"on a quiet channel {len(frames)} frames went out, expected 1")
-    latency = frames[0].start_us - sent_at
-    return (f"busy at {carrier_dbm} dBm refused ({level} dBm reported), quiet channel sent after {latency:.0f} µs; "
-            f"{case.attempts.clause()}")
+    if watcher is None:
+        case.attempts.require(not bench.air.gfsk_transmissions(case.since), "the co-processor transmitted on a busy channel")
+        _, sent_at = _transmit(bench, radio, freq_hz=radio.freq_hz, then_rx=False, **fields)
+        frames = bench.air.gfsk_transmissions(sent_at)
+        _require(len(frames) == 1, f"on a quiet channel {len(frames)} frames went out, expected 1")
+        latency = frames[0].start_us - sent_at
+        return (f"busy at {carrier_dbm} dBm refused ({level} dBm reported), quiet channel sent after {latency:.0f} µs; "
+                f"{case.attempts.clause()}")
+    # The retries of the busy case are transmissions the runner knows of (a `tx_done` each): the watcher may have seen
+    # those and nothing more.
+    seen = watcher.stop()
+    explained = len(case.attempts.failed)
+    case.attempts.require(len(seen) <= explained,
+                          f"the co-processor transmitted on a busy channel: the watcher saw {len(seen)} transmissions, "
+                          f"{explained} of them explained by retries")
+    watcher.start(radio.freq_hz)
+    _transmit(bench, radio, freq_hz=radio.freq_hz, then_rx=False, **fields)
+    bench.settle()
+    seen = watcher.stop()
+    _require(len(seen) == 1,
+             f"on a quiet channel the port reported tx_done and the watcher saw {len(seen)} transmissions, expected 1")
+    return (f"busy at {carrier_dbm} dBm refused ({level} dBm reported), the watcher saw no transmission of the port while "
+            f"it was busy; quiet channel sent, the watcher saw 1 (at {seen[0].level_dbm:g} dBm); "
+            f"the start latency on the air is not measured; {case.attempts.clause()}")
 
 
 def check_f9(bench: Bench) -> str:
@@ -3014,13 +3143,14 @@ def _from_scenarios(check: str, scenario_results: list[Result]) -> Result:
 
 def run(peer: Peer | None, checks: list[str] | None = None, scenarios: list[str] | None = None,
         slack_s: float = DEFAULT_SLACK_MS / 1000, air_driver: air.AirDriver | None = None,
-        peer2: Peer | None = None, release_build: bool = False, hook: CarrierHook | None = None) -> list[Result]:
+        peer2: Peer | None = None, release_build: bool = False, hook: CarrierHook | None = None,
+        watcher: WatchHook | None = None) -> list[Result]:
     """Every selected check and scenario, in the order they ran: the scenarios first, then the checks in the table's
     order, those whose criterion is the scenarios (SCENARIO_CHECKS) at their place, summing up the scenario lines above.
     `peer` None runs only what needs no co-processor, and `air_driver` None only what needs no air."""
     offer = _offer(peer) if peer is not None else Offer()
     scenario_results = _scenario_results(peer, air_driver, offer, scenarios, slack_s)
-    bench = Bench(peer, air_driver, peer2, release_build, hook) if peer is not None and air_driver is not None else None
+    bench = Bench(peer, air_driver, peer2, release_build, hook, watcher) if peer is not None and air_driver is not None else None
     results = []  # the checks, after the scenarios that ran first
     for check in listed_checks():
         if checks is not None and check not in checks:
@@ -3033,10 +3163,13 @@ def run(peer: Peer | None, checks: list[str] | None = None, scenarios: list[str]
             results.append(_run(check, LINK_CHECKS[check], peer))
         elif check in AIR_CHECKS and bench is not None:
             result = _run(check, AIR_CHECKS[check], bench)
-            if bench.hook is not None:
-                # A check that ended early may have left the external carrier on; it must not reach the next check.
+            # A check that ended early may have left the external carrier on or the watcher listening; neither may reach
+            # the next check.
+            for ended in (bench.hook.stop if bench.hook is not None else None,
+                          bench.watcher.abandon if bench.watcher is not None else None):
                 try:
-                    bench.hook.stop()
+                    if ended is not None:
+                        ended()
                 except Skip as exc:
                     result = Result(check, result.status, f"{result.detail}; {exc}")
             results.append(result)
@@ -3099,6 +3232,11 @@ def main(argv: list[str]) -> int:
                         help="an external transmitter that holds a carrier, with --port (alone, or besides --ref-port, "
                              "which then keeps the 802.15.4 frames): the runner calls COMMAND FREQ_HZ start, which "
                              "returns once the carrier is on the air, and COMMAND FREQ_HZ stop; README.md section 11")
+    parser.add_argument("--watch-cmd", type=shlex.split, metavar="COMMAND",
+                        help="an external watcher of the co-processor's transmissions, with --port: the runner calls "
+                             "COMMAND FREQ_HZ start, which returns once it listens, and COMMAND FREQ_HZ stop, which "
+                             "prints one JSON object per transmission it saw and a last line with their count; it "
+                             "stands in for a reference radio that receives gfsk_raw in check F8; README.md section 11")
     parser.add_argument("--checks", type=lambda s: s.split(","))
     parser.add_argument("--scenarios", type=lambda s: s.split(","))
     parser.add_argument("--slack-ms", type=float, default=None,
@@ -3107,9 +3245,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--release-build", action="store_true")
     args = parser.parse_args(argv[1:])
     BOOT_TIMEOUT_S = args.boot_timeout_s  # the checks read it when they run
-    if (args.ref_port or args.port2 or args.ref_cmd) and not args.port:
-        parser.error("--ref-port, --port2 and --ref-cmd go with --port")
+    if (args.ref_port or args.port2 or args.ref_cmd or args.watch_cmd) and not args.port:
+        parser.error("--ref-port, --port2, --ref-cmd and --watch-cmd go with --port")
     hook = CarrierHook(args.ref_cmd) if args.ref_cmd else None
+    watcher = WatchHook(args.watch_cmd) if args.watch_cmd else None
 
     session_ = air_driver = peer2 = ref_link = None
     if args.sim_argv:
@@ -3138,11 +3277,12 @@ def main(argv: list[str]) -> int:
     slack_ms = args.slack_ms if args.slack_ms is not None else (0.0 if args.sim_argv else DEFAULT_SLACK_MS)
     try:
         results = run(Peer(link) if link else None, args.checks, args.scenarios, slack_ms / 1000, air_driver,
-                      peer2, args.release_build, hook)
+                      peer2, args.release_build, hook, watcher)
     finally:
-        if hook is not None:
+        for ended in (hook.stop if hook is not None else None, watcher.abandon if watcher is not None else None):
             try:
-                hook.stop()
+                if ended is not None:
+                    ended()
             except Skip as exc:  # the results stand; the operator has a carrier to switch off
                 print(f"bridle-conformance: {exc}", file=sys.stderr)
         if session_:

@@ -23,8 +23,13 @@ release before then is carried to 1.0 and beyond, so a feature that no port has 
 - **Nothing is in a release that no port has passed a conformance check for.** A code, a capability, a param or a required
   behaviour enters the specification together with the check of README §11 that holds a port to it, and a release is cut
   only when at least one port has passed that check. Only a pass counts: a check that the runner reports as skipped (no
-  reference radio, no external transmitter, no simulator) has not been passed. A feature that no port implements or that no check covers stays out,
-  or is retired.
+  reference radio, no external transmitter or watcher, no simulator) has not been passed. A feature that no port
+  implements or that no check covers stays out, or is retired.
+- **A check passes only when every part its criterion judges was observed and held.** This holds as well when external
+  hooks (`--ref-cmd`, `--watch-cmd`) stand in for a reference radio; which parts a hook can observe is stated in README
+  §11. A hook that failed, timed out or gave an unusable report did not observe its part: the check is reported as
+  skipped, which is not a pass. A part that nothing on the bench could observe was not judged, and the result line
+  names it; a part that was not judged has not been passed.
 - **A release states every figure it refers to.** A figure that is not measured yet is a placeholder (today, the
   `-rssi-reply-us` of a profile is `pending`). `tools/check_spec.py` accepts the placeholder, and `tools/release.py`
   refuses to build a release while one is open, so a release cannot go out with an empty figure.

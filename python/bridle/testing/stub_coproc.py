@@ -65,6 +65,8 @@ The lockstep form has one bug per air-side check:
 - `gfsk-slow-turnaround` (F9): the receiver is ready 4 ms after a main frame, not 0.5
 - `gfsk-scan-hops-in-preamble` (F7): the scan hops on while a preamble is arriving
 - `gfsk-cca-ignored` (F8): the clear-channel check never finds the channel busy
+- `gfsk-sends-twice` (F8): a `gfsk_raw` frame goes out twice, the second copy 400 µs after the first one's end, and the `tx` gets one `tx_done`
+- `gfsk-sends-nothing` (F8): a `gfsk_raw` `tx` is answered `tx_done` and nothing goes on the air
 - `min-psdu-ignored` (scenarios `short_frames_below_rx_min_psdu_are_dropped`, `short_frame_with_bad_fcs_is_dropped`, C19): `rx_min_psdu` is accepted but every frame is reported
 - `min-psdu-inclusive` (the same): a frame whose length equals `rx_min_psdu` is dropped too
 - `short-no-hold` (the same): a dropped frame does not restart the scan hold
@@ -667,8 +669,15 @@ class GfskUnit:
                  "sync": start + bytes_us(pre + len(sync), rate),
                  "end": start + bytes_us(pre + len(sync) + len(payload), rate), "level": self.power - 40,
                  "bitrate": rate, "preamble": pre, "sync_word": bytes(sync), "payload": payload, "device": True}
-        self.s.device_frames.append(frame)
-        self.s.add_frame(frame)
+        if self.s.bug != "gfsk-sends-nothing":
+            self.s.device_frames.append(frame)
+            self.s.add_frame(frame)
+        if self.s.bug == "gfsk-sends-twice":
+            again = {**frame, "start": frame["end"] + 400}
+            again["sync"] = again["start"] + (frame["sync"] - frame["start"])
+            again["end"] = again["start"] + (frame["end"] - frame["start"])
+            self.s.device_frames.append(again)
+            self.s.add_frame(again)
         token, epoch, end = self.token, self.s.epoch, frame["end"]
 
         def done():
@@ -1440,7 +1449,7 @@ if __name__ == "__main__":
             "sfd-ignored", "crc-always-ok", "tx-bad-fcs", "strobe-drift", "slow-turnaround", "retune-cuts-frame",
             "late-rx", "overflow-silent", "scan-no-hold", "both-links", "cca-ignored", "cca-miss-once", "logs-first",
             "param-during-tx", "late-strobe-accepted", "gfsk-sync-wrong", "gfsk-short-preamble", "gfsk-rx-len",
-            "gfsk-no-timeout", "gfsk-retune-cuts-frame", "gfsk-scan-hops-in-preamble", "gfsk-cca-ignored",
+            "gfsk-no-timeout", "gfsk-retune-cuts-frame", "gfsk-scan-hops-in-preamble", "gfsk-cca-ignored", "gfsk-sends-twice", "gfsk-sends-nothing",
             "both-radios-active", "ack-after-retune", "gfsk-slow-turnaround", "refused-scan-idles", "no-ack-for-idle",
             "set-params-partial",
             "retune-keeps-first", "cancel-ignored", "tx-defers-ack", "tx-drops-commands", "slow-listen",

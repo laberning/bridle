@@ -1058,11 +1058,45 @@ for the same frequency; a command that fails (a non-zero exit, or no answer with
 skipped. The runner names no board, script or program: anything that can put an unmodulated or preamble-only carrier on a
 frequency does. The operator sets its level so that the co-processor hears it at least 12 and at most 32 dB above the
 check's threshold (C20 uses the threshold of vector `tx_cca`, F10 the 868 MHz threshold of F8). Alone, `--ref-cmd` runs
-C20 on an 802.15.4 radio and F10 on a `gfsk_raw` radio and skips every check that needs frames on the air. Together with
-`--ref-port` it supplies the carrier that the reference radio cannot send (`gfsk_raw`, F10). F8 also needs to watch the
-air for what the co-processor sends, so without a reference radio that does it is never passed: it is reported as
-skipped, or as failed when the co-processor does not refuse the send into the carrier. The runner stops the carrier after
-every check, also one that ended early.
+C20 on an 802.15.4 radio and F10 on a `gfsk_raw` radio and skips every check that needs frames on the air (F8 runs
+with `--watch-cmd`, below). Together with `--ref-port` it supplies the carrier that the reference radio cannot send (`gfsk_raw`, F10). F8 also needs to watch the
+air for what the co-processor sends: without a reference radio that receives `gfsk_raw` and without a watcher
+(`--watch-cmd`, below) it is never passed: it is reported as skipped, or as failed when the co-processor does not
+refuse the send into the carrier. The runner stops the carrier after every check, also one that ended early.
+
+With `--watch-cmd COMMAND` (with `--port`) an **external watcher** takes the place of a reference radio that receives
+`gfsk_raw`, for what F8 needs to see on the air: the runner calls `COMMAND FREQ_HZ start` and `COMMAND FREQ_HZ stop`,
+`FREQ_HZ` being the frequency in Hz. Any receiver that can tell a `gfsk_raw` frame (a preamble followed by a sync word)
+from a preamble-only carrier does: another radio chip, a software-defined radio. The operator sets it up for the bit rate
+and sync word of vector `set_params_io868`, which F8 gives the co-processor. The runner names no device, script or
+program.
+
+- `start` returns once the watcher listens on the frequency; the watcher keeps listening until the `stop` for the same
+  frequency. It reports every transmission that it received on that frequency from the moment `start` returned: a
+  frame with a sync word. It does not report the carrier of `--ref-cmd`, which has none.
+- `stop` returns once the watcher has stopped listening and has printed its report on standard output: one JSON object
+  per transmission, `{"t_s": 0.42, "level_dbm": -61.5}`, and as the last line `{"transmissions": N}` with the number of
+  objects before it (a report that is cut short is thereby never mistaken for one that saw nothing). `level_dbm` is the
+  level at the watcher in dBm, an uncalibrated figure the runner records and does not judge. `t_s` is the time of the
+  transmission's start in seconds after `start` returned, on the watcher's own clock, so the watcher and the runner need
+  no common clock. The runner trusts it to one second: it counts the transmissions whose `t_s` lies between one second
+  before `start` returned and one second after the runner called `stop`, and judges counts only, never a position in
+  time. Lines other than these (blank lines aside) make the report unusable.
+- A watcher that cannot be run, exits non-zero, does not answer within 30 s, or prints an unusable report did not
+  observe: the check is reported as skipped with that reason, never as passed and never as failed for a port that
+  may have behaved. A report that is well formed and lists nothing is a watcher that saw nothing: where the check
+  expects a transmission, the check fails.
+- A watcher reports every transmission on the channel in the window as a separate event, and resolves two transmissions
+  as two when the silence between the end of one and the start of the next is 300 µs or more. The figure is a
+  requirement on the watcher, not a bound on ports: the specification sets no least gap between two transmissions, so
+  a port whose second transmission follows its first more closely may be counted once. A watcher that cannot resolve
+  300 µs is not a conforming watcher.
+- A watcher gives F8 the two counts its criterion judges (table below) and nothing about a frame's content. A foreign
+  transmission in the window fails the run on either half, so the operator keeps the frequency clear, and such a run is
+  repeated, not excused. What needs a reference radio that receives `gfsk_raw`: the start latency on the air (the
+  radio's clock), and anything about a frame's content, sync word, bit rate or preamble; with the watcher the result
+  line says the start latency is not measured.
+- With a reference radio that receives `gfsk_raw` the watcher is not called.
 
 With `--ref-port REF` a second co-processor, a board running any Bridle firmware with an 802.15.4
 radio that offers `strobe` and `scheduled_tx`, is the reference radio: `--port DUT --ref-port REF`
@@ -1165,7 +1199,7 @@ build.
 | F5 | Preamble event and timeout (every `gfsk_raw` radio) | A preamble with no sync word gives `frame_start(stage preamble)` and then `rx_abort(no_sync_after_preamble)` no sooner than `sync_timeout_us` after it, and no other event |
 | F6 | Retune guard and start latency | `rx_on` to another frequency while a preamble is being received is acked at once and applied when the frame ends or aborts; a frame that starts just after the profile's `rx_on` start latency is received |
 | F7 | Scan | Vector `rx_scan_io868_idle`: a frame with a 1024-byte preamble on each listed frequency in turn is received every time |
-| F8 | Clear-channel check (only with radio cap `cca`) | As C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio. The runner reports the start latency and does not judge it: a chip's own figure is a measurement, and scenario `gfsk_cca_busy_and_clear` is where a simulator is held to the bound of §5 |
+| F8 | Clear-channel check (only with radio cap `cca`) | As C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio or, when it cannot send `gfsk_raw`, the external transmitter (`--ref-cmd`, §11). With the reference radio the runner reports the start latency and does not judge it: a chip's own figure is a measurement, and scenario `gfsk_cca_busy_and_clear` is where a simulator is held to the bound of §5. The air is watched by the reference radio when it receives `gfsk_raw`, otherwise by the external watcher (`--watch-cmd`, §11), which judges two counts: no transmission of the port while the carrier is on (apart from the retried attempts that a `tx_done` accounts for), and exactly one transmission in the window on the quiet channel when the port replied `tx_done`, by count and not decoded, so none and two or more fail; a watcher that did not observe (it failed, timed out or gave an unusable report) skips the check, and one that saw nothing where a frame was expected fails it. With the watcher the result line says that the start latency is not measured. With neither the check is skipped |
 | F9 | Turnaround (needs a lockstep simulator) | With `then_rx`, a reply that starts the profile's turnaround bound (§4 table) after the main frame's end as `tx_done` reports it is received; the reply is placed from the observed `tx_done`, so a prompt radio is held to the bound |
 | F10 | Signal reading | As C20, with the same rule for its readings, and with a `gfsk_raw` carrier (a preamble with no sync word) of at least 10 dB above the 868 MHz threshold of F8, on the command channel, and the retune to the third channel of vector `rx_scan_io868_idle`. The reply is judged against the `gfsk_raw` bound of the §4 table. The carrier comes from the reference radio when it sends `gfsk_raw`, otherwise from the external transmitter (`--ref-cmd`, §11); with neither the check is skipped. Scenario `gfsk_get_rssi_during_the_shortest_scan_dwell`: the same with a carrier on both frequencies from before the command, which every fresh reading sees however long the radio takes for it; a radio whose reading outlasts the dwell extends it once. Scenarios `gfsk_get_rssi_behind_a_waiting_retune_is_busy` and `gfsk_get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(busy)` at once, and a reading follows once the frame is over |
 <!-- /generated -->

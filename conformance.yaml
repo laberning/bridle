@@ -142,7 +142,7 @@ checks:
   - id: F8
     group: gfsk_raw
     name: Clear-channel check (only with radio cap `cca`)
-    criterion: 'As C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio. The runner reports the start latency and does not judge it: a chip''s own figure is a measurement, and scenario `gfsk_cca_busy_and_clear` is where a simulator is held to the bound of §5'
+    criterion: 'As C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio or, when it cannot send `gfsk_raw`, the external transmitter (`--ref-cmd`, §11). With the reference radio the runner reports the start latency and does not judge it: a chip''s own figure is a measurement, and scenario `gfsk_cca_busy_and_clear` is where a simulator is held to the bound of §5. The air is watched by the reference radio when it receives `gfsk_raw`, otherwise by the external watcher (`--watch-cmd`, §11), which judges two counts: no transmission of the port while the carrier is on (apart from the retried attempts that a `tx_done` accounts for), and exactly one transmission in the window on the quiet channel when the port replied `tx_done`, by count and not decoded, so none and two or more fail; a watcher that did not observe (it failed, timed out or gave an unusable report) skips the check, and one that saw nothing where a frame was expected fails it. With the watcher the result line says that the start latency is not measured. With neither the check is skipped'
     independent_confirmation: false
   - id: F9
     group: gfsk_raw

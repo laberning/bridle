@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -53,8 +55,8 @@ def _sim(*bug: str, checks=None, scenarios=None, attempts: int = 1) -> dict[str,
 class FakeProcess:
     """What `subprocess.run` returns."""
 
-    def __init__(self, returncode: int = 0, stderr: str = ""):
-        self.returncode, self.stderr, self.stdout = returncode, stderr, ""
+    def __init__(self, returncode: int = 0, stderr: str = "", stdout: str = ""):
+        self.returncode, self.stderr, self.stdout = returncode, stderr, stdout
 
 
 class CarrierHookCommand(unittest.TestCase):
@@ -207,6 +209,207 @@ class ExternalTransmitterRunsF10(unittest.TestCase):
         self.assertIn("--ref-cmd", results["F10"].detail)
 
 
+class NoGfskReceiver(NoGfskAir):
+    """A reference radio that neither sends nor receives `gfsk_raw`, as a real 802.15.4 reference board."""
+
+    def gfsk_transmissions(self, since_us=0.0):
+        raise conformance.AirLimit("this reference radio has an 802.15.4 radio")
+
+
+class SimWatcher:
+    """A stand-in for the external watcher's command (README.md §11): what `subprocess.run` returns for it. It reports
+    the co-processor's frames with a sync word from the simulated air, as a watcher that listens on the frequency
+    does, and a report per `mode`: `ok`, `silent` (a well-formed report of nothing), `nothing` (no output at all),
+    `fails` (exit 2), `times-out`, `garbled`, `short` (announces one more than it lists), `extra` (a foreign transmission in the quiet-channel window), `ghost` (reports one
+    transmission more than the air has, at its first `stop`: a port that transmits while it says busy), `late` (times
+    far outside the window)."""
+
+    def __init__(self, driver: air.SimAirDriver, mode: str = "ok"):
+        self.driver, self.mode, self.calls, self.begun = driver, mode, [], 0.0
+
+    def __call__(self, argv, **_):
+        freq, action = argv[-2:]
+        self.calls.append((int(freq), action))
+        if action == "start":
+            self.begun = self.driver.now_us()
+            return FakeProcess()
+        frames = [f for f in air.SimAirDriver.gfsk_transmissions(self.driver, self.begun) if f.sync]
+        seen = [{"t_s": (f.start_us - self.begun) / 1e6, "level_dbm": -61.5} for f in frames]
+        if self.mode == "ghost" and len([c for c in self.calls if c[1] == "stop"]) == 1:
+            seen.append({"t_s": 0.1, "level_dbm": -70})
+        if self.mode == "extra" and len([c for c in self.calls if c[1] == "stop"]) == 2:
+            seen.append({"t_s": 0.2, "level_dbm": -80})  # a foreign transmission in the quiet-channel window
+        if self.mode == "late":
+            seen = [{**item, "t_s": item["t_s"] + 5000.0} for item in seen]
+        if self.mode == "silent":
+            seen = []
+        count = len(seen) + (1 if self.mode == "short" else 0)
+        text = "".join(json.dumps(item) + "\n" for item in seen) + json.dumps({"transmissions": count}) + "\n"
+        if self.mode == "nothing":
+            return FakeProcess()
+        if self.mode == "fails":
+            return FakeProcess(2, "no receiver")
+        if self.mode == "times-out":
+            raise subprocess.TimeoutExpired(argv, 30)
+        return FakeProcess(stdout="not json\n" + text if self.mode == "garbled" else text)
+
+
+class ExternalWatcherRunsF8(unittest.TestCase):
+    """F8 on a bench without a reference radio that receives `gfsk_raw`: the carrier from an external transmitter, the
+    air watched by an external watcher. Not observed is never a pass."""
+
+    INTO = "the port transmitted into the carrier, which has no gaps"
+
+    def _run(self, mode: str | None = "ok", *bug: str, attempts: int = 3, driver_class=NoGfskReceiver):
+        session = air.SimSession(STUB + (["--bug", *bug] if bug else []))
+        try:
+            driver = driver_class(session)
+            driver.carrier_attempts = attempts
+            process = SimWatcher(driver, mode or "ok")
+            watcher = conformance.WatchHook(["w"], run=process, clock=lambda: driver.now_us() / 1e6) if mode else None
+            results = conformance.run(conformance.Peer(conformance.SimLink(session, 0)), ["F8"], [], 0.0, driver,
+                                      conformance.Peer(conformance.SimLink(session, 1)), hook=SimHook(driver),
+                                      watcher=watcher)
+        finally:
+            session.close()
+        return {r.name: r for r in results}["F8"], process
+
+    def test_a_correct_port_and_a_correct_watcher_pass_and_the_result_says_what_was_not_measured(self):
+        result, process = self._run()
+        self.assertEqual(result.status, "PASS", str(result))
+        self.assertIn("the watcher saw no transmission of the port while it was busy", result.detail)
+        self.assertIn("quiet channel sent, the watcher saw 1 (at -61.5 dBm)", result.detail)
+        self.assertIn("the start latency on the air is not measured", result.detail)
+        self.assertNotIn("not judged", result.detail)
+        self.assertIn("case carrier on freq_hz: 1 attempt", result.detail)
+        self.assertEqual([action for _, action in process.calls], ["start", "stop", "start", "stop"])
+
+    def test_a_port_that_transmits_into_the_carrier_fails_and_lists_its_attempts(self):
+        result, process = self._run("ok", "gfsk-cca-ignored")
+        self.assertEqual(result.status, "FAIL", str(result))
+        self.assertEqual(process.calls[-1][1], "stop", "a check that ended early leaves no watcher listening")
+        self.assertIn(f"case carrier on freq_hz: 3 attempts (attempt 1: {self.INTO}; attempt 2: {self.INTO})", result.detail)
+
+    def test_a_retry_the_tx_done_explains_is_not_a_transmission_on_a_busy_channel(self):
+        result, _ = self._run("ok", "cca-miss-once")
+        self.assertEqual(result.status, "PASS", str(result))
+        self.assertIn(f"case carrier on freq_hz: 2 attempts (attempt 1: {self.INTO})", result.detail)
+
+    def test_a_transmission_the_port_did_not_report_while_busy_fails(self):
+        result, _ = self._run("ghost")
+        self.assertEqual(result.status, "FAIL", str(result))
+        self.assertIn("the watcher saw 1 transmissions, 0 of them explained by retries", result.detail)
+        self.assertIn("case carrier on freq_hz: 1 attempt", result.detail)
+
+    def test_a_watcher_that_saw_nothing_where_the_port_sent_a_frame_fails(self):
+        result, _ = self._run("silent")
+        self.assertEqual(result.status, "FAIL", str(result))
+        self.assertIn("the watcher saw 0 transmissions, expected 1", result.detail)
+
+    def test_a_port_that_sends_twice_on_the_quiet_channel_fails(self):
+        result, _ = self._run("ok", "gfsk-sends-twice")
+        self.assertEqual(result.status, "FAIL", str(result))
+        self.assertIn("the watcher saw 2 transmissions, expected 1", result.detail)
+
+    def test_a_port_that_says_tx_done_and_sends_nothing_fails(self):
+        result, _ = self._run("ok", "gfsk-sends-nothing")
+        self.assertEqual(result.status, "FAIL", str(result))
+        self.assertIn("the watcher saw 0 transmissions, expected 1", result.detail)
+
+    def test_a_foreign_transmission_on_the_quiet_channel_fails_the_run(self):
+        result, _ = self._run("extra")
+        self.assertEqual(result.status, "FAIL", str(result))
+        self.assertIn("the watcher saw 2 transmissions, expected 1", result.detail)
+
+    def test_a_transmission_far_outside_the_window_is_not_counted(self):
+        result, _ = self._run("late")
+        self.assertEqual(result.status, "FAIL", str(result))
+        self.assertIn("the watcher saw 0 transmissions, expected 1", result.detail)
+
+    def test_a_watcher_that_did_not_observe_never_lets_the_check_pass(self):
+        for mode, why in (("nothing", "no report"), ("fails", "failed for `stop"), ("times-out", "could not be run"),
+                          ("garbled", "not JSON"), ("short", "lists 0 transmissions and announces 1")):
+            with self.subTest(mode):
+                result, _ = self._run(mode)
+                self.assertEqual(result.status, "SKIP", str(result))
+                self.assertIn(why, result.detail)
+                self.assertIn("were not observed", result.detail)
+
+    def test_without_a_watcher_f8_is_skipped_never_passed(self):
+        result, _ = self._run(None)
+        self.assertEqual(result.status, "SKIP", str(result))
+
+    def test_a_reference_radio_that_receives_gfsk_raw_is_used_and_the_watcher_is_not_called(self):
+        result, process = self._run("ok", driver_class=NoGfskAir)
+        self.assertEqual(result.status, "PASS", str(result))
+        self.assertEqual(process.calls, [])
+        self.assertNotIn("the watcher saw", result.detail)
+
+
+class WatchHookCommand(unittest.TestCase):
+    """The external watcher of `--watch-cmd` (README.md §11): its command line, its report, its window."""
+
+    @staticmethod
+    def _hook(stdout: str, calls=None, clock=None):
+        def run(argv, **_):
+            if calls is not None:
+                calls.append(argv)
+            return FakeProcess(stdout=stdout if argv[-1] == "stop" else "")
+        return conformance.WatchHook(["any-tool", "--flag"], run=run, **({"clock": clock} if clock else {}))
+
+    def test_the_runner_appends_the_frequency_and_the_action_and_reads_the_report(self):
+        calls = []
+        hook = self._hook('{"t_s": 0.4, "level_dbm": -61.5}\n\n{"transmissions": 1}\n', calls)
+        hook.start(868_950_000)
+        self.assertEqual(hook.stop(), [conformance.Sighting(0.4, -61.5)])
+        self.assertEqual(calls, [["any-tool", "--flag", "868950000", "start"], ["any-tool", "--flag", "868950000", "stop"]])
+
+    def test_an_empty_but_complete_report_is_a_watcher_that_saw_nothing(self):
+        hook = self._hook('{"transmissions": 0}\n')
+        hook.start(1)
+        self.assertEqual(hook.stop(), [])
+
+    def test_an_unusable_report_skips_and_never_reads_as_nothing_seen(self):
+        for text in ("", "\n", '{"t_s": 1, "level_dbm": -50}\n', '{"t_s": "1", "level_dbm": -50}\n{"transmissions": 1}\n',
+                     '{"t_s": 1}\n{"transmissions": 1}\n', '{"transmissions": 0}\n{"t_s": 1, "level_dbm": -50}\n',
+                     '{"transmissions": true}\n', '{"t_s": 1, "level_dbm": -50}\n{"transmissions": true}\n',
+                     '{"transmissions": 1}\n{"t_s": 1, "level_dbm": -50}\n', '{"t_s": NaN, "level_dbm": -50}\n{"transmissions": 1}\n',
+                     '{"t_s": 1, "level_dbm": Infinity}\n{"transmissions": 1}\n', '[1]\n', '{"t_s": 1, "level_dbm": -50}\n{"transmissions": 2}\n'):
+            with self.subTest(text), self.assertRaises(conformance.Skip):
+                hook = self._hook(text)
+                hook.start(1)
+                hook.stop()
+
+    def test_only_sightings_within_the_window_widened_by_the_tolerance_count(self):
+        now = [100.0]
+        hook = self._hook("".join(f'{{"t_s": {t}, "level_dbm": -50}}\n' for t in (-2.0, -0.9, 0.0, 10.9, 11.1))
+                          + '{"transmissions": 5}\n', clock=lambda: now[0])
+        hook.start(1)
+        now[0] = 110.0
+        self.assertEqual([s.t_s for s in hook.stop()], [-0.9, 0.0, 10.9])
+
+    def test_the_window_ends_when_the_runner_calls_stop_not_when_stop_returns(self):
+        now = [100.0]
+
+        def run(argv, **_):
+            if argv[-1] == "stop":
+                now[0] += 20.0  # a slow stop: what it reports after the call is not in the window
+                return FakeProcess(stdout='{"t_s": 10.5, "level_dbm": -50}\n{"t_s": 12.0, "level_dbm": -50}\n'
+                                          '{"transmissions": 2}\n')
+            return FakeProcess()
+        hook = conformance.WatchHook(["w"], run=run, clock=lambda: now[0])
+        hook.start(1)
+        now[0] = 110.0
+        self.assertEqual([s.t_s for s in hook.stop()], [10.5])
+
+    def test_a_new_start_stops_the_old_watcher_first_and_drops_its_report(self):
+        calls = []
+        hook = self._hook('{"transmissions": 0}\n', calls)
+        hook.start(1)
+        hook.start(2)
+        self.assertEqual([c[-2:] for c in calls], [["1", "start"], ["1", "stop"], ["2", "start"]])
+
+
 class Registry(unittest.TestCase):
     def test_every_listed_check_is_run_or_skipped_for_a_reason(self):
         listed = set(conformance.listed_checks())
@@ -270,6 +473,7 @@ class Lockstep(unittest.TestCase):
                  "param-during-tx": "C17", "late-strobe-accepted": "C17",
                  "gfsk-sync-wrong": "F2", "gfsk-short-preamble": "F3", "gfsk-rx-len": "F4", "gfsk-no-timeout": "F5",
                  "gfsk-retune-cuts-frame": "F6", "gfsk-scan-hops-in-preamble": "F7", "gfsk-cca-ignored": "F8",
+                 "gfsk-sends-twice": "F8", "gfsk-sends-nothing": "F8",
                  "both-radios-active": "C18", "ack-after-retune": "C7", "gfsk-slow-turnaround": "F9",
                  "no-ack-for-idle": "C17", "retune-keeps-first": "C7", "cancel-ignored": "C7", "tx-defers-ack": "C7",
                  "tx-drops-commands": "C7", "slow-listen": "C7", "gfsk-slow-listen": "F6",
