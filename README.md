@@ -184,7 +184,7 @@ link's USB port closes or when it stays silent for 60 s.
 | Maximum message | 255 bytes decoded (body ≤ 251), so at most 258 bytes on the wire including COBS overhead and the delimiter. Size receive buffers for that. |
 | Byte order | Little-endian for multi-byte fields |
 | Time | `t_us`: u32 from a free-running 1 MHz co-processor clock, shared by all radios. It wraps after ~71.6 min, so use it only for differences between nearby events. |
-| Invalid frame | A bad COBS encoding, bad CRC or bad length is dropped and counted in `stats.link_err`. No reply is sent. |
+| Invalid frame | A bad COBS encoding, bad CRC or bad length is dropped and counted in `stats.link_err`. No reply is sent. `link_err` also counts input the link's receiver lost (an overrun, a framing error, a break). |
 
 `seq`:
 
