@@ -1015,10 +1015,10 @@ release version of `pyproject.toml`. A tag never moves.
 **What a release contains.** Nothing is in a release that no port has passed a conformance check for: on hardware, or,
 where the check cannot run on hardware in principle or not on the bench the release was checked on, on the simulator by
 the port's own code. The release's conformance list (`release/CONFORMANCE.md`) names the release it belongs to, the
-level of each check and the reason for every simulator pass and every check not passed; a skipped check is never a pass
-(ADR 0012 states the rule). A feature with no pass of either kind is not released: it stays out, or is retired (§10.1).
-A release also states every figure it refers to: `tools/release.py` refuses to build one while a profile's `get_rssi`
-reply bound (§4) is not stated.
+level of each check and the reason for every simulator pass, every check not passed and every check not applicable; a
+skipped check is never a pass (ADR 0012 states the rule). A feature with no pass of either kind is not released: it
+stays out, or is retired (§10.1). A release also states every figure it refers to: `tools/release.py` refuses to
+build one while a profile's `get_rssi` reply bound (§4) is not stated.
 
 A release attaches three files, built byte-reproducibly from the tagged commit:
 

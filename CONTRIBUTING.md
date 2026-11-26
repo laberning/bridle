@@ -44,9 +44,9 @@ In this order, because a tag whose release job fails is used up (a tag never mov
    release. Commit.
 4. `make check` and `make release-check`. The release check also verifies the shape of the conformance list. It
    refuses a missing file and a `Release:` line that is missing, malformed, repeated or not the version in
-   `pyproject.toml`, and prints every `not passed` row (`<port>: <check>: <reason>`) for the review to weigh, and the
-   `not applicable` rows apart from them; it cannot judge whether a pass is true, so the review of the release does
-   that.
+   `pyproject.toml`, and prints every `not passed` row (`<port>: <check>: <reason>`) for the review to weigh, the
+   `not applicable` rows apart from them, and every `hardware` or `simulator` row whose Runs show failed runs
+   (`passed with failed runs:`); it cannot judge whether a pass is true, so the review of the release does that.
 5. Tag the commit `bridle-v<release version>` (annotated).
 6. Push the commit and the tag. The release job checks that the tag equals the release version, runs the checks,
    rebuilds the files, fails unless they match `release/SHA256SUMS`, and attaches them to the GitHub release.
@@ -64,19 +64,22 @@ Date: <YYYY-MM-DD of the runs>
 Setup: <optional: the reference radio and hooks, e.g. "reference radio: a second co-processor of the same port",
 "external transmitter (--ref-cmd)", "external watcher (--watch-cmd)">
 
-| Check | Level | Reason |
-|---|---|---|
-| C1 | hardware | |
-| F10 | simulator | <why it cannot run on hardware, or not on the bench of the release> |
-| F8 | not passed | <why> |
-| C18 | not applicable | <the capability the port lacks, e.g. "the port has one radio"> |
+| Check | Level | Reason | Runs |
+|---|---|---|---|
+| C1 | hardware | | |
+| C5 | hardware | <what explains the failed runs> | 9/14 |
+| F10 | simulator | <why it cannot run on hardware, or not on the bench of the release> | |
+| F8 | not passed | <why> | |
+| C18 | not applicable | <the capability the port lacks, e.g. "the port has one radio"> | |
 ```
 
 Every check of `conformance.yaml` has one row per port. The level is `hardware`, `simulator`, `not passed` or
 `not applicable`; the last three need a reason (ADR 0012, ADR 0013). `not applicable` is for a check that needs a
 capability the port lacks, and its reason names it: the radio of the check's profile (`802.15.4 radio`,
 `gfsk_raw radio`), a capability in the check's name (`cca`, `usb_cdc`), or `one radio` for a check that needs two. C18
-also does not apply to a port with `concurrent_radios`, and a reason that names it is accepted. The file names nothing
-about the bench beyond the setup line.
+also does not apply to a port with `concurrent_radios`, and a reason that names it is accepted. Runs is optional: for a
+check run more than once it gives the runs that passed and the runs made (`9/14`), and the reason says what explains
+the failed ones; a row run once leaves it empty. A `hardware` row needs at least one passed run (ADR 0014). The file
+names nothing about the bench beyond the setup line.
 
 The site is published from `main` by its own workflow once the repository is public and Pages is on.

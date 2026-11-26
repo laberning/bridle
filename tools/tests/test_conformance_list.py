@@ -176,9 +176,51 @@ class ConformanceListShape(unittest.TestCase):
                                                               IDS), [])
 
     def test_a_reason_with_a_bare_pipe_is_refused_not_cut(self):
+        # One bare pipe puts the rest of the reason into Runs, which is then not a count; two make too many cells.
         errors = conformance_list.list_errors(_list("| C1 | hardware | |\n| F10 | simulator | a | b |\n"), IDS)
+        self.assertEqual(errors, ["port 'Some port': F10 has Runs 'b', expected <passed>/<made>, e.g. 9/14"])
+        errors = conformance_list.list_errors(_list("| C1 | hardware | |\n| F10 | simulator | a | b | c |\n"), IDS)
         self.assertEqual(len(errors), 2)
-        self.assertIn("the row of F10 has 4 cells", errors[0])
+        self.assertIn("the row of F10 has 5 cells", errors[0])
+
+    def test_a_runs_count_is_optional_and_read_as_passed_of_made(self):
+        rows = "| C1 | hardware | | 9/14 |\n| F10 | simulator | cannot run on the bench | |\n"
+        self.assertEqual(conformance_list.list_errors(_list(rows), IDS), [])
+        self.assertEqual(conformance_list.runs_of(" 9/14 "), (9, 14))
+        self.assertIsNone(conformance_list.runs_of(""))
+
+    def test_a_malformed_runs_count_is_refused(self):
+        for runs in ("9 of 14", "9/", "/14", "9/14 runs", "x"):
+            with self.subTest(runs):
+                errors = conformance_list.list_errors(_list(f"| C1 | hardware | | {runs} |\n| F10 | hardware | |\n"),
+                                                      IDS)
+                self.assertEqual(errors, [f"port 'Some port': C1 has Runs '{runs}', expected <passed>/<made>, "
+                                          "e.g. 9/14"])
+
+    def test_more_passed_than_made_or_no_run_made_is_refused(self):
+        for runs in ("15/14", "0/0"):
+            with self.subTest(runs):
+                errors = conformance_list.list_errors(_list(f"| C1 | hardware | | {runs} |\n| F10 | hardware | |\n"),
+                                                      IDS)
+                self.assertEqual(errors, [f"port 'Some port': C1 has Runs {runs}: at least one run made, and no more "
+                                          "passed than made"])
+
+    def test_hardware_with_no_passed_run_is_refused(self):
+        errors = conformance_list.list_errors(_list("| C1 | hardware | | 0/5 |\n| F10 | hardware | |\n"), IDS)
+        self.assertEqual(errors, ["port 'Some port': C1 is 'hardware', but its Runs 0/5 say no run passed"])
+        rows = "| C1 | not passed | every run failed | 0/5 |\n| F10 | hardware | |\n"
+        self.assertEqual(conformance_list.list_errors(_list(rows), IDS), [])
+
+    def test_only_passed_rows_are_named_as_passed_with_failed_runs(self):
+        text = _list("| C1 | not passed | every run but two failed | 2/5 |\n| F10 | simulator | no bench | 3/4 |\n")
+        self.assertEqual(conformance_list.failed_runs_rows(text), [("Some port", "F10", 3, 4)])
+
+    def test_rows_with_failed_runs_are_named_with_their_counts(self):
+        text = _list("| C1 | hardware | lost frames | 9/14 |\n| F10 | hardware | | 10/10 |\n")
+        self.assertEqual(conformance_list.failed_runs_rows(text), [("Some port", "C1", 9, 14)])
+        self.assertIn("passed with failed runs:\nSome port: C1: 9/14 runs passed",
+                      conformance_list.not_passed_report(text))
+        self.assertIn("passed with failed runs: none", conformance_list.not_passed_report(_list()))
 
     def test_a_port_with_two_sections_is_refused(self):
         errors = conformance_list.list_errors(_list() + "\n## Some port\n", IDS)

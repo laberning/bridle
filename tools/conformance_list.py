@@ -12,12 +12,13 @@ has one section per port:
     Date: <YYYY-MM-DD of the runs>
     Setup: <optional: which reference radio and hooks, e.g. "reference radio: a second co-processor of the same port">
 
-    | Check | Level | Reason |
-    |---|---|---|
-    | C1 | hardware | |
-    | F10 | simulator | <why the check cannot run on hardware, or not on the bench of the release> |
-    | F8 | not passed | <why> |
-    | C18 | not applicable | <the capability the port lacks, e.g. "the port has one radio"> |
+    | Check | Level | Reason | Runs |
+    |---|---|---|---|
+    | C1 | hardware | | |
+    | C5 | hardware | <what explains the failed runs> | 9/14 |
+    | F10 | simulator | <why the check cannot run on hardware, or not on the bench of the release> | |
+    | F8 | not passed | <why> | |
+    | C18 | not applicable | <the capability the port lacks, e.g. "the port has one radio"> | |
 
 The Release line is required and must equal the project version in pyproject.toml, so a list left over from an earlier
 release cannot pass for the next one. Every check of README section 11 (conformance.yaml) has one row per port. The
@@ -28,6 +29,11 @@ to name that capability (requirements()). This tool verifies the shape only: whe
 really lacks the capability, is for the release review to decide, and no tool can. A row that is `not passed` does
 not fail the check; the tool prints every one (`not passed:`, then `<port>: <check>: <reason>` lines, or
 `not passed: none`) so the review sees it, and prints the `not applicable` rows the same way under their own heading.
+The optional last column, Runs, gives the runs that passed and the runs made (`9/14`) for a check that was run more
+than once; it stays empty otherwise, and a list without the column is read as one whose Runs are all empty. A level
+`hardware` needs at least one passed run. The tool prints every `hardware` or `simulator` row with fewer runs passed
+than made (`passed with failed runs:`, then `<port>: <check>: <passed>/<made> runs passed`, or
+`passed with failed runs: none`); a `not passed` row is in its own printout already.
 
 Usage: conformance_list.py [FILE]          (default release/CONFORMANCE.md)
 """
@@ -49,6 +55,9 @@ DEFAULT_PATH = ROOT / "release" / "CONFORMANCE.md"
 LEVELS = ("hardware", "simulator", "not passed", "not applicable")
 NEEDS_REASON = ("simulator", "not passed", "not applicable")
 NOT_APPLICABLE = "not applicable"
+PASSED_LEVELS = ("hardware", "simulator")  # the levels that say the port passed the check
+RUNS = re.compile(r"(\d+)/(\d+)")  # the Runs column: runs passed / runs made
+MAX_CELLS = 4  # Check | Level | Reason | Runs
 
 # What a reason has to name for a check that needs a radio of its profile (conformance.yaml's group).
 PROFILE_RADIO = {"ieee802154_oqpsk_250k": "802.15.4 radio", "gfsk_raw": "gfsk_raw radio"}
@@ -124,15 +133,21 @@ def _is_date(text: str) -> bool:
 
 
 def _rows(lines: list[str]):
-    """The (check, level, reason) of every table row of a port's section; the header and rule rows and rows with too
-    many cells are left out (the shape check reports those)."""
+    """The (check, level, reason, runs) of every table row of a port's section; the header and rule rows and rows with
+    too many cells are left out (the shape check reports those)."""
     for line in lines:
         if not line.lstrip().startswith("|"):
             continue
         cells = _cells(line)
-        if cells[0] == "Check" or set(cells[0]) <= set("-: ") or len(cells) > 3:
+        if cells[0] == "Check" or set(cells[0]) <= set("-: ") or len(cells) > MAX_CELLS:
             continue
-        yield tuple(cells + [""] * (3 - len(cells)))  # a row may leave its last cells out
+        yield tuple(cells + [""] * (MAX_CELLS - len(cells)))  # a row may leave its last cells out
+
+
+def runs_of(runs: str) -> tuple[int, int] | None:
+    """(passed, made) of a Runs cell written `<passed>/<made>`; None when it is empty or not written that way."""
+    m = RUNS.fullmatch(runs.strip())
+    return (int(m.group(1)), int(m.group(2))) if m else None
 
 
 def _sections(text: str) -> tuple[dict[str, list[str]], list[str]]:
@@ -154,7 +169,15 @@ def _sections(text: str) -> tuple[dict[str, list[str]], list[str]]:
 def rows_with_level(text: str, level_name: str) -> list[tuple[str, str, str]]:
     """The (port, check, reason) of every row whose level is `level_name`, in the order of the list."""
     return [(name, check, reason) for name, lines in _sections(text)[0].items()
-            for check, level, reason in _rows(lines) if level == level_name]
+            for check, level, reason, _ in _rows(lines) if level == level_name]
+
+
+def failed_runs_rows(text: str) -> list[tuple[str, str, int, int]]:
+    """The (port, check, passed, made) of every passed row (`hardware` or `simulator`) whose Runs say that fewer runs
+    passed than were made."""
+    return [(name, check, *counts) for name, lines in _sections(text)[0].items()
+            for check, level, _, runs in _rows(lines)
+            if level in PASSED_LEVELS and (counts := runs_of(runs)) and counts[0] < counts[1]]
 
 
 def _port_errors(name: str, lines: list[str], check_ids: list[str], needs: dict[str, list[str]]) -> list[str]:
@@ -167,28 +190,37 @@ def _port_errors(name: str, lines: list[str], check_ids: list[str], needs: dict[
         errors.append(f"{where}: no 'Version:' line naming the exact version or commit")
     if not _is_date(header.get("Date", "")):
         errors.append(f"{where}: no 'Date:' line with the date of the runs as YYYY-MM-DD")
-    levels: dict[str, tuple[str, str]] = {}
+    levels: dict[str, tuple[str, str, str]] = {}
     for line in lines:
         if not line.lstrip().startswith("|"):
             continue
         cells = _cells(line)
         if cells[0] == "Check" or set(cells[0]) <= set("-: "):
             continue
-        if len(cells) > 3:
+        if len(cells) > MAX_CELLS:
             errors.append(f"{where}: the row of {cells[0]} has {len(cells)} cells, expected Check | Level | Reason "
-                          "(write a pipe inside a reason as \\|)")
+                          "| Runs (write a pipe inside a reason as \\|)")
             continue
-    for check, level, reason in _rows(lines):
+    for check, level, reason, runs in _rows(lines):
         if check in levels:
             errors.append(f"{where}: {check} is listed more than once")
         elif check not in check_ids:
             errors.append(f"{where}: {check} is not a conformance check")
-        levels[check] = (level, reason)
+        levels[check] = (level, reason, runs)
+        if not runs:
+            continue
+        counts = runs_of(runs)
+        if counts is None:
+            errors.append(f"{where}: {check} has Runs '{runs}', expected <passed>/<made>, e.g. 9/14")
+        elif counts[1] == 0 or counts[0] > counts[1]:
+            errors.append(f"{where}: {check} has Runs {runs}: at least one run made, and no more passed than made")
+        elif counts[0] == 0 and level == "hardware":
+            errors.append(f"{where}: {check} is 'hardware', but its Runs {runs} say no run passed")
     for check in check_ids:
         if check not in levels:
             errors.append(f"{where}: no row for {check}")
             continue
-        level, reason = levels[check]
+        level, reason, _ = levels[check]
         if level not in LEVELS:
             errors.append(f"{where}: {check} has level '{level}', expected one of {', '.join(LEVELS)}")
         elif level in NEEDS_REASON and not reason:
@@ -218,7 +250,8 @@ def list_errors(text: str, check_ids: list[str] | None = None) -> list[str]:
 def not_passed_report(text: str) -> str:
     """The rows that did not pass, for the release review to read: a `not passed:` heading, then one
     `<port>: <check>: <reason>` line each, or `not passed: none`; then the `not applicable` rows the same way under
-    their own heading, when there are any. A list with such rows is still a valid list."""
+    their own heading, when there are any; then every passed row with fewer runs passed than made, under
+    `passed with failed runs:` (or `passed with failed runs: none`). A list with such rows is still a valid list."""
     parts = []
     for heading in ("not passed", NOT_APPLICABLE):
         rows = rows_with_level(text, heading)
@@ -226,6 +259,10 @@ def not_passed_report(text: str) -> str:
             parts.append(f"{heading}:\n" + "\n".join(f"{port}: {check}: {reason}" for port, check, reason in rows))
         elif heading == "not passed":
             parts.append("not passed: none")
+    failed = failed_runs_rows(text)
+    parts.append("passed with failed runs:\n" + "\n".join(f"{port}: {check}: {passed}/{made} runs passed"
+                                                         for port, check, passed, made in failed)
+                 if failed else "passed with failed runs: none")
     return "\n".join(parts)
 
 
