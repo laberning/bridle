@@ -40,17 +40,22 @@ In this order, because a tag whose release job fails is used up (a tag never mov
    carries its `Since` in `python/bridle/session.py`.
 2. `make release`, then copy `dist/SHA256SUMS` to `release/SHA256SUMS`.
 3. Write `release/CONFORMANCE.md` from the conformance runs of the ports the release rests on (format below). It is
-   not one of the checksummed files, so a later correction to it needs no new sums. Commit.
-4. `make check` and `make release-check`. The release check also verifies the shape of the conformance list and
-   refuses without the file and prints every `not passed` row (`<port>: <check>: <reason>`) for the review to weigh; it
+   not one of the checksummed files, so a later correction to it needs no new sums. Its `Release:` line names this
+   release. Commit.
+4. `make check` and `make release-check`. The release check also verifies the shape of the conformance list. It
+   refuses a missing file and a `Release:` line that is missing, malformed, repeated or not the version in
+   `pyproject.toml`, and prints every `not passed` row (`<port>: <check>: <reason>`) for the review to weigh; it
    cannot judge whether a pass is true, so the review of the release does that.
 5. Tag the commit `bridle-v<release version>` (annotated).
 6. Push the commit and the tag. The release job checks that the tag equals the release version, runs the checks,
    rebuilds the files, fails unless they match `release/SHA256SUMS`, and attaches them to the GitHub release.
 
-The conformance list has one section per port, named by its public name:
+The conformance list names the release it belongs to once, at the top, then has one section per port, named by its
+public name:
 
 ```markdown
+Release: <major.minor.patch, the project version in pyproject.toml>
+
 ## <port name>
 
 Version: <exact version or commit the runs used>

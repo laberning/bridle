@@ -68,6 +68,7 @@ class FakeCoproc(conformance.Link):
     """A co-processor with an 802.15.4 radio, behind a link the runner reads and writes."""
 
     settle_s = 0.0
+    link_delay_us = 0.0  # how long after the frame ends its `rx` reaches the host (a slow link)
 
     def __init__(self, world: World, name: str, epoch_us: int, *, dev_build: bool = True):
         self.world, self.name, self.epoch_us, self.dev_build = world, name, epoch_us, dev_build
@@ -84,6 +85,7 @@ class FakeCoproc(conformance.Link):
         self.event_mask: set[str] = set()
         self.fcs_xor = 0
         self.busy_until = 0.0
+        self.scan_freqs: list[int] = []
 
     # === Clock ===
 
@@ -136,7 +138,11 @@ class FakeCoproc(conformance.Link):
                                 "uptime_ms": int(self.world.now_us / 1000)})
         elif msg == "rx_on":
             self.emit("ack", {"cmd_seq": seq})
-            self.freq = f["freq_hz"]
+            self.freq, self.scan_freqs = f["freq_hz"], []
+            self.listening, self.rx_ready_at = True, self.world.now_us + RAMP_US
+        elif msg == "rx_scan":  # listens on every listed frequency at once; the dwell and hold are not modelled
+            self.emit("ack", {"cmd_seq": seq})
+            self.scan_freqs = list(f["freqs_hz"])
             self.listening, self.rx_ready_at = True, self.world.now_us + RAMP_US
         elif msg == "idle":
             self.emit("ack", {"cmd_seq": seq})
@@ -194,7 +200,7 @@ class FakeCoproc(conformance.Link):
         if self._refuse_untimely(seq, f, main_us):
             return
         frames = self._frames_of(f, main_us)
-        self.freq = f["freq_hz"]
+        self.freq, self.scan_freqs = f["freq_hz"], []  # a `then_rx` listens on the frequency sent on
         self.listening = False
         for k, (start, psdu) in enumerate(frames):
             bad = bool(self.fcs_xor) and k == 0
@@ -214,12 +220,14 @@ class FakeCoproc(conformance.Link):
         w.schedule(end, done)
 
     def hear(self, freq_hz: int, start_us: float, sfd: int, on_air: bytes) -> None:
-        """A frame starts on the air: report it when this radio listens on its frequency with its SFD."""
-        if not (self.listening and start_us >= self.rx_ready_at and freq_hz == self.freq and sfd == self.sfd):
+        """A frame starts on the air: report it when this radio listens on its frequency (while it scans, on one of the
+        scan's) with its SFD."""
+        heard_on = freq_hz in self.scan_freqs if self.scan_freqs else freq_hz == self.freq
+        if not (self.listening and start_us >= self.rx_ready_at and heard_on and sfd == self.sfd):
             return
         frame = air.AirFrame(freq_hz, start_us, *air.frame_times(start_us, len(on_air) - air.FCS_BYTES)[1:], sfd, on_air)
         if not frame.fcs_ok and "crc_error_rx" not in self.event_mask:
             return
-        self.world.schedule(frame.end_us, lambda: self.emit("rx", {
+        self.world.schedule(frame.end_us + self.link_delay_us, lambda: self.emit("rx", {
             "radio": 0, "t_us": self.clock_us(frame.sync_us), "freq_hz": freq_hz, "rssi_dbm": -50, "lqi": 0,
             "crc": "ok" if frame.fcs_ok else "bad", "payload": on_air.hex()}))

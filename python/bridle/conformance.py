@@ -730,7 +730,13 @@ class RefRadioAirDriver(air.AirDriver):
                     self._sfd = air.IO_SFD
 
     def _command(self, msg: str, fields: dict) -> int:
-        return self.ref.send(msg, fields)
+        """Send a command to the reference radio; returns its seq. The link's seq wraps after 255 commands, and a reply
+        or refusal nobody collected (a dispatched `tx`'s `tx_done`, a stats refresh) would otherwise answer the command
+        that reuses its seq, so what is held under the new seq is dropped here, where every command is sent."""
+        seq = self.ref.send(msg, fields)
+        self._replies.pop(seq, None)
+        self._refused.pop(seq, None)
+        return seq
 
     def _call(self, msg: str, fields: dict, reply: str, timeout_s: float = ANSWER_TIMEOUT_S) -> Message:
         """Send a command to the reference radio and wait for its `reply`, passing everything else that
@@ -766,7 +772,7 @@ class RefRadioAirDriver(air.AirDriver):
             claim_link(self.ref)
         except LinkInUse as in_use:
             raise AirLimit(f"the reference radio: {in_use}") from None
-        self.ref.send("soft_reset", {})
+        self._command("soft_reset", {})
         boot = wait_boot_ready(self.ref, BOOT_TIMEOUT_S)
         try:
             radios = _ready_ok(boot, "from the reference radio")
@@ -1657,11 +1663,17 @@ class Bench:
         if self.hook is not None:
             self.hook.stop()
 
+    @property
+    def link_settle_us(self) -> float:
+        """What a check lets pass after the air event it waits for: SETTLE_US, the time a frame needs to get from the
+        reference radio's command to the air, and the links' latency (the frame's `rx` is still on its way to the PC)."""
+        return SETTLE_US + self.air.min_lead_us + self.air.latency_slack_us
+
     def settle(self, us: float | None = None, peer: Peer | None = None) -> list[Message]:
         """Let `us` pass on the air (by default SETTLE_US, and the time a frame needs to get from the
         reference radio's command to the air, and the links' latency) and return what `peer` (default: the first link) received
         meanwhile; the other link's messages wait in its inbox."""
-        self.air.sleep_us(SETTLE_US + self.air.min_lead_us + self.air.latency_slack_us if us is None else us)
+        self.air.sleep_us(self.link_settle_us if us is None else us)
         for link in (self.peer, self.peer2):
             if link is not None:
                 link.poll()
@@ -1957,8 +1969,7 @@ def check_c13(bench: Bench) -> str:
         start = bench.air.soonest_us() + rng.uniform(0, dwell_us * len(freqs)) + 100
         train = [bytes([0, (count - 1 - k) >> 8, (count - 1 - k) & 0xFF]) for k in range(count)] + [EXAMPLE_PSDU]
         main_end = bench.air.send_series(freq, train, spacing_us=period_us, at_us=start, main_gap_us=gap_us)[-1][2]
-        bench.air.sleep_us(main_end - bench.air.now_us() + SETTLE_US)
-        got = _rx_of(bench.peer.take(), freq)
+        got = _rx_of(bench.settle(main_end - bench.air.now_us() + bench.link_settle_us), freq)
         counters = [int.from_bytes(bytes.fromhex(e.fields["payload"])[1:3], "big") for e in got[:-1]]
         _require(got and got[-1].fields["payload"] == _payload(EXAMPLE_PSDU),
                  f"trial {trial} on {freq} Hz: the main frame was not received (heard {len(got)} frames)")
@@ -2583,8 +2594,10 @@ def check_c14(bench: Bench) -> str:
 
 def check_c15(bench: Bench) -> str:
     """Clear-channel check: a carrier above the threshold gives error(channel_busy) with a plausible
-    level and nothing on the air; a quiet channel lets the frame out inside the start-latency bound;
-    the check measures freq_hz even while rx_scan has the radio elsewhere."""
+    level; a quiet channel lets the frame out inside the start-latency bound; the check measures freq_hz
+    even while rx_scan has the radio elsewhere. That the port sent nothing while the carrier was on is
+    judged only in lockstep: a reference radio cannot receive while it sends the carrier, so there the
+    result line names that part as not observed (ADR 0012)."""
     radio = _boot_154(bench)
     _require(radio.caps.get("cca"), "the radio does not offer cap cca")
     threshold = _vector("tx_cca")["cca_threshold_dbm"]
@@ -2620,7 +2633,11 @@ def check_c15(bench: Bench) -> str:
     bench.peer.send("rx_scan", scan)
     bench.settle(3_000)
     attempts_made.append(attempt_busy(CCA_FREQ_HZ, "carrier on freq_hz while rx_scan listens elsewhere"))
-    return f"busy at {carrier_dbm} dBm refused, quiet channel sent, busy refused during a scan; {'; '.join(attempts_made)}"
+    blind = ("" if bench.air.lockstep else
+             "; not observed and not judged: that the port sent nothing while the carrier was on (the reference radio "
+             "cannot receive while it sends the carrier)")
+    return (f"busy at {carrier_dbm} dBm refused, quiet channel sent, busy refused during a scan; "
+            f"{'; '.join(attempts_made)}{blind}")
 
 
 def check_c16(bench: Bench) -> str:
@@ -2740,8 +2757,7 @@ def _gfsk_capture_us(radio: RadioGfsk) -> float:
 
 def _wait_for_frame(bench: Bench, radio: RadioGfsk, last_bit_us: float) -> list[Message]:
     """Let a frame that ends at `last_bit_us` be captured and reach the PC; what the first link received."""
-    bench.air.sleep_us(last_bit_us - bench.air.now_us() + _gfsk_capture_us(radio) + SETTLE_US + bench.air.min_lead_us
-                       + bench.air.latency_slack_us)
+    bench.air.sleep_us(last_bit_us - bench.air.now_us() + _gfsk_capture_us(radio) + bench.link_settle_us)
     bench.peer.poll()
     return bench.peer.take()
 

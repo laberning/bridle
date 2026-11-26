@@ -470,6 +470,59 @@ class ChecksAgainstTheReferenceRadio(unittest.TestCase):
         conformance.check_c6(bench)
 
 
+class ScanOverASlowLink(unittest.TestCase):
+    """C13 waits for the main frame's `rx` with the link's latency allowed for, as every other check does."""
+
+    def _c13(self, delay_us: float) -> str:
+        world, driver, bench = _bench()
+        world.dut.link_delay_us = delay_us
+        return conformance.check_c13(bench)
+
+    def test_c13_passes_on_a_prompt_link(self):
+        self._c13(0)
+
+    # The allowance every check gives a report on its way: SETTLE_US, the command lead and the links' latency.
+    ALLOWANCE_US = (conformance.SETTLE_US + conformance.RefRadioAirDriver.min_lead_us
+                    + conformance.RefRadioAirDriver.latency_slack_us)
+
+    def test_c13_passes_when_the_rx_arrives_later_than_the_settle_time_but_within_the_allowance(self):
+        self._c13(self.ALLOWANCE_US - 2_000)  # each of the three parts is needed to wait this long
+
+    def test_c13_fails_when_the_rx_arrives_beyond_the_allowance(self):
+        with self.assertRaisesRegex(conformance.CheckFailed, "main frame was not received"):
+            self._c13(self.ALLOWANCE_US + 2_000)
+
+
+class StaleReplies(unittest.TestCase):
+    """A reply nobody collected must not answer a later command that reuses its cmd_seq (the link's seq wraps)."""
+
+    @staticmethod
+    def _next_seq(driver: conformance.RefRadioAirDriver) -> int:
+        return driver.ref.next_seq
+
+    def test_a_reply_left_under_a_reused_seq_does_not_answer_a_later_set_power(self):
+        _, driver, _ = _bench()
+        driver._replies[self._next_seq(driver)] = conformance.Message(
+            "tx_done", self._next_seq(driver), {"cmd_seq": self._next_seq(driver), "t_main_end_us": 0}, 0.0)
+        self.assertIsInstance(driver._set_power(0), int)  # the params_ack arrives, no "answered with tx_done"
+
+    def test_a_refusal_left_under_a_reused_seq_does_not_refuse_a_later_command(self):
+        _, driver, _ = _bench()
+        seq = self._next_seq(driver)
+        driver._refused[seq] = conformance.Message("error", seq, {"cmd_seq": seq, "code": "busy", "detail": 0}, 0.0)
+        self.assertIsInstance(driver._set_power(0), int)
+
+    def test_transmit_now_returns_its_own_tx_done_not_a_stale_one(self):
+        _, driver, _ = _bench()
+        driver._ensure_power(-50)  # the power is set, so the tx below takes the next seq
+        seq = self._next_seq(driver)
+        stale = conformance.Message("tx_done", seq, {"cmd_seq": seq, "t_main_end_us": 0}, 0.0)
+        driver._replies[seq] = stale
+        done = driver._transmit_now(CH20, PSDU, level_dbm=-50)
+        self.assertIsNot(done, stale)
+        self.assertGreater(done.fields["t_main_end_us"], 0)
+
+
 class Link(unittest.TestCase):
     def test_the_reference_radio_is_read_while_the_device_is_waited_for(self):
         class Quiet(conformance.Link):

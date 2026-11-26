@@ -1742,6 +1742,16 @@ class CarrierRetryReport(unittest.TestCase):
             self.assertEqual(results[check].status, "FAIL", str(results[check]))
             self.assertIn(f"the co-processor transmitted on a busy channel; {clause}", results[check].detail)
 
+    BLIND = "not observed and not judged: that the port sent nothing while the carrier was on"
+
+    def test_c15_names_the_part_a_reference_radio_cannot_observe_and_only_then(self):
+        # A reference radio cannot receive while it sends the carrier (ADR 0012): the pass says what it did not judge.
+        self.assertNotIn(self.BLIND, _sim(checks=["C15"], scenarios=[])["C15"].detail)
+        with unittest.mock.patch.object(air.SimAirDriver, "lockstep", False):
+            result = _sim(checks=["C15"], scenarios=[])["C15"]
+        self.assertEqual(result.status, "PASS", str(result))
+        self.assertIn(self.BLIND, result.detail)
+
     def test_a_driver_with_one_attempt_gives_a_transmission_into_the_carrier_no_retry(self):
         result = _sim("cca-miss-once", checks=["C15"], attempts=1)["C15"]
         self.assertEqual(result.status, "FAIL", str(result))

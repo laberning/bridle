@@ -92,7 +92,7 @@ checks:
   - id: C15
     group: ieee802154_oqpsk_250k
     name: Clear-channel check (only with radio cap `cca`)
-    criterion: 'Vector `tx_cca`. With the reference radio sending a continuous frame train on `freq_hz` at least 10 dB above the threshold: `error(channel_busy)` with a plausible level, and nothing on the air. With the channel quiet: the frame is sent within the start-latency bound. While `rx_scan` has the radio on another frequency, the check still measures `freq_hz`. A carrier has gaps a clear-channel check may sample, so the runner repeats a case in which the frame went out up to the driver''s number of attempts, and reports for each case how many attempts it took and why each earlier one failed'
+    criterion: 'Vector `tx_cca`. With the reference radio sending a continuous frame train on `freq_hz` at least 10 dB above the threshold: `error(channel_busy)` with a plausible level, judged from the port''s reply. That the port sent nothing on the air while the carrier is on is judged only where the air driver can listen during it (the lockstep simulator): a reference radio cannot receive while it sends the carrier itself, so on a reference-radio bench that part is not observed and not judged, and the result line names it (ADR 0012). With the channel quiet: the frame is sent within the start-latency bound. While `rx_scan` has the radio on another frequency, the check still measures `freq_hz`. A carrier has gaps a clear-channel check may sample, so the runner repeats a case in which the frame went out up to the driver''s number of attempts, and reports for each case how many attempts it took and why each earlier one failed'
     independent_confirmation: false
   - id: C19
     group: ieee802154_oqpsk_250k

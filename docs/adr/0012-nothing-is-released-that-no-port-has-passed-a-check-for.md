@@ -43,10 +43,11 @@ release before then is carried to 1.0 and beyond, so a feature that no port has 
   (`--ref-cmd`, README §11) exists so that a check such as F10 can run on a board without a reference radio of its own band.
 - The rule is a statement of what a release contains; no tool can decide that a port has passed a check, so a release
   review verifies it and writes the release's conformance list.
-- The conformance list is `release/CONFORMANCE.md`, one table per port: the port's public name, the exact version or
-  commit and the date of the runs, and for each check of README §11 its level (`hardware`, `simulator` with the reason,
-  or `not passed` with the reason). `make release-check` refuses a missing file, a check without a row and a level
-  without its reason; it does not judge whether the pass is true.
+- The conformance list is `release/CONFORMANCE.md`. It names the release it belongs to, then has one table per port: the
+  port's public name, the exact version or commit and the date of the runs, and for each check of README §11 its level
+  (`hardware`, `simulator` with the reason, or `not passed` with the reason). `make release-check` refuses a missing
+  file, a list of another release, a check without a row and a level without its reason; it does not judge whether the
+  pass is true.
 - The list is committed with the release but is not one of the checksummed release files, so correcting it after
   a tag does not change the files that hosts and firmware pin; the pinned files carry the specification, and the list is
   the review's statement about it.

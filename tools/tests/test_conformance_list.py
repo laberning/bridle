@@ -7,17 +7,63 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import conformance_list
 
 IDS = ["C1", "F10"]
+RELEASE = conformance_list.release_version()
 
 
 ROWS = "| C1 | hardware | |\n| F10 | simulator | cannot run on the bench |\n"
 
 
 def _list(rows: str = ROWS, head: str = "Version: 1.2.3\nDate: 2026-11-25\n") -> str:
-    return f"# Conformance\n\n## Some port\n\n{head}\n| Check | Level | Reason |\n|---|---|---|\n{rows}"
+    return (f"# Conformance\n\nRelease: {RELEASE}\n\n## Some port\n\n{head}\n| Check | Level | Reason |\n|---|---|---|\n"
+            f"{rows}")
+
+
+class ConformanceListRelease(unittest.TestCase):
+    def test_the_project_version_is_read_from_pyproject(self):
+        self.assertRegex(RELEASE, r"^\d+\.\d+\.\d+$")
+
+    def test_the_list_of_this_release_passes(self):
+        self.assertEqual(conformance_list.release_errors(_list(), RELEASE), [])
+
+    def test_a_missing_release_line_is_refused(self):
+        text = _list().replace(f"Release: {RELEASE}\n", "")
+        self.assertEqual(conformance_list.release_errors(text, "1.2.3"),
+                         ["no 'Release: 1.2.3' line before the first port section: the list has to name the release "
+                          "it belongs to"])
+
+    def test_a_release_line_inside_a_port_section_does_not_count(self):
+        text = "# Conformance\n\n## Some port\n\nRelease: 1.2.3\n"
+        self.assertIn("no 'Release: 1.2.3' line", conformance_list.release_errors(text, "1.2.3")[0])
+
+    def test_a_release_line_inside_a_section_with_any_heading_spacing_does_not_count(self):
+        for heading in ("##  Some port", "##\tSome port"):
+            with self.subTest(heading):
+                text = f"# Conformance\n\n{heading}\n\nRelease: 1.2.3\n"
+                self.assertIn("no 'Release: 1.2.3' line", conformance_list.release_errors(text, "1.2.3")[0])
+
+    def test_crlf_and_surrounding_whitespace_are_accepted(self):
+        self.assertEqual(conformance_list.release_errors("  Release:\t1.2.3 \r\n\r\n## P\r\n", "1.2.3"), [])
+
+    def test_a_malformed_release_is_refused(self):
+        for bad in ("1.2", "v1.2.3", "1.2.3-rc1", "latest", ""):
+            with self.subTest(bad):
+                errors = conformance_list.release_errors(f"Release: {bad}\n\n## P\n", "1.2.3")
+                self.assertEqual(len(errors), 1)
+                self.assertIn("not a version written major.minor.patch", errors[0])
+
+    def test_another_release_is_refused(self):
+        self.assertEqual(conformance_list.release_errors("Release: 1.2.2\n\n## P\n", "1.2.3"),
+                         ["the list belongs to release 1.2.2, but the project version is 1.2.3: write the list for "
+                          "this release"])
+
+    def test_a_repeated_release_line_is_refused(self):
+        self.assertEqual(conformance_list.release_errors("Release: 1.2.3\nRelease: 1.2.3\n\n## P\n", "1.2.3"),
+                         ["more than one 'Release:' line"])
 
 
 class ConformanceListShape(unittest.TestCase):
@@ -128,6 +174,31 @@ class ConformanceListFile(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("not passed: none\n", out)
         self.assertNotIn("not passed:\n", out)
+
+    def test_a_file_of_another_release_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "CONFORMANCE.md"
+            path.write_text(_list().replace(f"Release: {RELEASE}", "Release: 0.0.1"))
+            code, err = self._main(path)
+        self.assertEqual(code, 2)
+        self.assertIn("belongs to release 0.0.1", err)
+
+    def test_the_file_is_compared_with_the_project_version(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(conformance_list, "release_version",
+                                                                     return_value="9.9.9"):
+            path = Path(tmp) / "CONFORMANCE.md"
+            path.write_text(_list())
+            code, err = self._main(path)
+        self.assertEqual(code, 2)
+        self.assertIn(f"belongs to release {RELEASE}, but the project version is 9.9.9", err)
+
+    def test_a_file_without_a_release_line_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "CONFORMANCE.md"
+            path.write_text(_list().replace(f"Release: {RELEASE}\n", ""))
+            code, err = self._main(path)
+        self.assertEqual(code, 2)
+        self.assertIn("no 'Release:", err)
 
     def test_a_missing_file_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
