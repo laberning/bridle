@@ -1,6 +1,6 @@
 # ADR 0012: Nothing is released that no port has passed a check for
 
-**Status:** Accepted
+**Status:** Accepted, amended by [ADR 0013](0013-a-check-a-port-has-no-capability-for-is-not-applicable.md) (the level `not applicable` in the conformance list)
 
 ## Context
 

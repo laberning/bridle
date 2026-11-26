@@ -17,12 +17,17 @@ has one section per port:
     | C1 | hardware | |
     | F10 | simulator | <why the check cannot run on hardware, or not on the bench of the release> |
     | F8 | not passed | <why> |
+    | C18 | not applicable | <the capability the port lacks, e.g. "the port has one radio"> |
 
 The Release line is required and must equal the project version in pyproject.toml, so a list left over from an earlier
 release cannot pass for the next one. Every check of README section 11 (conformance.yaml) has one row per port. The
-level is `hardware`, `simulator` or `not passed`; the last two need a reason. This tool verifies the shape only: whether a port really passed a check is
-for the release review to decide, and no tool can. A row that is `not passed` does not fail the check; the tool
-prints every one (`not passed:`, then `<port>: <check>: <reason>` lines, or `not passed: none`) so the review sees it.
+level is `hardware`, `simulator`, `not passed` or `not applicable`; the last three need a reason. `not applicable` is
+only for a check that needs a capability (README section 11 names it: a radio of the check's profile, a capability in
+the check's name, or two radios; for C18 also `concurrent_radios`, whose presence excludes it), and its reason has
+to name that capability (requirements()). This tool verifies the shape only: whether a port really passed a check, or
+really lacks the capability, is for the release review to decide, and no tool can. A row that is `not passed` does
+not fail the check; the tool prints every one (`not passed:`, then `<port>: <check>: <reason>` lines, or
+`not passed: none`) so the review sees it, and prints the `not applicable` rows the same way under their own heading.
 
 Usage: conformance_list.py [FILE]          (default release/CONFORMANCE.md)
 """
@@ -41,12 +46,40 @@ from bridle import bridle  # noqa: E402
 from release import release_version  # noqa: E402
 
 DEFAULT_PATH = ROOT / "release" / "CONFORMANCE.md"
-LEVELS = ("hardware", "simulator", "not passed")
-NEEDS_REASON = ("simulator", "not passed")
+LEVELS = ("hardware", "simulator", "not passed", "not applicable")
+NEEDS_REASON = ("simulator", "not passed", "not applicable")
+NOT_APPLICABLE = "not applicable"
+
+# What a reason has to name for a check that needs a radio of its profile (conformance.yaml's group).
+PROFILE_RADIO = {"ieee802154_oqpsk_250k": "802.15.4 radio", "gfsk_raw": "gfsk_raw radio"}
 
 
 # A port section's heading, '## <port name>'; it also ends the preamble that carries the Release line.
 PORT_HEADING = re.compile(r"##\s+(.+?)\s*$")
+
+
+def requirements(checks: list[dict]) -> dict[str, list[str]]:
+    """The capabilities that decide whether each check applies, as conformance.yaml states them: a radio of its profile
+    (its group), a capability named in its name's "(only with ...)" (`cca`, `usb_cdc`; for C18 `concurrent_radios`,
+    whose presence excludes the check), and "one radio" for a check that needs two radios. A `not applicable` row's
+    reason has to name one of these (names_term()); a check that needs nothing is never `not applicable`."""
+    needs: dict[str, list[str]] = {}
+    for check in checks:
+        terms = [PROFILE_RADIO[check["group"]]] if check.get("group") in PROFILE_RADIO else []
+        if only := re.search(r"\(only with ([^)]*)\)", check.get("name", "")):
+            terms += re.findall(r"`([a-z0-9_]+)`", only.group(1))
+            if "two radios" in only.group(1):
+                terms.append("one radio")
+        needs[check["id"]] = terms
+    return needs
+
+
+def names_term(reason: str, term: str) -> bool:
+    """Whether `reason` names `term` as a whole word, in any case, with any run of spaces between its words and with
+    or without backticks around them ("no `gfsk_raw` radio" names "gfsk_raw radio"; "occasional" does not name
+    "cca")."""
+    words = r"\s+".join(re.escape(word) for word in term.split())
+    return re.search(rf"\b{words}\b", reason.replace("`", ""), re.IGNORECASE) is not None
 
 
 def release_errors(text: str, version: str) -> list[str]:
@@ -118,13 +151,13 @@ def _sections(text: str) -> tuple[dict[str, list[str]], list[str]]:
     return ports, repeated
 
 
-def not_passed_rows(text: str) -> list[tuple[str, str, str]]:
-    """The (port, check, reason) of every row whose level is `not passed`, in the order of the list."""
+def rows_with_level(text: str, level_name: str) -> list[tuple[str, str, str]]:
+    """The (port, check, reason) of every row whose level is `level_name`, in the order of the list."""
     return [(name, check, reason) for name, lines in _sections(text)[0].items()
-            for check, level, reason in _rows(lines) if level == "not passed"]
+            for check, level, reason in _rows(lines) if level == level_name]
 
 
-def _port_errors(name: str, lines: list[str], check_ids: list[str]) -> list[str]:
+def _port_errors(name: str, lines: list[str], check_ids: list[str], needs: dict[str, list[str]]) -> list[str]:
     """What is wrong with one port's section: its Version and Date lines and one row with a level per check."""
     where = f"port '{name}'"
     errors: list[str] = []
@@ -160,25 +193,40 @@ def _port_errors(name: str, lines: list[str], check_ids: list[str]) -> list[str]
             errors.append(f"{where}: {check} has level '{level}', expected one of {', '.join(LEVELS)}")
         elif level in NEEDS_REASON and not reason:
             errors.append(f"{where}: {check} is '{level}' without a reason")
+        elif level == NOT_APPLICABLE:
+            terms = needs.get(check, [])
+            if not terms:
+                errors.append(f"{where}: {check} is '{NOT_APPLICABLE}', but the check needs no capability a port "
+                              "could lack")
+            elif not any(names_term(reason, term) for term in terms):
+                errors.append(f"{where}: {check} is '{NOT_APPLICABLE}' with a reason that names none of the "
+                              f"capabilities it needs ({', '.join(terms)})")
     return errors
 
 
 def list_errors(text: str, check_ids: list[str] | None = None) -> list[str]:
     """What is wrong with the shape of a conformance list; empty when it is well formed."""
-    check_ids = check_ids if check_ids is not None else [c["id"] for c in bridle.conformance_checks()]
+    checks = bridle.conformance_checks()
+    check_ids = check_ids if check_ids is not None else [c["id"] for c in checks]
+    needs = requirements(checks)
     ports, repeated = _sections(text)
     if not ports:
         return ["no port: the list needs one '## <port name>' section per port"]
-    return repeated + [error for name, lines in ports.items() for error in _port_errors(name, lines, check_ids)]
+    return repeated + [error for name, lines in ports.items() for error in _port_errors(name, lines, check_ids, needs)]
 
 
 def not_passed_report(text: str) -> str:
     """The rows that did not pass, for the release review to read: a `not passed:` heading, then one
-    `<port>: <check>: <reason>` line each, or `not passed: none`. A list with such rows is still a valid list."""
-    rows = not_passed_rows(text)
-    if not rows:
-        return "not passed: none"
-    return "not passed:\n" + "\n".join(f"{port}: {check}: {reason}" for port, check, reason in rows)
+    `<port>: <check>: <reason>` line each, or `not passed: none`; then the `not applicable` rows the same way under
+    their own heading, when there are any. A list with such rows is still a valid list."""
+    parts = []
+    for heading in ("not passed", NOT_APPLICABLE):
+        rows = rows_with_level(text, heading)
+        if rows:
+            parts.append(f"{heading}:\n" + "\n".join(f"{port}: {check}: {reason}" for port, check, reason in rows))
+        elif heading == "not passed":
+            parts.append("not passed: none")
+    return "\n".join(parts)
 
 
 def main(argv: list[str]) -> int:

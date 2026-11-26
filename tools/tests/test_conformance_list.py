@@ -100,6 +100,57 @@ class ConformanceListShape(unittest.TestCase):
         errors = conformance_list.list_errors(_list("| C1 | not passed | |\n| F10 | hardware | |\n"), IDS)
         self.assertEqual(errors, ["port 'Some port': C1 is 'not passed' without a reason"])
 
+    def test_a_not_applicable_row_naming_the_missing_capability_passes(self):
+        rows = "| C1 | hardware | |\n| F10 | not applicable | the port has no gfsk_raw radio |\n"
+        self.assertEqual(conformance_list.list_errors(_list(rows), IDS), [])
+
+    def test_a_not_applicable_row_without_a_reason_is_refused(self):
+        errors = conformance_list.list_errors(_list("| C1 | hardware | |\n| F10 | not applicable | |\n"), IDS)
+        self.assertEqual(errors, ["port 'Some port': F10 is 'not applicable' without a reason"])
+
+    def test_a_not_applicable_reason_that_names_no_needed_capability_is_refused(self):
+        for reason in ("not on this bench", "the port has no 802.15.4 radio", "no gfsk_raw"):
+            with self.subTest(reason):
+                errors = conformance_list.list_errors(_list(f"| C1 | hardware | |\n| F10 | not applicable | {reason} |\n"),
+                                                      IDS)
+                self.assertEqual(errors, ["port 'Some port': F10 is 'not applicable' with a reason that names none of "
+                                          "the capabilities it needs (gfsk_raw radio)"])
+
+    def test_a_check_that_needs_no_capability_is_never_not_applicable(self):
+        errors = conformance_list.list_errors(_list("| C1 | not applicable | the port has no gfsk_raw radio |\n"
+                                                    "| F10 | hardware | |\n"), IDS)
+        self.assertEqual(errors, ["port 'Some port': C1 is 'not applicable', but the check needs no capability a "
+                                  "port could lack"])
+
+    def test_the_needed_capabilities_come_from_the_checks(self):
+        from bridle import bridle
+        needs = conformance_list.requirements(bridle.conformance_checks())
+        self.assertEqual(needs["C1"], [])
+        self.assertEqual(needs["C2"], ["802.15.4 radio"])
+        self.assertEqual(needs["F8"], ["gfsk_raw radio", "cca"])
+        self.assertEqual(needs["C14"], ["usb_cdc"])
+        self.assertEqual(needs["C18"], ["concurrent_radios", "one radio"])
+
+    def test_a_capability_counts_only_as_a_whole_word(self):
+        rows = "| C1 | hardware | |\n| F10 | hardware | |\n| C15 | not applicable | the radio refuses occasional checks |\n"
+        errors = conformance_list.list_errors(_list(rows), IDS + ["C15"])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("C15 is 'not applicable' with a reason that names none", errors[0])
+        rows = rows.replace("refuses occasional checks", "has no cap cca")
+        self.assertEqual(conformance_list.list_errors(_list(rows), IDS + ["C15"]), [])
+
+    def test_a_capability_is_named_with_backticks_and_any_spacing(self):
+        for reason in ("the port has no `gfsk_raw` radio", "no GFSK_RAW  radio", "no gfsk_raw\tradio"):
+            with self.subTest(reason):
+                rows = f"| C1 | hardware | |\n| F10 | not applicable | {reason} |\n"
+                self.assertEqual(conformance_list.list_errors(_list(rows), IDS), [])
+
+    def test_a_term_is_not_named_inside_a_longer_word(self):
+        for reason, term in (("no gfsk_raw radios", "gfsk_raw radio"), ("no xgfsk_raw radio", "gfsk_raw radio"),
+                             ("no concurrent_radios_x", "concurrent_radios"), ("only one radio", "one radio")):
+            with self.subTest(reason):
+                self.assertEqual(conformance_list.names_term(reason, term), reason == "only one radio")
+
     def test_a_missing_version_or_date_is_refused(self):
         self.assertIn("Version", conformance_list.list_errors(_list(head="Date: 2026-11-25\n"), IDS)[0])
         self.assertIn("Date", conformance_list.list_errors(_list(head="Version: 1\nDate: yesterday\n"), IDS)[0])
@@ -163,6 +214,18 @@ class ConformanceListFile(unittest.TestCase):
             code, out, err = self._run(path)
         self.assertEqual((code, err), (0, ""))
         self.assertIn(f"not passed:\nSome port: {ids[0]}: no carrier\nOther port: {ids[-1]}: no second radio\n", out)
+
+    def test_not_applicable_rows_are_printed_apart_from_the_not_passed_ones(self):
+        from bridle import bridle
+        ids = [c["id"] for c in bridle.conformance_checks()]
+        rows = "".join(f"| {i} | {'not applicable' if i == 'F10' else 'hardware'} | "
+                       f"{'the port has no gfsk_raw radio' if i == 'F10' else ''} |\n" for i in ids)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "CONFORMANCE.md"
+            path.write_text(_list(rows))
+            code, out, err = self._run(path)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("not passed: none\nnot applicable:\nSome port: F10: the port has no gfsk_raw radio\n", out)
 
     def test_none_is_printed_when_every_check_passed(self):
         from bridle import bridle

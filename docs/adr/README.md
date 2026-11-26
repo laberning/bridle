@@ -16,3 +16,4 @@ latest release.
 - [0010: A refused command changes nothing](0010-a-refused-command-changes-nothing.md)
 - [0011: Antenna and front-end control are retired](0011-antenna-and-front-end-control-are-retired.md)
 - [0012: Nothing is released that no port has passed a check for](0012-nothing-is-released-that-no-port-has-passed-a-check-for.md)
+- [0013: A check a port has no capability for is not applicable](0013-a-check-a-port-has-no-capability-for-is-not-applicable.md)
