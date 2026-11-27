@@ -15,16 +15,16 @@ has one section per port:
     | Check | Level | Reason | Runs |
     |---|---|---|---|
     | C1 | hardware | | |
-    | C5 | hardware | <what explains the failed runs> | 9/14 |
+    | Q4 | hardware | <what explains the failed runs> | 9/14 |
     | F10 | simulator | <why the check cannot run on hardware, or not on the bench of the release> | |
     | F8 | not passed | <why> | |
-    | C18 | not applicable | <the capability the port lacks, e.g. "the port has one radio"> | |
+    | C10 | not applicable | <the capability the port lacks, e.g. "the port has one radio"> | |
 
 The Release line is required and must equal the project version in pyproject.toml, so a list left over from an earlier
 release cannot pass for the next one. Every check of README section 11 (conformance.yaml) has one row per port. The
 level is `hardware`, `simulator`, `not passed` or `not applicable`; the last three need a reason. `not applicable` is
 only for a check that needs a capability (README section 11 names it: a radio of the check's profile, a capability in
-the check's name, or two radios; for C18 also `concurrent_radios`, whose presence excludes it), and its reason has
+the check's name, or two radios; for C10 also `concurrent_radios`, whose presence excludes it), and its reason has
 to name that capability (requirements()). This tool verifies the shape only: whether a port really passed a check, or
 really lacks the capability, is for the release review to decide, and no tool can. A row that is `not passed` does
 not fail the check; the tool prints every one (`not passed:`, then `<port>: <check>: <reason>` lines, or
@@ -69,7 +69,7 @@ PORT_HEADING = re.compile(r"##\s+(.+?)\s*$")
 
 def requirements(checks: list[dict]) -> dict[str, list[str]]:
     """The capabilities that decide whether each check applies, as conformance.yaml states them: a radio of its profile
-    (its group), a capability named in its name's "(only with ...)" (`cca`, `usb_cdc`; for C18 `concurrent_radios`,
+    (its group), a capability named in its name's "(only with ...)" (`cca`, `usb_cdc`; for C10 `concurrent_radios`,
     whose presence excludes the check), and "one radio" for a check that needs two radios. A `not applicable` row's
     reason has to name one of these (names_term()); a check that needs nothing is never `not applicable`."""
     needs: dict[str, list[str]] = {}

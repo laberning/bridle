@@ -114,7 +114,7 @@ class SourceBlock(unittest.TestCase):
             self.assertIn("edited.yaml: message 0", out.getvalue())
 
     def test_a_host_command_kept_without_fields_still_has_to_frame(self):
-        short_tune = bridle.frame(bridle.MSG_TYPE["rx_on"], 5, b"\x00")[0].hex()  # a body the layout refuses: bad_length
+        short_tune = bridle.frame(bridle.MSG_TYPE["rx_on"], 5, b"\x00")[0].hex()  # a body the layout refuses: malformed
         recording = session.from_log(f"[bridle] > 0 {short_tune}\n")
         self.assertEqual(recording["messages"][0]["fields"], {})
         self.assertEqual(session.hex_problems(recording), [])
@@ -133,13 +133,13 @@ class ScenarioTraces(unittest.TestCase):
     def test_header_comes_from_ready(self):
         recording = session.from_log(scenario_traces.render(scenario_traces.scenarios()[0]), host_version="2026.9")
         header = recording["header"]
-        self.assertEqual((header["chip_id"], header["proto"], header["host_version"]),
+        self.assertEqual((header["mcu"], header["proto"], header["host_version"]),
                          ("nrf52840", bridle.PROTO_VERSION, "2026.9"))
         self.assertEqual([r["radio"] for r in header["radios"]], [0, 1])
 
 
 class UndecodableHostCommands(unittest.TestCase):
-    """A malformed command stays in the trace, so the `bad_length` that answers it has a command."""
+    """A malformed command stays in the trace, so the `malformed` that answers it has a command."""
 
     def _trace(self, host_hex: str, reply: dict) -> str:
         decoded, _ = bridle.frame(bridle.MSG_TYPE["error"], 0, bridle.encode_body("error", reply))
@@ -150,7 +150,7 @@ class UndecodableHostCommands(unittest.TestCase):
         return bridle.frame(bridle.MSG_TYPE["rx_on"], 7, body)[0].hex()
 
     def test_a_host_command_with_a_short_body_is_kept_by_its_type_number(self):
-        reply = {"cmd_seq": 7, "code": "bad_length", "detail": 0}
+        reply = {"cmd_seq": 7, "code": "malformed", "detail": 0}
         recording = session.from_log(self._trace(self._short_tune(), reply))
         first = recording["messages"][0]
         self.assertEqual((first["msg_type"], first["seq"], first["fields"]), (bridle.MSG_TYPE["rx_on"], 7, {}))
@@ -241,7 +241,7 @@ class WrappedClock(unittest.TestCase):
 
     @staticmethod
     def _rx(host_ms, t_us):
-        return (host_ms, "rx", {"t_us": t_us})
+        return (host_ms, "rx_frame", {"t_sync_us": t_us})
 
     def _rules(self, *events) -> list[str]:
         # These recordings have no host commands to speak of; the heartbeat rule has its own tests.
@@ -326,7 +326,7 @@ class Heartbeat(unittest.TestCase):
 
 
 class Takeover(unittest.TestCase):
-    """The `ready` that answers a taking `hello` restarts the event counter at 0 and is not a boot (README.md §2.1)."""
+    """The `ready` that answers a taking `hello` restarts the message counter at 0 and is not a boot (README.md §2.1)."""
 
     def _lines(self, counter: int) -> list[str]:
         return [_ready(0, 0, 0, "pin"), _get_stats(100, 1), _stats(105, 1, 1),

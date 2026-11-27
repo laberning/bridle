@@ -17,50 +17,50 @@ while the host does not read. It models only what the checks look at, and is not
 
 A `--bug` breaks one rule, so the tests can show the runner reports it:
 
-- `no-link-err`: invalid frames are not counted in `stats.link_err` (check C9)
+- `no-link-err`: invalid frames are not counted in `stats.link_err` (check C3)
 - `set-params-partial`: a `set_params` with an unknown TLV applies the others and answers both an error and
-  a `params_ack`, not one error alone (check C11)
-- `no-ack-for-idle`: `idle` is not answered (check C17)
+  a `params_ack`, not one error alone (check C5)
+- `no-ack-for-idle`: `idle` is not answered (check C9)
 - `late-stats`: `stats` arrives 300 ms late (scenario `liveness_stats_reply`)
 - `extra-log`: every reply is followed by an unrequested `log` (every scenario)
-- `lax-errors`: a command with a bad body is dropped instead of answered `bad_length` (check C17)
-- `ignore-magic`: `enter_bootloader` reboots whatever its magic (check C17)
+- `lax-errors`: a command with a bad body is dropped instead of answered `malformed` (check C9)
+- `ignore-magic`: `enter_bootloader` reboots whatever its magic (check C9)
 
 The lockstep form has one bug per air-side check:
 
-- `sfd-ignored` (C2): a frame is received whatever its SFD
-- `crc-always-ok` (C3): a corrupted FCS is reported as crc `ok`
-- `tx-bad-fcs` (C4): transmitted frames carry a wrong FCS
-- `strobe-drift` (C5): every strobe period comes out 1 µs long (a timer reloaded one tick late), so the train drifts
-- `slow-turnaround` (C6): the receiver is ready 600 µs after a main frame, not 40
-- `retune-cuts-frame` (C7): an `rx_on` on another frequency without `force` retunes at once, in the middle of a frame
-- `ack-after-retune` (C7): the `ack` of a deferred retune comes only when the retune is applied, after the frame
-- `retune-keeps-first` (C7): a newer `rx_on` does not replace a pending retune
-- `cancel-ignored` (C7): an `rx_on` to the current frequency does not cancel a pending retune
-- `tx-defers-ack` (C7): an `rx_on`, `idle` or `rx_scan` during a transmission is acked only when it ends
+- `sfd-ignored` (Q1): a frame is received whatever its SFD
+- `crc-always-ok` (Q2): a corrupted FCS is reported as crc `ok`
+- `tx-bad-fcs` (Q3): transmitted frames carry a wrong FCS
+- `strobe-drift` (Q4): every strobe period comes out 1 µs long (a timer reloaded one tick late), so the train drifts
+- `slow-turnaround` (Q5): the receiver is ready 600 µs after a main frame, not 40
+- `retune-cuts-frame` (Q6): an `rx_on` on another frequency without `force` retunes at once, in the middle of a frame
+- `ack-after-retune` (Q6): the `ack` of a deferred retune comes only when the retune is applied, after the frame
+- `retune-keeps-first` (Q6): a newer `rx_on` does not replace a waiting retune
+- `cancel-ignored` (Q6): an `rx_on` to the current frequency does not cancel a waiting retune
+- `tx-defers-ack` (Q6): an `rx_on`, `idle` or `rx_scan` during a transmission is acked only when it ends
 - `idle-aborts-frame` (scenario `idle_drops_a_frame_in_progress`): `idle` during a frame reports `rx_abort`
 - `idle-delivers-frame` (scenario `idle_drops_a_frame_in_progress`): the frame an `idle` interrupted is still delivered at its end
-- `tx-drops-commands` (C7): an `rx_on`, `idle` or `rx_scan` during a transmission is acked but never applied
-- `slow-listen` (C7): `rx_on` starts the 802.15.4 receiver 1.2 ms after the command, not 40 µs
+- `tx-drops-commands` (Q6): an `rx_on`, `idle` or `rx_scan` during a transmission is acked but never applied
+- `slow-listen` (Q6): `rx_on` starts the 802.15.4 receiver 1.2 ms after the command, not 40 µs
 - `gfsk-slow-listen` (F6): `rx_on` starts the `gfsk_raw` receiver 5 ms after the command, not 0.1
-- `late-rx` (C8): every `rx` is written 2 ms after its frame ended
-- `overflow-silent` (C10): dropped frames are not counted
-- `scan-no-hold` (C13): the scan hops on after a frame instead of holding
-- `both-links` (C14): both links are accepted as host link
-- `no-release-on-close` (C14): closing the USB port neither releases the claim nor idles the radios
-- `takeover-by-any` (C14): after 60 s of silence any command on the other link takes the claim, not only `hello`
-- `takeover-keeps-radios` (C14): a takeover leaves the radios configured and receiving
-- `no-expiry` (C14): the claim never expires
-- `cca-ignored` (C15): the clear-channel check never finds the channel busy
-- `cca-miss-once` (not a bug; C15, F8): the first clear-channel check of a boot finds the channel clear, as if it sampled
+- `late-rx` (C2): every `rx_frame` is written 2 ms after its frame ended
+- `overflow-silent` (C4): dropped frames are not counted
+- `scan-no-hold` (Q7): the scan hops on after a frame instead of holding
+- `both-links` (C7): both links are accepted as host link
+- `no-release-on-close` (C7): closing the USB port neither releases the claim nor idles the radios
+- `takeover-by-any` (C7): after 60 s of silence any command on the other link takes the claim, not only `hello`
+- `takeover-keeps-radios` (C7): a takeover leaves the radios configured and receiving
+- `no-expiry` (C7): the claim never expires
+- `cca-ignored` (Q8): the clear-channel check never finds the channel busy
+- `cca-miss-once` (not a bug; Q8, F8): the first clear-channel check of a boot finds the channel clear, as if it sampled
   a gap of the carrier, and the frame goes out; the check after it is right
-- `logs-first` (C16): logs keep their queue slots and `rx` events are dropped instead
-- `replies-take-no-slot` (C10): events keep QUEUE_DEPTH entries whatever waits and replies have only a fixed reserve besides, so a reply that waits unread beyond it is lost (the old accounting)
-- `param-during-tx` (C17): a radio param is applied while the radio transmits, not answered `busy`
-- `late-strobe-accepted` (C17): an `at_time` strobe whose first frame lies before the command is sent
+- `logs-first` (C8): logs keep their queue slots and `rx_frame` events are dropped instead
+- `replies-take-no-slot` (C4): events keep QUEUE_DEPTH entries whatever waits and replies have only a fixed reserve besides, so a reply that waits unread beyond it is lost (the old accounting)
+- `param-during-tx` (C9): a radio param is applied while the radio transmits, not answered `radio_busy`
+- `late-strobe-accepted` (C9): an `at_time` strobe whose first frame lies before the command is sent
 - `gfsk-sync-wrong` (F2): transmitted frames carry a sync word with its last byte flipped
 - `gfsk-short-preamble` (F3): a transmitted preamble is four bytes short of what was asked
-- `gfsk-rx-len` (F4): an `rx` carries the frame's own bytes, not exactly `rx_len`
+- `gfsk-rx-len` (F4): an `rx_frame` carries the frame's own bytes, not exactly `rx_capture_bytes`
 - `gfsk-no-timeout` (F5): a preamble without a sync word never gives `rx_abort`
 - `gfsk-retune-cuts-frame` (F6): an `rx_on` on another frequency without `force` retunes at once, in the middle of a preamble
 - `gfsk-slow-turnaround` (F9): the receiver is ready 4 ms after a main frame, not 0.5
@@ -68,61 +68,61 @@ The lockstep form has one bug per air-side check:
 - `gfsk-cca-ignored` (F8): the clear-channel check never finds the channel busy
 - `gfsk-sends-twice` (F8): a `gfsk_raw` frame goes out twice, the second copy 400 µs after the first one's end, and the `tx` gets one `tx_done`
 - `gfsk-sends-nothing` (F8): a `gfsk_raw` `tx` is answered `tx_done` and nothing goes on the air
-- `min-psdu-ignored` (scenarios `short_frames_below_rx_min_psdu_are_dropped`, `short_frame_with_bad_fcs_is_dropped`, C19): `rx_min_psdu` is accepted but every frame is reported
+- `min-psdu-ignored` (scenarios `short_frames_below_rx_min_psdu_are_dropped`, `short_frame_with_bad_fcs_is_dropped`, Q9): `rx_min_psdu` is accepted but every frame is reported
 - `min-psdu-inclusive` (the same): a frame whose length equals `rx_min_psdu` is dropped too
 - `short-no-hold` (the same): a dropped frame does not restart the scan hold
-- `short-not-counted` (the same, C19): a dropped frame is not counted in `stats.rx_short`
-- `rssi-cached` (C20, F10): `get_rssi` answers with the level of 5 ms ago, a cache, not a reading taken after the command
-- `rssi-no-reading` (C20, F10): `get_rssi` answers −127, as if no reading existed, until the receiver has listened for 1 ms
-- `rssi-not-held` (C20, F10): `get_rssi` answers at once, with the quiet level, while the receiver is still starting
-- `rssi-slow` (C20, F10, with a stated reply bound): `get_rssi` is answered 8 ms late
+- `short-not-counted` (the same, Q9): a dropped frame is not counted in `stats.rx_short`
+- `rssi-cached` (Q10, F10): `get_rssi` answers with the level of 5 ms ago, a cache, not a reading taken after the command
+- `rssi-no-reading` (Q10, F10): `get_rssi` answers −127, as if no reading existed, until the receiver has listened for 1 ms
+- `rssi-not-held` (Q10, F10): `get_rssi` answers at once, with the quiet level, while the receiver is still starting
+- `rssi-slow` (Q10, F10, with a stated reply bound): `get_rssi` is answered 8 ms late
 - `scan-cuts-frame` (scenarios `get_rssi_behind_a_waiting_scan_is_busy`, `gfsk_get_rssi_behind_a_waiting_scan_is_busy`): an `rx_scan` that arrives while a frame is arriving starts at once and cuts the frame, instead of waiting for it
 - `reading-immediate`, `reading-213us` (not bugs; scenarios `get_rssi_during_the_shortest_scan_dwell`, `gfsk_get_rssi_during_the_shortest_scan_dwell`): a conforming stand-in whose reading during a scan takes 0 or 213 µs instead of 500 µs
 - `rssi-scan-early` (scenarios `get_rssi_during_the_shortest_scan_dwell`, `gfsk_get_rssi_during_the_shortest_scan_dwell`): during a scan `get_rssi` answers at once with the quiet level, before a reading was taken
 - `rssi-scan-silent` (the same scenario): a `get_rssi` during a scan whose dwell is shorter than a reading is never answered
 - `scan-dwell-not-extended` (scenarios `get_rssi_during_the_shortest_scan_dwell`, `gfsk_get_rssi_during_the_shortest_scan_dwell`): the hop that falls due during a reading restarts the receiver and the reading is lost
 - `scan-restarts-same-frequency` (scenarios `scan_on_one_frequency_keeps_a_frame_in_progress`, `gfsk_scan_on_one_frequency_keeps_a_frame_in_progress`): a scan hop to the frequency the radio is on restarts the receiver and drops the frame in progress
-- `rssi-held-behind-retune` (scenarios `get_rssi_behind_a_waiting_retune_is_busy`, `gfsk_get_rssi_behind_a_waiting_retune_is_busy`): `get_rssi` behind a retune that waits for a frame is held until the retune applies, not refused `busy`
-- `rssi-stays-busy` (the same scenarios): once `get_rssi` was answered `busy` behind a waiting retune, it is answered
-  `busy` after the retune has applied too
-- `rssi-blind` (C20, F10): `get_rssi` never sees a carrier, it always answers the quiet level
-- `rssi-loud` (C20, F10): `get_rssi` answers a constant loud level, far above the carrier, whenever there is a carrier on the air (a quiet channel still reads quiet, so the check gets as far as the carrier's window)
-- `rssi-foreign-first`, `rssi-foreign-later` (not bugs; C20, F10): a conforming port whose first, or whose second,
+- `rssi-held-behind-retune` (scenarios `get_rssi_behind_a_waiting_retune_is_busy`, `gfsk_get_rssi_behind_a_waiting_retune_is_busy`): `get_rssi` behind a retune that waits for a frame is held until the retune applies, not refused `radio_busy`
+- `rssi-stays-busy` (the same scenarios): once `get_rssi` was answered `radio_busy` behind a waiting retune, it is answered
+  `radio_busy` after the retune has applied too
+- `rssi-blind` (Q10, F10): `get_rssi` never sees a carrier, it always answers the quiet level
+- `rssi-loud` (Q10, F10): `get_rssi` answers a constant loud level, far above the carrier, whenever there is a carrier on the air (a quiet channel still reads quiet, so the check gets as far as the carrier's window)
+- `rssi-foreign-first`, `rssi-foreign-later` (not bugs; Q10, F10): a conforming port whose first, or whose second,
   reading of a carrier after each receiver start is lifted by a foreign signal 25 dB above the carrier; the check must pass
-- `rssi-stale-later` (C20, F10): the first reading of a carrier after each receiver start is right, the later ones
+- `rssi-stale-later` (Q10, F10): the first reading of a carrier after each receiver start is right, the later ones
   return the quiet level from before the carrier
-- `rssi-dip-later`, `rssi-dip-two-later` (C20, F10; the first is not a bug): a port whose third, or whose second and
+- `rssi-dip-later`, `rssi-dip-two-later` (Q10, F10; the first is not a bug): a port whose third, or whose second and
   fourth, reading of a carrier after each receiver start falls in a gap of the carrier and reads the quiet level; one
   gap among the later readings passes, two fail
-- `rssi-dip-first-once` (not a bug; C20, F10): the first reading of the first carrier after a boot falls in a gap;
+- `rssi-dip-first-once` (not a bug; Q10, F10): the first reading of the first carrier after a boot falls in a gap;
   the first attempt of that case fails, the retry passes
-- `rssi-loud-quiet` (C20, F10): `get_rssi` reads a loud level on a quiet channel, every time
-- `rssi-foreign-quiet` (not a bug; C20, F10): a conforming port whose first reading of a quiet channel after each
+- `rssi-loud-quiet` (Q10, F10): `get_rssi` reads a loud level on a quiet channel, every time
+- `rssi-foreign-quiet` (not a bug; Q10, F10): a conforming port whose first reading of a quiet channel after each
   receiver start is lifted by a foreign signal to a loud level; the check must pass
-- `forced-same-frequency-restarts` (C7, F6; scenarios `forced_rx_on_to_the_current_frequency_*` and their `gfsk_` forms): an
+- `forced-same-frequency-restarts` (Q6, F6; scenarios `forced_rx_on_to_the_current_frequency_*` and their `gfsk_` forms): an
   `rx_on` with `force` to the frequency the radio is already on is taken for a retune: the frame or preamble in progress is
   reported as `rx_abort(forced_retune)` and the receiver restarts
-- `forced-cancel-ignored` (C7, F6; scenarios `forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune` and its `gfsk_`
+- `forced-cancel-ignored` (Q6, F6; scenarios `forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune` and its `gfsk_`
   form): an `rx_on` with `force` to the current frequency does not cancel the retune that waits
-- `forced-keeps-waiting-retune` (C7, F6; scenarios `forced_rx_on_replaces_a_waiting_retune` and its `gfsk_` form): an `rx_on`
+- `forced-keeps-waiting-retune` (Q6, F6; scenarios `forced_rx_on_replaces_a_waiting_retune` and its `gfsk_` form): an `rx_on`
   with `force` to another frequency leaves the retune that waited behind the frame waiting, to be applied after the next frame
-- `force-ignored` (C7, C20, F10): an `rx_on` with `force` waits for the frame or preamble in progress, as one without it
-- `forced-retune-silent` (C7, C20, F10): an `rx_on` with `force` retunes at once but the reception it cuts is not reported
+- `force-ignored` (Q6, Q10, F10): an `rx_on` with `force` waits for the frame or preamble in progress, as one without it
+- `forced-retune-silent` (Q6, Q10, F10): an `rx_on` with `force` retunes at once but the reception it cuts is not reported
   as `rx_abort`
-- `forced-abort-wrong-freq`, `forced-abort-wrong-reason` (C7, C20, F10): an `rx_on` with `force` reports the reception
-  it cuts as `rx_abort(forced_retune)` on the new frequency, or as `rx_abort(aborted_for_tx)`
-- `forced-gap-once` (not a bug; C20, F10): a conforming port whose first forced retune of each boot finds no reception in
-  progress: on 802.15.4 the frame ended (its `rx`) just before the command, on `gfsk_raw` the preamble's sync timeout
+- `forced-abort-wrong-freq`, `forced-abort-wrong-reason` (Q6, Q10, F10): an `rx_on` with `force` reports the reception
+  it cuts as `rx_abort(forced_retune)` on the new frequency, or as `rx_abort(tx_started)`
+- `forced-gap-once` (not a bug; Q10, F10): a conforming port whose first forced retune of each boot finds no reception in
+  progress: on 802.15.4 the frame ended (its `rx_frame`) just before the command, on `gfsk_raw` the preamble's sync timeout
   ran out (its `rx_abort(no_sync_after_preamble)`); the check takes the case again and reports it
-- `rssi-held-over-send` (C20, F10): after a `tx`, `get_rssi` answers with the level from before it until the next
+- `rssi-held-over-send` (Q10, F10): after a `tx`, `get_rssi` answers with the level from before it until the next
   retune, a cache the send did not refresh
 - `waiting-outlives-idle` (scenario `a_later_command_replaces_one_that_waits`): an `idle` does not replace a retune that
-  waits for a frame, so `get_rssi` stays `busy` after a later `rx_on` and the old retune is applied at the next frame end
-- `refused-tx-idles` (C17): a `tx` refused as too long idles the radio that was receiving
+  waits for a frame, so `get_rssi` stays `radio_busy` after a later `rx_on` and the old retune is applied at the next frame end
+- `refused-tx-idles` (C9): a `tx` refused as too long idles the radio that was receiving
 - `refused-scan-idles` (scenario `rx_scan_refused_keeps_receive_state`): a refused `rx_scan` leaves the radio idle
 - `refused-drops-waiting` (scenario `a_refused_command_leaves_a_waiting_one_waiting`): a refused `rx_scan` drops a
-  retune that waits for a frame, and a `tx` refused `busy` drops an `rx_on` that waits for the transmission
-- `both-radios-active` (C18): a command to one radio does not idle the other
+  retune that waits for a frame, and a `tx` refused `radio_busy` drops an `rx_on` that waits for the transmission
+- `both-radios-active` (C10): a command to one radio does not idle the other
 """
 
 from __future__ import annotations
@@ -146,7 +146,7 @@ CAP_BIT = bridle.RADIO_CAPS_BITS.index
 
 def missing_cap(radio: dict, msg: str, f: dict) -> int | None:
     """The bit of the capability `msg` needs and `radio` lacks (the `unsupported` detail), or None."""
-    needs = [("rx_scan", msg == "rx_scan"), ("strobe", "strobe" in f), ("scheduled_tx", "t_main_us" in f),
+    needs = [("rx_scan", msg == "rx_scan"), ("strobe", "strobe" in f), ("at_time", "t_main_start_us" in f),
              ("cca", "cca_threshold_dbm" in f)]
     return next((CAP_BIT(cap) for cap, wanted in needs if wanted and not radio["caps"].get(cap)), None)
 
@@ -183,10 +183,10 @@ class Stub:
             self.error(seq, "unsupported", cap)
         elif msg in ("rx_on", "rx_scan", "tx", "get_rssi") and not self.configured:
             self.error(seq, "not_configured")
-        elif msg == "tx" and len(f["payload"]) // 2 > RADIO["max_payload"]:
+        elif msg == "tx" and len(f["payload"]) // 2 > RADIO["max_payload_bytes"]:
             self.error(seq, "payload_too_long")
         elif msg == "rx_scan" and f["dwell_us"] < 200:
-            self.error(seq, "param_range", bridle.field_index("rx_scan", "dwell_us"))
+            self.error(seq, "out_of_range", bridle.field_index("rx_scan", "dwell_us"))
         elif msg == "get_rssi" and not self.receiving:
             self.error(seq, "not_receiving")
         elif msg == "hello":
@@ -257,14 +257,14 @@ class Stub:
                     fields = bridle.decode_body(msg, body)
                 except ValueError:
                     if self.bug != "lax-errors":
-                        self.error(seq, "bad_length")
+                        self.error(seq, "malformed")
                     continue
                 self.command(msg, seq, fields)
 
 
 # === The lockstep form ===
 
-QUEUE_DEPTH = 24  # the `rx_queue_depth` the stub reports: the most events it keeps
+QUEUE_DEPTH = 24  # the `event_queue_depth` the stub reports: the most events it keeps
 REPLY_RESERVE = 2  # bug `replies-take-no-slot`: the slots besides QUEUE_DEPTH that its replies may use
 
 RADIO_154 = {**bridle.RADIO_2G4, "radio": 0}
@@ -275,7 +275,7 @@ SIM_READY = {**next(v for v in bridle.POSITIVE if v[0] == "ready_nrf52840_boot")
              "caps": {"bootloader": False, "usb_cdc": True},
              "info": [{"id": "fw_version", "value": "stub-sim"}, {"id": "radio", "value": RADIO_154},
                       {"id": "radio", "value": RADIO_GFSK},
-                      {"id": "rx_queue_depth", "value": QUEUE_DEPTH},
+                      {"id": "event_queue_depth", "value": QUEUE_DEPTH},
                       {"id": "reset_cause", "value": "pin"}]}
 
 
@@ -300,7 +300,7 @@ QUIET_FOREIGN_DBM = -30  # variant `rssi-foreign-quiet`: the level a foreign sig
 READING_US = {"reading-immediate": 0, "reading-213us": 213}  # variants: how long a reading during a scan takes
 READING_DEFAULT_US = 500  # more than the shortest dwell, so that the dwell is extended once
 LEAD_US = 60  # a tx with no time given starts this long after its command
-EVENT_KINDS = ("frame_start", "rx", "rx_abort", "log")  # what the queue may drop, in the sense of spec §6
+EVENT_KINDS = ("rx_start", "rx_frame", "rx_abort", "log")  # what the queue may drop, in the sense of spec §6
 
 
 def reading_us(bug: str | None) -> int:
@@ -320,19 +320,19 @@ def bytes_us(n: int, bitrate_bps: int) -> int:
 class GfskUnit:
     """Radio 1 of the lockstep stub: a `gfsk_raw` radio with the behaviour F2 to F8 and the scenarios look at.
 
-    It listens from RX_START_US after an rx_on, detects a preamble after `preamble_detect_bits` of it (from
+    It listens from RX_ON_LATENCY_US after an rx_on, detects a preamble after `preamble_detect_bits` of it (from
     the frame's start or from when it listens, whichever is later), matches the sync word, delivers
-    exactly `rx_len` bytes after it (the frame's own and then noise), and waits `sync_timeout_us` for a
+    exactly `rx_capture_bytes` bytes after it (the frame's own and then noise), and waits `sync_timeout_us` for a
     sync word after a preamble. A transmission checks the channel, when asked, after the settle and starts
     after the ramp."""
 
-    RX_START_US = 100
+    RX_ON_LATENCY_US = 100
     CCA_SETTLE_US = 600
     RAMP_US = 300
     POST_TX_US = 500
     LEAD_US = 320
     LONGEST_WAIT_US = 1_100_000
-    MAX_PAYLOAD = 100
+    MAX_PAYLOAD_BYTES = 100
 
     def __init__(self, stub: "SimStub"):
         self.s = stub
@@ -340,7 +340,7 @@ class GfskUnit:
 
     def reset(self) -> None:
         self.profile_set = False
-        self.cfg = {"bitrate": 0, "fdev": 0, "bw": 117_300, "sync": b"", "rx_len": 0, "bits": 8, "timeout": 0,
+        self.cfg = {"bitrate": 0, "fdev": 0, "bw": 117_300, "sync": b"", "rx_capture_bytes": 0, "bits": 8, "timeout": 0,
                     "pre": 8}
         self.required: set[str] = set()
         self.mode, self.freq, self.ready_at = "idle", 0, 0
@@ -357,7 +357,7 @@ class GfskUnit:
 
     @property
     def configured(self) -> bool:
-        return self.profile_set and self.required == {"bitrate", "fdev", "sync", "rx_len"}
+        return self.profile_set and self.required == {"bitrate", "fdev", "sync", "rx_capture_bytes"}
 
     def listening(self) -> bool:
         return self.mode in ("rx", "scan")
@@ -371,7 +371,7 @@ class GfskUnit:
     # === Params ===
 
     KNOWN_PARAMS = ("phy_profile", "tx_power_dbm", "bitrate_bps", "fdev_hz", "rx_bw_hz", "pulse_shape", "sync_word",
-                    "rx_len", "preamble_detect_bits", "sync_timeout_us")
+                    "rx_capture_bytes", "preamble_detect_bits", "sync_timeout_us")
 
     def set_params(self, link: int, seq: int, f: dict) -> None:
         """All or nothing: every TLV is checked first, in order, and the first bad one refuses the whole command."""
@@ -380,11 +380,11 @@ class GfskUnit:
             if isinstance(pid, int) or pid not in self.KNOWN_PARAMS:
                 return self.s.error(link, seq, "unsupported", pid if isinstance(pid, int) else bridle.PARAM_ID[pid])
             if pid == "phy_profile" and i != 0:
-                return self.s.error(link, seq, "param_range", bridle.PARAM_ID[pid])
+                return self.s.error(link, seq, "out_of_range", bridle.PARAM_ID[pid])
             if pid == "rx_bw_hz" and not [hz for hz in BANDWIDTHS_HZ if hz >= param["value"]]:
-                return self.s.error(link, seq, "param_range", bridle.PARAM_ID[pid])
+                return self.s.error(link, seq, "out_of_range", bridle.PARAM_ID[pid])
         if self.tx_busy and self.s.bug != "param-during-tx":
-            return self.s.error(link, seq, "busy", 0)
+            return self.s.error(link, seq, "radio_busy", 0)
         applied = []
         for param in f["params"]:
             pid, value = param["id"], param["value"]
@@ -404,9 +404,9 @@ class GfskUnit:
             elif pid == "sync_word":
                 self.cfg["sync"] = bytes.fromhex(value)
                 self.required.add("sync")
-            elif pid == "rx_len":
-                self.cfg["rx_len"] = value
-                self.required.add("rx_len")
+            elif pid == "rx_capture_bytes":
+                self.cfg["rx_capture_bytes"] = value
+                self.required.add("rx_capture_bytes")
             elif pid == "preamble_detect_bits":
                 self.cfg["bits"] = value
             elif pid == "sync_timeout_us":
@@ -422,12 +422,12 @@ class GfskUnit:
             return self.s.error(link, seq, "unsupported", cap)
         if msg in ("rx_on", "tx", "rx_scan", "get_rssi") and not self.configured:
             return self.s.error(link, seq, "not_configured")
-        if msg == "tx" and len(f["payload"]) // 2 > self.MAX_PAYLOAD:
+        if msg == "tx" and len(f["payload"]) // 2 > self.MAX_PAYLOAD_BYTES:
             return self.s.error(link, seq, "payload_too_long")
         if msg == "rx_scan" and f["dwell_us"] < 200:
-            return self.s.error(link, seq, "param_range", bridle.field_index("rx_scan", "dwell_us"))
+            return self.s.error(link, seq, "out_of_range", bridle.field_index("rx_scan", "dwell_us"))
         if msg == "get_rssi" and self.tx_busy:
-            return self.s.error(link, seq, "busy")
+            return self.s.error(link, seq, "radio_busy")
         if msg == "get_rssi" and not self.listening():
             return self.s.error(link, seq, "not_receiving")
         if msg == "get_rssi" and (self.pending_tune is not None or self.pending_scan is not None or self.rssi_stuck):
@@ -435,9 +435,9 @@ class GfskUnit:
                 self.held_rssi.append((link, seq))
                 return
             self.rssi_stuck = self.s.bug == "rssi-stays-busy"
-            return self.s.error(link, seq, "busy")
+            return self.s.error(link, seq, "radio_busy")
         if msg == "tx" and self.tx_busy:
-            return self.s.error(link, seq, "busy")
+            return self.s.error(link, seq, "radio_busy")
         if msg in ("rx_on", "rx_scan", "idle"):
             if not (msg == "idle" and self.s.bug == "no-ack-for-idle"):
                 self.s.reply(link, "ack", {"cmd_seq": seq})
@@ -470,7 +470,7 @@ class GfskUnit:
             if force and self.s.bug == "forced-same-frequency-restarts":
                 self.tune(freq, force)  # `force` read as a retune, though there is none to make
             elif not (force and self.s.bug == "forced-cancel-ignored"):
-                self.pending_tune = None  # an rx_on on the current frequency cancels a pending retune
+                self.pending_tune = None  # an rx_on on the current frequency cancels a waiting retune
         else:
             self.tune(freq, force)
 
@@ -486,7 +486,7 @@ class GfskUnit:
     def start_rx(self, freq: int) -> None:
         self.token += 1
         self.mode, self.freq = "rx", freq
-        self.ready_at = self.s.now + (5000 if self.s.bug == "gfsk-slow-listen" else self.RX_START_US)
+        self.ready_at = self.s.now + (5000 if self.s.bug == "gfsk-slow-listen" else self.RX_ON_LATENCY_US)
         self.receiving, self.awaiting, self.locked = False, None, None
         self.look_around()
 
@@ -510,8 +510,8 @@ class GfskUnit:
         if self.receiving or not self.listening() or frame["freq"] != self.freq:
             return
         self.receiving, self.awaiting = True, frame
-        if "frame_start" in self.s.mask:
-            self.event("frame_start", t_us=self.now32(), freq_hz=frame["freq"], stage="preamble")
+        if "rx_start" in self.s.mask:
+            self.event("rx_start", t_us=self.now32(), freq_hz=frame["freq"], stage="preamble")
         if self.s.bug != "gfsk-no-timeout":
             token, epoch = self.token, self.s.epoch
             wait = self.cfg["timeout"] or self.LONGEST_WAIT_US
@@ -531,29 +531,29 @@ class GfskUnit:
         if self.awaiting is not frame or not frame["sync_word"] or frame["sync_word"] != self.cfg["sync"]:
             return
         self.awaiting, self.locked = None, frame
-        if "frame_start" in self.s.mask:
-            self.event("frame_start", t_us=frame["sync"] % (1 << 32), freq_hz=frame["freq"], stage="sync")
+        if "rx_start" in self.s.mask:
+            self.event("rx_start", t_us=frame["sync"] % (1 << 32), freq_hz=frame["freq"], stage="sync")
         token, epoch = self.token, self.s.epoch
-        self.s.at(frame["sync"] + bytes_us(self.cfg["rx_len"], frame["bitrate"]),
+        self.s.at(frame["sync"] + bytes_us(self.cfg["rx_capture_bytes"], frame["bitrate"]),
                   lambda: epoch == self.s.epoch and token == self.token and self.captured(frame))
 
     def captured(self, frame: dict) -> None:
         if self.locked is not frame:
             return
-        rx_len = self.cfg["rx_len"]
+        rx_capture_bytes = self.cfg["rx_capture_bytes"]
         body = frame["payload"] if self.s.bug == "gfsk-rx-len" else (
-            frame["payload"] + bytes((0x5A + i * 7) & 0xFF for i in range(rx_len)))[:rx_len]
+            frame["payload"] + bytes((0x5A + i * 7) & 0xFF for i in range(rx_capture_bytes)))[:rx_capture_bytes]
         collided = any(o is not frame and o["freq"] == frame["freq"] and o["start"] < self.s.now and
                        o["end"] > frame["start"] for o in self.s.frames)
         if collided:
             body = bytes([body[0] ^ 0xFF]) + body[1:]
         self.s.stats["rx_ok"] += 1
-        self.event("rx", t_us=frame["sync"] % (1 << 32), freq_hz=frame["freq"], rssi_dbm=frame["level"], lqi=0,
-                   crc="not_checked", payload=body.hex())
+        self.event("rx_frame", t_sync_us=frame["sync"] % (1 << 32), freq_hz=frame["freq"], rssi_dbm=frame["level"], lqi=0,
+                   fcs="not_checked", payload=body.hex())
         self.finish(restart=False)
 
     def finish(self, restart: bool) -> None:
-        """A reception is over (it ended or was given up): apply a pending retune and carry on scanning."""
+        """A reception is over (it ended or was given up): apply a waiting retune and carry on scanning."""
         self.receiving, self.awaiting, self.locked = False, None, None
         if self.pending_tune is not None:
             freq, self.pending_tune = self.pending_tune, None
@@ -589,7 +589,7 @@ class GfskUnit:
     def retune(self, freq: int) -> None:
         self.token += 1
         self.s.rssi_held.pop(1, None)
-        self.freq, self.ready_at = freq, self.s.now + self.RX_START_US
+        self.freq, self.ready_at = freq, self.s.now + self.RX_ON_LATENCY_US
         for link, seq in self.held_rssi:
             self.s.answer_rssi(link, seq, 1, self.freq, self.ready_at)
         self.held_rssi = []
@@ -765,7 +765,7 @@ class SimStub:
         self.last_command = 0        # when the host link last sent a valid command (µs)
         self.dtr = [True, True]      # link 1 is USB-like; link 0 has no DTR (README.md §11.1)
         self.held = [False, False]
-        self.stats = {"rx_ok": 0, "rx_crc_err": 0, "rx_overflow": 0, "tx_ok": 0, "link_err": 0, "log_dropped": 0,
+        self.stats = {"rx_ok": 0, "rx_fcs_bad": 0, "rx_overflow": 0, "tx_ok": 0, "link_err": 0, "log_dropped": 0,
                       "rx_short": 0}
         self.reset_protocol_state()
         for link in (0, 1):
@@ -803,7 +803,7 @@ class SimStub:
 
     def take_over(self, link: int, seq: int) -> None:
         """`hello` on `link` takes a released or expired claim: the protocol state restarts without a reboot and
-        the `ready` that answers carries event counter 0 and `reset_cause` link_takeover."""
+        the `ready` that answers carries message counter 0 and `reset_cause` link_takeover."""
         if self.bug != "takeover-keeps-radios":
             self.reset_protocol_state()
         self.host, self.released, self.cause, self.last_command = link, False, "link_takeover", self.now
@@ -843,9 +843,9 @@ class SimStub:
         """An event, to the host link only, subject to the queue's drop rules (spec §6)."""
         if self.host is None:
             return
-        if msg == "rx" and self.bug == "late-rx":
+        if msg == "rx_frame" and self.bug == "late-rx":
             self.at(self.now + 2000, lambda epoch=self.epoch: epoch == self.epoch and self.deliver(
-                self.host, {"kind": "rx", "msg": msg, "fields": fields}))
+                self.host, {"kind": "rx_frame", "msg": msg, "fields": fields}))
             return
         self.deliver(self.host, {"kind": msg if msg in EVENT_KINDS else "event", "msg": msg, "fields": fields})
 
@@ -930,7 +930,7 @@ class SimStub:
         try:
             fields = bridle.decode_body(msg, body)
         except ValueError:
-            self.reply(link, "error", {"cmd_seq": seq, "code": "bad_length", "detail": 0})
+            self.reply(link, "error", {"cmd_seq": seq, "code": "malformed", "detail": 0})
             return
         if self.host is None and not self.released:
             self.host = link  # after a reset the first valid command takes the claim
@@ -964,7 +964,7 @@ class SimStub:
             return self.error(link, seq, "unsupported", cap)
         if msg in ("rx_on", "tx", "rx_scan", "get_rssi") and not self.configured:
             return self.error(link, seq, "not_configured")
-        if msg == "tx" and len(f["payload"]) // 2 > RADIO_154["max_payload"]:
+        if msg == "tx" and len(f["payload"]) // 2 > RADIO_154["max_payload_bytes"]:
             if self.bug == "refused-tx-idles":
                 self.mode, self.locked = "idle", None
             return self.error(link, seq, "payload_too_long")
@@ -973,9 +973,9 @@ class SimStub:
                 self.mode, self.locked = "idle", None
             if self.bug == "refused-drops-waiting":
                 self.pending_tune = None
-            return self.error(link, seq, "param_range", bridle.field_index("rx_scan", "dwell_us"))
+            return self.error(link, seq, "out_of_range", bridle.field_index("rx_scan", "dwell_us"))
         if msg == "get_rssi" and self.tx_busy:
-            return self.error(link, seq, "busy")
+            return self.error(link, seq, "radio_busy")
         if msg == "get_rssi" and self.mode not in ("rx", "scan"):
             return self.error(link, seq, "not_receiving")
         if msg == "get_rssi" and (self.pending_tune is not None or self.pending_scan is not None or self.rssi_stuck):
@@ -983,14 +983,14 @@ class SimStub:
                 self.held_rssi.append((link, seq))
                 return
             self.rssi_stuck = self.bug == "rssi-stays-busy"
-            return self.error(link, seq, "busy")
+            return self.error(link, seq, "radio_busy")
         if msg == "tx" and self.tx_busy:
             if self.bug == "refused-drops-waiting":
                 self.after_tx = None
-            return self.error(link, seq, "busy")
+            return self.error(link, seq, "radio_busy")
         if msg == "tx" and self.bug != "late-strobe-accepted" and bridle.untimely_tx(
-                f, f.get("t_main_us", 0) - self.now, RAMP_US):
-            return self.error(link, seq, "param_range", bridle.field_index("tx", "t_main_us"))
+                f, f.get("t_main_start_us", 0) - self.now, RAMP_US):
+            return self.error(link, seq, "out_of_range", bridle.field_index("tx", "t_main_start_us"))
         if msg in ("rx_on", "idle", "rx_scan") and self.tx_busy:
             return self.during_tx(link, msg, seq, f)
         if msg == "hello":
@@ -1178,11 +1178,11 @@ class SimStub:
                 pid = param["id"] if isinstance(param["id"], int) else bridle.PARAM_ID[param["id"]]
                 return self.error(link, seq, "unsupported", pid)
             if param["id"] == "phy_profile" and i != 0:
-                return self.error(link, seq, "param_range", bridle.PARAM_ID["phy_profile"])
+                return self.error(link, seq, "out_of_range", bridle.PARAM_ID["phy_profile"])
             if param["id"] == "rx_min_psdu" and param["value"] > 127:
-                return self.error(link, seq, "param_range", bridle.PARAM_ID["rx_min_psdu"])
+                return self.error(link, seq, "out_of_range", bridle.PARAM_ID["rx_min_psdu"])
         if self.tx_busy and f["radio"] != bridle.DEVICE_SCOPE and self.bug != "param-during-tx":
-            return self.error(link, seq, "busy", 0)
+            return self.error(link, seq, "radio_busy", 0)
         applied = []
         for param in f["params"]:
             value = param["value"]
@@ -1227,8 +1227,8 @@ class SimStub:
         self.locked = frame
         if self.is_short(frame):
             return
-        if "frame_start" in self.mask:
-            self.event("frame_start", {"radio": 0, "t_us": frame["sync"] % (1 << 32), "freq_hz": frame["freq"],
+        if "rx_start" in self.mask:
+            self.event("rx_start", {"radio": 0, "t_us": frame["sync"] % (1 << 32), "freq_hz": frame["freq"],
                                        "stage": "sync"})
 
     def is_short(self, frame: dict) -> bool:
@@ -1251,17 +1251,17 @@ class SimStub:
         good = fcs_ok(frame["psdu"]) and not collided
         if not good and self.bug == "crc-always-ok":
             good = True
-        self.stats["rx_ok" if good else "rx_crc_err"] += 1
-        if good or "crc_error_rx" in self.mask:
-            self.event("rx", {"radio": 0, "t_us": frame["sync"] % (1 << 32), "freq_hz": frame["freq"],
-                              "rssi_dbm": frame["level"], "lqi": 0, "crc": "ok" if good else "bad",
+        self.stats["rx_ok" if good else "rx_fcs_bad"] += 1
+        if good or "rx_fcs_bad" in self.mask:
+            self.event("rx_frame", {"radio": 0, "t_sync_us": frame["sync"] % (1 << 32), "freq_hz": frame["freq"],
+                              "rssi_dbm": frame["level"], "lqi": 0, "fcs": "ok" if good else "bad",
                               "payload": frame["psdu"].hex()})
             if "log" in self.mask:
                 self.event("log", {"level": "info", "text": "rx"})
         self.after_frame()
 
     def after_frame(self, short: bool = False) -> None:
-        """What follows any frame that ended, reported or dropped: a pending retune, then the scan's hold."""
+        """What follows any frame that ended, reported or dropped: a waiting retune, then the scan's hold."""
         if self.pending_tune is not None:
             freq, self.pending_tune = self.pending_tune, None
             self.retune(freq)
@@ -1297,8 +1297,8 @@ class SimStub:
         if force and self.bug == "forced-abort-wrong-freq":
             return {"freq_hz": new_freq, "reason": "forced_retune"}
         if force and self.bug == "forced-abort-wrong-reason":
-            return {"freq_hz": freq, "reason": "aborted_for_tx"}
-        return {"freq_hz": freq, "reason": "forced_retune" if force else "aborted_for_tx"}
+            return {"freq_hz": freq, "reason": "tx_started"}
+        return {"freq_hz": freq, "reason": "forced_retune" if force else "tx_started"}
 
     def tune(self, freq: int, force: bool) -> None:
         if self.mode not in ("rx", "scan"):
@@ -1376,12 +1376,12 @@ class SimStub:
         earliest = self.now + LEAD_US
         if strobe:
             train_ns = (strobe["count"] - 1) * strobe["period_ns"] + strobe["main_gap_ns"]
-            t_main = f.get("t_main_us", earliest + -(-train_ns // 1000))
+            t_main = f.get("t_main_start_us", earliest + -(-train_ns // 1000))
         else:
-            t_main = f.get("t_main_us", earliest)
+            t_main = f.get("t_main_start_us", earliest)
         plan = []  # (start µs, psdu)
         if strobe:
-            template = bytes.fromhex(strobe["template"])
+            template = bytes.fromhex(strobe["frame_template"])
             for k in range(strobe["count"]):
                 back_ns = strobe["main_gap_ns"] + (strobe["count"] - 1 - k) * strobe["period_ns"]
                 start = t_main - back_ns / 1000 if self.bug != "strobe-drift" else \

@@ -9,7 +9,7 @@ and `idle` drew no reply, a refused `rx_scan` would be read as a stale message, 
 it is scanning and listen to nothing until its next `tx`, and a command lost on the UART would vanish
 the same way. A `set_params` that answered one bad TLV with an `error`, applied the rest and then sent a
 `params_ack` would give two replies to one command and leave the radio half configured. If replies and
-events were told apart by a list each implementation keeps, and `param_range` named a field by an index
+events were told apart by a list each implementation keeps, and `out_of_range` named a field by an index
 each implementation writes down by hand, a field inserted into a command would renumber them silently.
 
 ## Options considered
@@ -37,12 +37,12 @@ each implementation writes down by hand, a field inserted into a command would r
    `proto_minor` defines it.
 3. **Message types carry their direction**: `0x01–0x7F` commands, `0x80–0xBF` replies (the body starts
    with `cmd_seq`), `0xC0–0xFF` events. The direction functions, `is_known_command()`, every command
-   field's index (`param_range` names it) and the fixed size of every reply and event are generated
+   field's index (`out_of_range` names it) and the fixed size of every reply and event are generated
    from the `.ksy` for each implementation.
 4. **`get_rssi` has its own error.** `not_receiving` means a configured radio is neither receiving nor
-   transmitting; `busy` means only that the radio is transmitting.
+   transmitting; `radio_busy` means only that the radio is transmitting.
 5. The names, registries and size bounds that freeze at 1.0 are settled: `rx_abort(bad_phr)`, error
-   codes numbered 1 to 12, `ready.chip_id` naming the MCU only, one `chip_id` registry, `fw_version`
+   codes numbered 1 to 12, `ready.mcu` naming the MCU only, one `chip` registry, `fw_version`
    and `board` at most 32 bytes. A retired message type (`0x0B`) is never reused and is answered
    `unknown_type`.
 

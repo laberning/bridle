@@ -45,7 +45,7 @@ class _Trace:
         self.event_seq = (self.event_seq + 1) % 256
 
     def boot(self, t_us: int, fields: dict | None = None) -> None:
-        """The unsolicited `ready` after a boot, which restarts the event counter at 0."""
+        """The unsolicited `ready` after a boot, which restarts the message counter at 0."""
         self.event_seq = 0
         self.event(t_us, "ready", {**_READY, **(fields or {}), "cmd_seq": 0})
 
@@ -77,7 +77,7 @@ def _fill_rx(expect: dict, air_frames: list[dict], consumed: set) -> dict:
         if "payload" in fields and _air_payload(air) != fields["payload"]:
             continue
         consumed.add(i)
-        return {"t_us": air.get("sync_us", t_us), "payload": _air_payload(air), **_NEUTRAL_RX, **fields}
+        return {"t_sync_us": air.get("sync_us", t_us), "payload": _air_payload(air), **_NEUTRAL_RX, **fields}
     raise ValueError(f"no air frame for expected rx {fields}")
 
 
@@ -123,7 +123,7 @@ def render(scenario: dict) -> str:
 def _event_fields(expect: dict, step: dict, commands: dict, air_frames: list, consumed: set,
                   main_frames: dict) -> dict:
     msg, fields, deadline = expect["msg_type"], dict(expect["fields"]), step["t_us"]
-    if msg == "rx":
+    if msg == "rx_frame":
         return _fill_rx(expect, air_frames, consumed)
     if msg == "ready":
         return {**_READY, **fields}
@@ -138,7 +138,7 @@ def _event_fields(expect: dict, step: dict, commands: dict, air_frames: list, co
         return {"radio": tx["fields"]["radio"], "t_main_start_us": start,
                 "t_main_end_us": start + OQPSK_US_PER_BYTE * (payload + OQPSK_OVERHEAD_BYTES),
                 "strobe_sent": strobe["count"] if strobe else 0, "strobe_late": 0, **fields}
-    if msg in ("frame_start", "rx_abort"):
+    if msg in ("rx_start", "rx_abort"):
         return {"t_us": step.get("not_before_us", deadline), **fields}
     if msg == "stats":
         return {name: 0 for name in bridle.STATS_FIELDS} | fields

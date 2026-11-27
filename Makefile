@@ -1,10 +1,11 @@
 # Bridle: the specification, its reference tools and the release artefacts.
 #
 #   make gen            re-render the README tables and vectors.yaml after an edit of bridle.ksy or conformance.yaml
-#   make check          everything that checks the repository (the Kaitai compile, the spec checker, the
-#                       Python tests, the wire guard, yamllint)
+#   make check          everything that checks the repository (the Kaitai compile and the compile of the C++ parser
+#                       it gives, the spec checker, the Python tests, the wire guard, the names guard, yamllint)
 #   make release        build dist/ (the C++ headers zip, the wheel, SHA256SUMS), byte-reproducibly
-#   make release-check  dist/ equals the committed release/SHA256SUMS, and release/CONFORMANCE.md is complete
+#   make release-check  dist/ equals the committed release/SHA256SUMS, release/CONFORMANCE.md is complete and
+#                       release/NOTES.md is the notes of this release
 #   make site           render the specification and the ADRs to build/site/
 #
 # The pinned tools (Kaitai compiler, Python venv) are installed under build/tools/ by tools/spec-tools.sh.
@@ -21,9 +22,9 @@ export SOURCE_DATE_EPOCH := 315619200
 KSC_BUILD := build/ksc
 KSC_TARGETS := python cpp_stl javascript
 
-.PHONY: gen check ksc-compile spec-check python-test wire-guard yamllint release release-check site clean
+.PHONY: gen check ksc-compile spec-check python-test wire-guard names-guard yamllint release release-check site clean
 
-check: ksc-compile spec-check python-test wire-guard yamllint
+check: ksc-compile spec-check python-test wire-guard names-guard yamllint
 
 # Re-render what bridle.ksy, conformance.yaml and the reference codec derive: the README tables and vectors.yaml.
 gen:
@@ -31,7 +32,7 @@ gen:
 	@$(PY) -m bridle.bridle gen-docs
 	@$(PY) -m bridle.bridle gen-vectors
 
-# The .ksy compiles without a warning for the targets consumers use.
+# The .ksy compiles without a warning for the targets consumers use, and the C++ parser it gives compiles.
 ksc-compile:
 	@echo "Compiling bridle.ksy..."
 	@$(TOOLS) setup
@@ -42,6 +43,7 @@ ksc-compile:
 	    || { echo "$$out"; exit 1; }; \
 	  [ -z "$$out" ] || { echo "kaitai-struct-compiler -t $$target warns:"; echo "$$out"; exit 1; }; \
 	done
+	@$(TOOLS) cxx-check $(KSC_BUILD)/cpp_stl
 
 # The read-write Python parser lets check_spec.py prove that the .ksy, vectors, scenarios, schemas,
 # reference codec and README tables agree.
@@ -58,6 +60,11 @@ wire-guard:
 	@$(TOOLS) setup
 	@$(PY) tools/wire_guard.py
 
+# A protocol version that says it only renamed things equals the version before it in every byte (tools/names_guard.py).
+names-guard:
+	@$(TOOLS) setup
+	@$(PY) tools/names_guard.py
+
 yamllint:
 	@yamllint . bridle.ksy
 
@@ -69,6 +76,8 @@ release:
 release-check: release
 	@diff -u release/SHA256SUMS dist/SHA256SUMS && echo "release-check: dist/ matches release/SHA256SUMS"
 	@$(PY) tools/conformance_list.py release/CONFORMANCE.md
+	@grep -q "^# Bridle $$(sed -n 's/^version = \"\(.*\)\"/\1/p' pyproject.toml)$$" release/NOTES.md \
+	  || { echo "release-check: release/NOTES.md is not the notes of this release (its first line names another version)"; exit 1; }
 
 site:
 	@$(TOOLS) setup

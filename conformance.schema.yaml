@@ -17,7 +17,7 @@ properties:
       properties:
         id:
           type: string
-          pattern: "^[CF][0-9]+$"
+          pattern: "^[CQF][0-9]+$"
           description: C for the common checks and the 802.15.4 profile, F for the gfsk_raw profile; unique.
         group:
           enum: [common, ieee802154_oqpsk_250k, gfsk_raw]

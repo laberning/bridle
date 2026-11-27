@@ -18,7 +18,7 @@ Proves that the three machine-readable parts agree with each other:
    and every error code, rx_abort reason and capability the prose names exists in it.
 6. ``scenarios.yaml`` validates against its schema; every command encodes and every event field
    and enum value exists in the ``.ksy``; stimuli are in time order and deadlines never decrease;
-   air frames' times match the profile's airtime; an expected 802.15.4 ``rx`` payload is an air
+   air frames' times match the profile's airtime; an expected 802.15.4 ``rx_frame`` payload is an air
    frame's PSDU plus its correct FCS; an expected ``gfsk_raw`` transmission carries the sync word,
    payload and preamble of the ``tx`` that causes it and is not due to end before its airtime;
    every covered conformance check exists in conformance.yaml, which validates against its schema.
@@ -326,21 +326,21 @@ def check_structure(errors: list[str]) -> None:
     if placeholders != bridle.RETIRED_RADIO_CAP_BITS:
         errors.append(f"meta -retired radio_cap {sorted(bridle.RETIRED_RADIO_CAP_BITS)} must be exactly the "
                       f"`{bridle.RETIRED_BIT_PREFIX}<n>` placeholders of radio_caps, which are at {sorted(placeholders)}")
-    stages, crcs = bridle._enum("frame_stage"), bridle._enum("crc_state")
+    stages, crcs = bridle._enum("rx_stage"), bridle._enum("fcs_state")
     for entry in bridle._enum_entries("phy_profile").values():
-        for key in ("-events", "-turnaround-us", "-rx-start-us", "-tx-start-us", "-preamble"):  # -rssi-reply-us below
+        for key in ("-events", "-then-rx-turnaround-us", "-rx-on-latency-us", "-tx-latency-us", "-preamble"):  # -get-rssi-reply-us below
             if key not in entry:
                 errors.append(f"phy_profile {entry['id']} lacks {key}")
-        if set(entry.get("-tx-start-us", {"plain": 0, "cca": 0})) != {"plain", "cca"}:
-            errors.append(f"phy_profile {entry['id']}: -tx-start-us must be {{plain, cca}}")
+        if set(entry.get("-tx-latency-us", {"plain": 0, "cca": 0})) != {"plain", "cca"}:
+            errors.append(f"phy_profile {entry['id']}: -tx-latency-us must be {{plain, cca}}")
         for ref in entry.get("-events", []):
             message, _, value = ref.partition(".")
-            known = {"frame_start": stages, "rx": crcs}.get(message, {} if not value else None)
+            known = {"rx_start": stages, "rx_frame": crcs}.get(message, {} if not value else None)
             if not bridle.is_event(bridle.MSG_TYPE.get(message, 0)) or (value and (known is None or value not in known)) \
-                    or (not value and message in ("frame_start", "rx")):
+                    or (not value and message in ("rx_start", "rx_frame")):
                 errors.append(f"phy_profile {entry['id']}: -events entry {ref!r} does not resolve")
-        if "-rssi-reply-us" not in entry:
-            errors.append(f"phy_profile {entry['id']} lacks -rssi-reply-us (a figure in µs, or "
+        if "-get-rssi-reply-us" not in entry:
+            errors.append(f"phy_profile {entry['id']} lacks -get-rssi-reply-us (a figure in µs, or "
                           f"'{bridle.RSSI_REPLY_PENDING}' until it is measured, which tools/release.py refuses)")
         else:
             try:
@@ -367,7 +367,7 @@ def check_ready_bound(errors: list[str]) -> None:
     tlv_header = 2  # id u8 · len u8
     largest = (cpp_gen._fixed_body_bytes("ready") + tlv_header + limits["fw_version"] + tlv_header + limits["board"]
                + LARGEST_BOARD_RADIOS * (tlv_header + cpp_gen._fixed_body_bytes("radio_descriptor"))
-               + 2 * (tlv_header + 1))  # rx_queue_depth and reset_cause, one byte each
+               + 2 * (tlv_header + 1))  # event_queue_depth and reset_cause, one byte each
     if largest > bridle.MAX_DECODED - 4:
         errors.append(f"a `ready` with {LARGEST_BOARD_RADIOS} radios and strings at their -max-bytes is {largest} "
                       f"bytes, over the {bridle.MAX_DECODED - 4}-byte body (README.md §2.2)")
@@ -467,20 +467,20 @@ def _check_gfsk_transmissions(sc: dict, errors: list[str]) -> None:
             errors.append(f"{at}: tx_done is due before the frame's {airtime:.0f} µs airtime has passed")
 
 
-def _check_param_range_details(sc: dict, errors: list[str]) -> None:
-    """An expected `param_range` to a command other than set_params names a field the command has (README.md
+def _check_out_of_range_details(sc: dict, errors: list[str]) -> None:
+    """An expected `out_of_range` to a command other than set_params names a field the command has (README.md
     section 2.2), by index in the .ksy: a hand-written literal cannot drift from the layout."""
     hosts = {st["host"]["seq"]: st["host"]["msg_type"] for st in sc["steps"] if "host" in st}
     for i, st in enumerate(sc["steps"]):
         ev = st.get("expect", {})
         fields = ev.get("fields", {})
         command = hosts.get(fields.get("cmd_seq"))
-        if ev.get("msg_type") != "error" or fields.get("code") != "param_range" or command in (None, "set_params"):
+        if ev.get("msg_type") != "error" or fields.get("code") != "out_of_range" or command in (None, "set_params"):
             continue
         layout = bridle.KSY["types"][_body_types()[command]]["seq"]
         valid = {n for n, field in enumerate(layout) if field["id"] != "reserved"}
         if fields.get("detail") not in valid:
-            errors.append(f"{sc['name']} step {i}: param_range detail {fields.get('detail')} is no field index of "
+            errors.append(f"{sc['name']} step {i}: out_of_range detail {fields.get('detail')} is no field index of "
                           f"{command} (one of {sorted(valid)})")
 
 
@@ -489,7 +489,7 @@ def _check_start_bound(sc: dict, errors: list[str]) -> None:
     start latency, counted from the `rx_on` command: a co-processor that listens later misses it."""
     if not sc["name"].endswith("listens_within_the_start_bound"):
         return
-    bound = next(e["-rx-start-us"] for e in bridle._enum_entries("phy_profile").values() if e["id"] == sc["profile"])
+    bound = next(e["-rx-on-latency-us"] for e in bridle._enum_entries("phy_profile").values() if e["id"] == sc["profile"])
     command = next((st for st in sc["steps"] if st.get("host", {}).get("msg_type") == "rx_on"), None)
     frame = next((st for st in sc["steps"] if "air" in st), None)
     if command is None or frame is None or frame["t_us"] != command["t_us"] + bound + 1:
@@ -553,7 +553,7 @@ def check_scenarios(errors: list[str], data: dict | None = None) -> int:
                 errors.append(f"{where}: covers unknown conformance check {check}")
         bitrate = _setup_param(sc, "bitrate_bps")
         _check_gfsk_transmissions(sc, errors)
-        _check_param_range_details(sc, errors)
+        _check_out_of_range_details(sc, errors)
         _check_start_bound(sc, errors)
         _check_rssi_deadlines(sc, errors)
         ids = {st["id"] for st in sc["steps"] if "id" in st}
@@ -589,7 +589,7 @@ def check_scenarios(errors: list[str], data: dict | None = None) -> int:
                 if "count" in ev and ev["count"]["min"] > ev["count"]["max"]:
                     errors.append(f"{at}: count min > max")
                 payload = ev["fields"].get("payload")
-                if ev["msg_type"] == "rx" and payload and ev["fields"].get("crc") == "ok" and sc["profile"] != "gfsk_raw":
+                if ev["msg_type"] == "rx_frame" and payload and ev["fields"].get("fcs") == "ok" and sc["profile"] != "gfsk_raw":
                     if payload not in good_fcs_payloads:
                         errors.append(f"{at}: rx payload is not an air frame's PSDU + FCS from this scenario")
             if "at" in st and st["at"]["step"] not in ids:

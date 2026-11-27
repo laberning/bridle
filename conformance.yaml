@@ -9,100 +9,100 @@ checks:
     name: Boot handshake
     criterion: '`ready` within 2 s of reset, valid fields, every required info TLV (§4), one `radio` TLV per radio with the descriptor fields of §4, `fw_version` and `board` within their bounds (§4); `hello` answered with `cmd_seq`'
     independent_confirmation: false
-  - id: C8
+  - id: C2
     group: common
     name: Ordering
-    criterion: At 200 frames/s of background traffic, no `rx` follows the `tx_done` of a transmission it preceded
+    criterion: At 200 frames/s of background traffic, no `rx_frame` follows the `tx_done` of a transmission it preceded
     independent_confirmation: false
-  - id: C9
+  - id: C3
     group: common
     name: Robustness
-    criterion: Invalid vectors, random bytes and oversize frames never hang the firmware; `link_err` counts them
+    criterion: Invalid vectors, random bytes and oversize link frames never hang the firmware; `link_err` counts them
     independent_confirmation: false
-  - id: C10
+  - id: C4
     group: common
     name: Overflow
     criterion: 'With the host not draining: `rx_overflow` is reported afterwards; replies are never lost, those to commands sent behind the flood included (eight `get_stats` after the queue is full, more replies waiting than a fixed reserve holds, §6)'
     independent_confirmation: false
-  - id: C11
+  - id: C5
     group: common
     name: Params
     criterion: An unknown TLV, or a retired param id (§4), → one `error(unsupported)` naming it, nothing applied; on a configured radio, `set_params(phy_profile, <bad TLV>)` → one `error` naming the bad TLV and no `params_ack`, after which `rx_on` is answered `ack`, not `not_configured` (the profile reset did not apply); an out-of-range TX power is clamped and echoed; a bad radio index → `no_such_radio`
     independent_confirmation: false
-  - id: C12
+  - id: C6
     group: common
     name: Codec
     criterion: Every valid vector in `vectors.yaml` decodes to its fields and encodes to its bytes; every invalid vector is rejected
     independent_confirmation: false
-  - id: C14
+  - id: C7
     group: common
     name: USB CDC-ACM binding and host link (only with device cap `usb_cdc`)
     criterion: After the port opens, `hello` is answered with `ready`; `soft_reset` reboots and a following `hello` is answered; with a command first received on UART, a command on USB gets `error(link_in_use)` and no events arrive there, and vice versa. Closing the USB port releases the claim and idles the radios at once. After 60 s without a command, a non-`hello` command on the other link is still refused; its `hello` takes over and is answered with `ready` (`reset_cause` `link_takeover`, counter 0), the radios are unconfigured, and the old link gets `link_in_use`. A host link silent for more than 60 s keeps working while the other link stays quiet
     independent_confirmation: false
-  - id: C16
+  - id: C8
     group: common
     name: Debug text
-    criterion: 'With `log` enabled and the host not draining: `log` events are dropped before any `rx`, `stats.log_dropped` counts them, and every reply still arrives; a release build sends no `info` or `debug` level'
+    criterion: 'With `log` enabled and the host not draining: `log` events are dropped before any `rx_frame`, `stats.log_dropped` counts them, and every reply still arrives; a release build sends no `info` or `debug` level'
     independent_confirmation: false
-  - id: C17
+  - id: C9
     group: common
     name: Command errors
-    criterion: 'Each answered with exactly the error §2.2 names: an undefined `msg_type` at the top of the command range → `unknown_type`; an `rx_on` two bytes short → `bad_length`; type `0x0B` → `unknown_type`; an `enter_bootloader` with a wrong magic → `bad_length` and no reboot; `rx_on` and `get_rssi` to an unconfigured radio → `not_configured`; `get_rssi` to a configured radio that is idle → `not_receiving`; an `ack` for `idle`, `rx_on` and `rx_scan`; `unsupported` naming the missing capability''s bit (reported as not run when the radio has every capability the check can ask for); on a configured radio, a `tx` one byte over `max_payload` → `payload_too_long` with nothing sent, and (radio cap `rx_scan`) an `rx_scan` with a 100 µs dwell → `param_range`; and (802.15.4 with caps `strobe` and `scheduled_tx`) a `set_params` during a strobe → `busy`, nothing applied, and the `tx` still gets its `tx_done`, and a `tx` with `at_time` and a strobe whose first frame would lie before the command → `param_range` naming `t_main_us`; and (scenario `tx_while_transmitting_is_busy`) a `tx` during a transmission → `busy`, with the first `tx` still getting its `tx_done`; and a refused command changes nothing (§2.2): on a radio receiving since an `rx_on`, after the unsupported, `payload_too_long` and `param_range` refusals above a `get_rssi` is answered `rssi`, not `not_receiving`'
+    criterion: 'Each answered with exactly the error §2.2 names: an undefined `msg_type` at the top of the command range → `unknown_type`; an `rx_on` two bytes short → `malformed`; type `0x0B` → `unknown_type`; an `enter_bootloader` with a wrong magic → `malformed` and no reboot; `rx_on` and `get_rssi` to an unconfigured radio → `not_configured`; `get_rssi` to a configured radio that is idle → `not_receiving`; an `ack` for `idle`, `rx_on` and `rx_scan`; `unsupported` naming the missing capability''s bit (reported as not run when the radio has every capability the check can ask for); on a configured radio, a `tx` one byte over `max_payload_bytes` → `payload_too_long` with nothing sent, and (radio cap `rx_scan`) an `rx_scan` with a 100 µs dwell → `out_of_range`; and (802.15.4 with caps `strobe` and `at_time`) a `set_params` during a strobe → `radio_busy`, nothing applied, and the `tx` still gets its `tx_done`, and a `tx` with `at_time` and a strobe whose first frame would lie before the command → `out_of_range` naming `t_main_start_us`; and (scenario `tx_while_transmitting_is_busy`) a `tx` during a transmission → `radio_busy`, with the first `tx` still getting its `tx_done`; and a refused command changes nothing (§2.2): on a radio receiving since an `rx_on`, after the unsupported, `payload_too_long` and `out_of_range` refusals above a `get_rssi` is answered `rssi`, not `not_receiving`'
     independent_confirmation: false
-  - id: C18
+  - id: C10
     group: common
     name: Single-radio activity (only with two radios and no device cap `concurrent_radios`)
     criterion: 'Scenario `single_radio_activity`: after `rx_on` to radio 1, radio 0 reports no frame; after `rx_on` to radio 0, radio 1 reports none; the radio addressed last receives'
     independent_confirmation: false
-  - id: C2
+  - id: Q1
     group: ieee802154_oqpsk_250k
     name: Custom SFD (every 802.15.4 radio)
     criterion: Receives frames sent with SFD `0x56`; does **not** report frames sent with `0xA7`
     independent_confirmation: true
-  - id: C3
+  - id: Q2
     group: ieee802154_oqpsk_250k
     name: FCS (every 802.15.4 radio)
-    criterion: A corrupted FCS never yields CRC state `ok`
+    criterion: A corrupted FCS never yields FCS state `ok`
     independent_confirmation: false
-  - id: C4
+  - id: Q3
     group: ieee802154_oqpsk_250k
     name: TX
     criterion: The reference receiver sees exactly the payload + a correct FCS and PHR
     independent_confirmation: true
-  - id: C5
+  - id: Q4
     group: ieee802154_oqpsk_250k
     name: Strobe
-    criterion: 'Vector `tx_io_wake_strobe`: 510 frames, start-to-start 1 000 µs ± `strobe_jitter_us` (≤ 50 µs) with no accumulated drift (frame 509 within `strobe_jitter_us` of its nominal time), counters 509 … 0, main frame `main_gap_ns` after the last strobe frame''s start, `strobe_late = 0`'
+    criterion: 'Vector `tx_io2g4_wake_strobe`: 510 frames, start-to-start 1 000 µs ± `strobe_jitter_us` (≤ 50 µs) with no accumulated drift (frame 509 within `strobe_jitter_us` of its nominal time), counters 509 … 0, main frame `main_gap_ns` after the last strobe frame''s start, `strobe_late = 0`'
     independent_confirmation: true
-  - id: C6
+  - id: Q5
     group: ieee802154_oqpsk_250k
     name: Turnaround
     criterion: With `then_rx`, a reply that starts the profile's turnaround bound (§4 table) after the main frame ends is received
     independent_confirmation: false
-  - id: C7
+  - id: Q6
     group: ieee802154_oqpsk_250k
     name: Retune guard and command timing
-    criterion: '`rx_on` to another frequency during a reception is acked at once and applied after the frame; a newer `rx_on` replaces the pending retune and one to the current frequency cancels it; an `rx_on` with `force` to the frequency the radio is on drops nothing (no `rx_abort`, the frame in progress is received) and cancels a pending retune, and one to another frequency replaces it (scenarios `forced_rx_on_to_the_current_frequency_keeps_the_frame`, `forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune` and `forced_rx_on_replaces_a_waiting_retune`); with `force` the retune is immediate and the frame is `rx_abort(forced_retune)`; `idle` during a reception is acked and drops the frame with neither `rx` nor `rx_abort`; `rx_on`, `idle` and `rx_scan` during a transmission are acked at once and applied after it; a later command replaces one that waits and a refused one does not (§2.2, scenarios `a_later_command_replaces_one_that_waits` and `a_refused_command_leaves_a_waiting_one_waiting`); a frame that starts just after the profile''s `rx_on` start latency is received'
+    criterion: '`rx_on` to another frequency during a reception is acked at once and applied after the frame; a newer `rx_on` replaces the waiting retune and one to the current frequency cancels it; an `rx_on` with `force` to the frequency the radio is on drops nothing (no `rx_abort`, the frame in progress is received) and cancels a waiting retune, and one to another frequency replaces it (scenarios `forced_rx_on_to_the_current_frequency_keeps_the_frame`, `forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune` and `forced_rx_on_replaces_a_waiting_retune`); with `force` the retune is immediate and the frame is `rx_abort(forced_retune)`; `idle` during a reception is acked and drops the frame with neither `rx_frame` nor `rx_abort`; `rx_on`, `idle` and `rx_scan` during a transmission are acked at once and applied after it; a later command replaces one that waits and a refused one does not (§2.2, scenarios `a_later_command_replaces_one_that_waits` and `a_refused_command_leaves_a_waiting_one_waiting`); a frame that starts just after the profile''s `rx_on` start latency is received'
     independent_confirmation: false
-  - id: C13
+  - id: Q7
     group: ieee802154_oqpsk_250k
     name: Scan
-    criterion: Vector `rx_scan_io_idle`. A reference radio sends an 8-frame train (vector `tx_io_short_wake_strobe`) and its main frame, on each listed frequency in turn, 30 times at random phase. Every main frame is received, no strobe frame after the first received one is missed, and scanning resumes after `hold_us`
+    criterion: Vector `rx_scan_io2g4_idle`. A reference radio sends an 8-frame train (vector `tx_io2g4_short_wake_strobe`) and its main frame, on each listed frequency in turn, 30 times at random phase. Every main frame is received, no strobe frame after the first received one is missed, and scanning resumes after `hold_us`
     independent_confirmation: false
-  - id: C15
+  - id: Q8
     group: ieee802154_oqpsk_250k
     name: Clear-channel check (only with radio cap `cca`)
     criterion: 'Vector `tx_cca`. With the reference radio sending a continuous frame train on `freq_hz` at least 10 dB above the threshold: `error(channel_busy)` with a plausible level, judged from the port''s reply. That the port sent nothing on the air while the carrier is on is judged only where the air driver can listen during it (the lockstep simulator): a reference radio cannot receive while it sends the carrier itself, so on a reference-radio bench that part is not observed and not judged, and the result line names it (ADR 0012). With the channel quiet: the frame is sent within the start-latency bound. While `rx_scan` has the radio on another frequency, the check still measures `freq_hz`. A carrier has gaps a clear-channel check may sample, so the runner repeats a case in which the frame went out up to the driver''s number of attempts, and reports for each case how many attempts it took and why each earlier one failed'
     independent_confirmation: false
-  - id: C19
+  - id: Q9
     group: ieee802154_oqpsk_250k
     name: Short frames
-    criterion: 'Vector `set_params_io2g4_min_psdu` (`rx_min_psdu` 6) is accepted and echoed, with `frame_start`, CRC-error `rx` and `rx_abort` enabled. A reference radio sends a strobe of 510 frames of 5 bytes (vector `tx_io_wake_strobe`''s schedule) and its main frame: the host gets the main frame''s `frame_start` and `rx` and no other event, `stats.rx_short` rises by the strobe frames the radio heard (at least 98 percent of them), `stats.rx_ok` by one and `rx_crc_err` and `rx_abort` not at all. A frame of exactly 6 bytes is reported. `rx_min_psdu` 128 is `param_range` naming the param, and on a `gfsk_raw` radio the param is `unsupported`'
+    criterion: 'Vector `set_params_io2g4_min_psdu` (`rx_min_psdu` 6) is accepted and echoed, with `rx_start`, `rx_frame` with a bad FCS and `rx_abort` enabled. A reference radio sends a strobe of 510 frames of 5 bytes (vector `tx_io2g4_wake_strobe`''s schedule) and its main frame: the host gets the main frame''s `rx_start` and `rx_frame` and no other event, `stats.rx_short` rises by the strobe frames the radio heard (at least 98 percent of them), `stats.rx_ok` by one and `rx_fcs_bad` and `rx_abort` not at all. A frame of exactly 6 bytes is reported. `rx_min_psdu` 128 is `out_of_range` naming the param, and on a `gfsk_raw` radio the param is `unsupported`'
     independent_confirmation: false
-  - id: C20
+  - id: Q10
     group: ieee802154_oqpsk_250k
     name: Signal reading
-    criterion: 'Vector `rssi`. With a quiet channel the median of five `get_rssi` readings, 40 ms apart, is below the vector `tx_cca` threshold. With the reference radio sending a continuous frame train at least 10 dB above it, switched on when the command arrives, a `get_rssi` right after an `rx_on` that retunes to the carrier''s frequency, one right after a `tx` with `then_rx` on it (in lockstep the carrier starts after the send, so a level held over from before it reads quiet), one on a channel the radio has listened on for 500 ms, and (radio cap `rx_scan`) one during an `rx_scan` over that frequency all answer `rssi` (a reading, not a cached level or a level that means "no reading"). In each of these cases five readings are taken in a row, 40 ms apart, while the carrier is on: the first reading and at least four of the five are at or above the threshold (the window''s lower edge), and the median of the five is at most the carrier''s level plus the carrier''s overshoot and 10 dB (the upper edge), so a foreign signal that lifts a reading or two above the upper edge cannot fail a port, nor can a gap in the carrier that drops one later reading below the lower edge, while a first reading below the lower edge fails it, and so do two later ones (the reasoning is in ADR 0009). The runner repeats a case up to the driver''s number of attempts when its readings break the lower-edge rule and reports for each case how many attempts it took and why each earlier one failed. Each reply comes within the profile''s `get_rssi` reply bound (§4 table), plus the link''s own latency when the runner is not in lockstep. While the bound is pending the runner reports the longest reply and does not judge it. The carrier may come from the external transmitter (`--ref-cmd`, §11) in place of the reference radio. Forced retune (§3.1): the radio listening on the carrier''s frequency with `frame_start`, `crc_error_rx` and `rx_abort` enabled, the carrier on and the radio having reported it with `frame_start`, an `rx_on` with `force` to another frequency, followed at once by a `get_rssi`, makes the reception in progress an `rx_abort` with reason `forced_retune` on the carrier''s frequency, and the `get_rssi` is answered `rssi` (a retune that waits for the frame would answer `busy`) within the profile''s bound, counted as for the other cases. The `rx_on` follows the radio''s report of the carrier by a seeded random delay of up to one strobe period (the seed of the random phase of C13), so that the attempts are independent of each other. The radio''s events on the carrier''s frequency tell whether a reception was in progress when the retune came: one that began with `frame_start` and had no `rx` or `rx_abort` yet. A port that cuts it without an `rx_abort(forced_retune)` on that frequency, or reports it with another reason, fails the case at once. A command that lands where no reception is in progress (the last one ended with its `rx`, with `rx_abort(no_sync_after_preamble)`, or with another `rx_abort` that came before the `ack` of the `rx_on`, which the radio queues before any effect of the command: between two frames of the strobe, or in the preamble before the next SFD) has nothing to abort, so that attempt is not judged and the case is taken again, up to 5 attempts, and it fails when none found a reception in progress. ADR 0009 derives the share of such attempts on the reference radio''s carrier, 16.4 %; the result line says how many attempts found no reception in progress. A carrier from `--ref-cmd` that gives an 802.15.4 radio no `frame_start` (it may be unmodulated, or a preamble only) leaves this case not judged: the check is then skipped with that reason, never passed (ADR 0012), and the result line says which other parts were observed and held; any other carrier that the radio does not report fails the case. Scenario `get_rssi_during_the_shortest_scan_dwell`: a reading during a scan over two frequencies with a 200 µs dwell is answered within the scenario''s deadline and the scan goes on. Scenarios `get_rssi_behind_a_waiting_retune_is_busy` and `get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(busy)` at once, and a reading follows once the frame is over'
+    criterion: 'Vector `rssi`. With a quiet channel the median of five `get_rssi` readings, 40 ms apart, is below the vector `tx_cca` threshold. With the reference radio sending a continuous frame train at least 10 dB above it, switched on when the command arrives, a `get_rssi` right after an `rx_on` that retunes to the carrier''s frequency, one right after a `tx` with `then_rx` on it (in lockstep the carrier starts after the send, so a level held over from before it reads quiet), one on a channel the radio has listened on for 500 ms, and (radio cap `rx_scan`) one during an `rx_scan` over that frequency all answer `rssi` (a reading, not a cached level or a level that means "no reading"). In each of these cases five readings are taken in a row, 40 ms apart, while the carrier is on: the first reading and at least four of the five are at or above the threshold (the window''s lower edge), and the median of the five is at most the carrier''s level plus the carrier''s overshoot and 10 dB (the upper edge), so a foreign signal that lifts a reading or two above the upper edge cannot fail a port, nor can a gap in the carrier that drops one later reading below the lower edge, while a first reading below the lower edge fails it, and so do two later ones (the reasoning is in ADR 0009). The runner repeats a case up to the driver''s number of attempts when its readings break the lower-edge rule and reports for each case how many attempts it took and why each earlier one failed. Each reply comes within the profile''s `get_rssi` reply bound (§4 table), plus the link''s own latency when the runner is not in lockstep. While the bound is pending the runner reports the longest reply and does not judge it. The carrier may come from the external transmitter (`--ref-cmd`, §11) in place of the reference radio. Forced retune (§3.1): the radio listening on the carrier''s frequency with `rx_start`, `rx_fcs_bad` and `rx_abort` enabled, the carrier on and the radio having reported it with `rx_start`, an `rx_on` with `force` to another frequency, followed at once by a `get_rssi`, makes the reception in progress an `rx_abort` with reason `forced_retune` on the carrier''s frequency, and the `get_rssi` is answered `rssi` (a retune that waits for the frame would answer `radio_busy`) within the profile''s bound, counted as for the other cases. The `rx_on` follows the radio''s report of the carrier by a seeded random delay of up to one strobe period (the seed of the random phase of Q7), so that the attempts are independent of each other. The radio''s events on the carrier''s frequency tell whether a reception was in progress when the retune came: one that began with `rx_start` and had no `rx_frame` or `rx_abort` yet. A port that cuts it without an `rx_abort(forced_retune)` on that frequency, or reports it with another reason, fails the case at once. A command that lands where no reception is in progress (the last one ended with its `rx_frame`, with `rx_abort(no_sync_after_preamble)`, or with another `rx_abort` that came before the `ack` of the `rx_on`, which the radio queues before any effect of the command: between two frames of the strobe, or in the preamble before the next SFD) has nothing to abort, so that attempt is not judged and the case is taken again, up to 5 attempts, and it fails when none found a reception in progress. ADR 0009 derives the share of such attempts on the reference radio''s carrier, 16.4 %; the result line says how many attempts found no reception in progress. A carrier from `--ref-cmd` that gives an 802.15.4 radio no `rx_start` (it may be unmodulated, or a preamble only) leaves this case not judged: the check is then skipped with that reason, never passed (ADR 0012), and the result line says which other parts were observed and held; any other carrier that the radio does not report fails the case. Scenario `get_rssi_during_the_shortest_scan_dwell`: a reading during a scan over two frequencies with a 200 µs dwell is answered within the scenario''s deadline and the scan goes on. Scenarios `get_rssi_behind_a_waiting_retune_is_busy` and `get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(radio_busy)` at once, and a reading follows once the frame is over'
     independent_confirmation: false
   - id: F1
     group: gfsk_raw
@@ -122,17 +122,17 @@ checks:
   - id: F4
     group: gfsk_raw
     name: RX
-    criterion: A frame sent by the reference radio arrives as `rx` with exactly `rx_len` bytes after the sync word, CRC state `not_checked`
+    criterion: A frame sent by the reference radio arrives as `rx_frame` with exactly `rx_capture_bytes` bytes after the sync word, FCS state `not_checked`
     independent_confirmation: false
   - id: F5
     group: gfsk_raw
     name: Preamble event and timeout (every `gfsk_raw` radio)
-    criterion: A preamble with no sync word gives `frame_start(stage preamble)` and then `rx_abort(no_sync_after_preamble)` no sooner than `sync_timeout_us` after it, and no other event
+    criterion: A preamble with no sync word gives `rx_start(stage preamble)` and then `rx_abort(no_sync_after_preamble)` no sooner than `sync_timeout_us` after it, and no other event
     independent_confirmation: false
   - id: F6
     group: gfsk_raw
     name: Retune guard and start latency
-    criterion: '`rx_on` to another frequency while a preamble is being received is acked at once and applied when the frame ends or aborts; an `rx_on` with `force` to the frequency the radio is on drops nothing and cancels a pending retune, and one to another frequency replaces it, while a preamble is being received (scenarios `gfsk_forced_rx_on_to_the_current_frequency_keeps_the_preamble`, `gfsk_forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune` and `gfsk_forced_rx_on_replaces_a_waiting_retune`); a frame that starts just after the profile''s `rx_on` start latency is received'
+    criterion: '`rx_on` to another frequency while a preamble is being received is acked at once and applied when the frame ends or aborts; an `rx_on` with `force` to the frequency the radio is on drops nothing and cancels a waiting retune, and one to another frequency replaces it, while a preamble is being received (scenarios `gfsk_forced_rx_on_to_the_current_frequency_keeps_the_preamble`, `gfsk_forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune` and `gfsk_forced_rx_on_replaces_a_waiting_retune`); a frame that starts just after the profile''s `rx_on` start latency is received'
     independent_confirmation: false
   - id: F7
     group: gfsk_raw
@@ -142,7 +142,7 @@ checks:
   - id: F8
     group: gfsk_raw
     name: Clear-channel check (only with radio cap `cca`)
-    criterion: 'As C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio or, when it cannot send `gfsk_raw`, the external transmitter (`--ref-cmd`, §11). With the reference radio the runner reports the start latency and does not judge it: a chip''s own figure is a measurement, and scenario `gfsk_cca_busy_and_clear` is where a simulator is held to the bound of §5. The air is watched by the reference radio when it receives `gfsk_raw`, otherwise by the external watcher (`--watch-cmd`, §11), which judges two counts: no transmission of the port while the carrier is on (apart from the retried attempts that a `tx_done` accounts for), and exactly one transmission in the window on the quiet channel when the port replied `tx_done`, by count and not decoded, so none and two or more fail; a watcher that did not observe (it failed, timed out or gave an unusable report) skips the check, and one that saw nothing where a frame was expected fails it. With the watcher the result line says that the start latency is not measured. With neither the check is skipped'
+    criterion: 'As Q8, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio or, when it cannot send `gfsk_raw`, the external transmitter (`--ref-cmd`, §11). With the reference radio the runner reports the start latency and does not judge it: a chip''s own figure is a measurement, and scenario `gfsk_cca_busy_and_clear` is where a simulator is held to the bound of §5. The air is watched by the reference radio when it receives `gfsk_raw`, otherwise by the external watcher (`--watch-cmd`, §11), which judges two counts: no transmission of the port while the carrier is on (apart from the retried attempts that a `tx_done` accounts for), and exactly one transmission in the window on the quiet channel when the port replied `tx_done`, by count and not decoded, so none and two or more fail; a watcher that did not observe (it failed, timed out or gave an unusable report) skips the check, and one that saw nothing where a frame was expected fails it. With the watcher the result line says that the start latency is not measured. With neither the check is skipped'
     independent_confirmation: false
   - id: F9
     group: gfsk_raw
@@ -152,5 +152,5 @@ checks:
   - id: F10
     group: gfsk_raw
     name: Signal reading
-    criterion: 'As C20, with the same rule for its readings, and with a `gfsk_raw` carrier (a preamble with no sync word) of at least 10 dB above the 868 MHz threshold of F8, on the command channel, and the retune to the third channel of vector `rx_scan_io868_idle`. The reply is judged against the `gfsk_raw` bound of the §4 table. The forced retune of C20 runs on the preamble: the carrier holds the radio in a reception from preamble detection (`frame_start` with stage `preamble`) on the command channel for `sync_timeout_us`, and the `rx_abort(forced_retune)` ends that hold; a forced retune in the moment after a hold ran out (its `rx_abort(no_sync_after_preamble)`) and before the radio detects the preamble again finds no reception in progress and is taken again, as in C20; a preamble the radio does not report fails the case, a carrier of `--ref-cmd` included (§11 names the preamble it must be). The carrier comes from the reference radio when it sends `gfsk_raw`, otherwise from the external transmitter (`--ref-cmd`, §11); with neither the check is skipped. Scenario `gfsk_get_rssi_during_the_shortest_scan_dwell`: the same with a carrier on both frequencies from before the command, which every fresh reading sees however long the radio takes for it; a radio whose reading outlasts the dwell extends it once. Scenarios `gfsk_get_rssi_behind_a_waiting_retune_is_busy` and `gfsk_get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(busy)` at once, and a reading follows once the frame is over'
+    criterion: 'As Q10, with the same rule for its readings, and with a `gfsk_raw` carrier (a preamble with no sync word) of at least 10 dB above the 868 MHz threshold of F8, on the command channel, and the retune to the third channel of vector `rx_scan_io868_idle`. The reply is judged against the `gfsk_raw` bound of the §4 table. The forced retune of Q10 runs on the preamble: the carrier holds the radio in a reception from preamble detection (`rx_start` with stage `preamble`) on the command channel for `sync_timeout_us`, and the `rx_abort(forced_retune)` ends that hold; a forced retune in the moment after a hold ran out (its `rx_abort(no_sync_after_preamble)`) and before the radio detects the preamble again finds no reception in progress and is taken again, as in Q10; a preamble the radio does not report fails the case, a carrier of `--ref-cmd` included (§11 names the preamble it must be). The carrier comes from the reference radio when it sends `gfsk_raw`, otherwise from the external transmitter (`--ref-cmd`, §11); with neither the check is skipped. Scenario `gfsk_get_rssi_during_the_shortest_scan_dwell`: the same with a carrier on both frequencies from before the command, which every fresh reading sees however long the radio takes for it; a radio whose reading outlasts the dwell extends it once. Scenarios `gfsk_get_rssi_behind_a_waiting_retune_is_busy` and `gfsk_get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(radio_busy)` at once, and a reading follows once the frame is over'
     independent_confirmation: false

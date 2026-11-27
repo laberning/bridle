@@ -95,7 +95,7 @@ class WireGuard(unittest.TestCase):
         self.edit("bridle.ksy", change)
         code, out = self.run_guard()
         self.assertEqual(code, 1, out)
-        self.assertIn("bridle_enums.h", out)
+        self.assertIn("bridle_protocol.h", out)
 
     def test_an_edited_gfsk_raw_scenario_step_fails(self):
         self.tag()

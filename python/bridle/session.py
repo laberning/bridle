@@ -100,7 +100,7 @@ def _header(messages: list[dict], host_version: str | None) -> dict:
         return next((item["value"] for item in info if item["id"] == name), None)
 
     return {"host_version": host_version, "firmware_version": first("fw_version"), "board": first("board"),
-            "chip_id": ready["chip_id"] if ready else None,
+            "mcu": ready["mcu"] if ready else None,
             "proto": f"{ready['proto_major']}.{ready['proto_minor']}" if ready else None,
             "reset_cause": first("reset_cause"),
             "radios": [item["value"] for item in info if item["id"] == "radio"]}
@@ -121,7 +121,7 @@ def from_log(text: str, host_version: str | None = None, source: dict | None = N
             if direction != "host_to_coproc":
                 raise TraceError(f"line {line_no}: message {decoded.hex()} does not decode: {exc}") from exc
             # A command whose body does not match its layout is one the co-processor answers
-            # `bad_length` (README.md §2.2). It stays in the conversation by its type number, like a
+            # `malformed` (README.md §2.2). It stays in the conversation by its type number, like a
             # type the spec does not define, so that the answer has something to answer.
             try:
                 msg_type, seq, _ = bridle.parse_message(decoded)
@@ -138,6 +138,12 @@ def from_log(text: str, host_version: str | None = None, source: dict | None = N
 
 
 # === The linter ===
+
+def _event_time(name: str, fields: dict) -> int:
+    """The co-processor time a reception event carries: `rx_frame` names it `t_sync_us`, `rx_start` and
+    `rx_abort` name it `t_us` (spec §3.2)."""
+    return fields["t_sync_us"] if name == "rx_frame" else fields["t_us"]
+
 
 def _after(a: int, b: int) -> bool:
     """True when co-processor time `a` is later than `b` on the wrapping u32 µs clock."""
@@ -233,27 +239,27 @@ class _Linter:
         if boot or takeover:
             self.boot(index, msg)
         elif self.last_event_seq is not None and msg["seq"] != (self.last_event_seq + 1) % 256:
-            self.flag(index, "counter", f"event counter goes from {self.last_event_seq} to {msg['seq']}")
+            self.flag(index, "counter", f"message counter goes from {self.last_event_seq} to {msg['seq']}")
         self.last_event_seq = msg["seq"]
         if "cmd_seq" in f and f["cmd_seq"] != 0:
             self.reply(index, name, f)
         elif "cmd_seq" in f and not boot and not (name == "error" and f["code"] == "radio_fault"):
             self.flag(index, "cmd_seq", f"{name} carries cmd_seq 0, which only the boot ready and a radio_fault error may")
         radio = f.get("radio")
-        if name in ("frame_start", "rx", "rx_abort"):
+        if name in ("rx_start", "rx_frame", "rx_abort"):
             # An rx the ordering rule already explains would read as time running back as well.
             if not self.during_own_tx(index, name, f):
-                self.monotonic(index, radio, f["t_us"])
+                self.monotonic(index, radio, _event_time(name, f))
             if name == "rx_abort" and f["reason"] == "forced_retune" and radio not in self.forced_retune:
                 self.flag(index, "retune", f"rx_abort(forced_retune) on radio {radio} without a forced rx_on")
-            if name != "frame_start":
+            if name != "rx_start":
                 self.forced_retune.discard(radio)
         elif name == "tx_done":
             self.tx_done(index, f)
 
     def boot(self, index: int, msg: dict) -> None:
         if msg["seq"] != 0:
-            self.flag(index, "counter", f"a boot ready carries event counter {msg['seq']}, not 0")
+            self.flag(index, "counter", f"a boot ready carries message counter {msg['seq']}, not 0")
         if self.messages[index]["fields"].get("cmd_seq") == 0:
             self.last_command_ms = msg["host_ms"]  # the host starts over after a boot
         for command in self.commands.values():
@@ -297,23 +303,24 @@ class _Linter:
         self.last_t[radio] = (t_us, self.messages[index]["host_ms"])
 
     def during_own_tx(self, index: int, name: str, f: dict) -> bool:
-        """Flag an rx after a tx_done that the ordering rule (§6) puts before it; True if flagged."""
+        """Flag an rx_frame after a tx_done that the ordering rule (§6) puts before it; True if flagged."""
         window = self.tx_windows.get(f["radio"])
         if window is None:
             return False
         start, end, done_ms = window
         # The window serves until a frame after the transmission's end is seen, or until `t_us` can no
         # longer be compared with it (NEARBY_MS).
-        if not self.nearby(index, done_ms) or _after(f["t_us"], end):
+        at = _event_time(name, f)
+        if not self.nearby(index, done_ms) or _after(at, end):
             del self.tx_windows[f["radio"]]
             return False
-        if name != "rx":
+        if name != "rx_frame":
             return False
-        if _after(start, f["t_us"]):
-            self.flag(index, "ordering", f"rx of a frame at {f['t_us']} µs follows the tx_done of a transmission "
+        if _after(start, at):
+            self.flag(index, "ordering", f"rx_frame of a frame at {at} µs follows the tx_done of a transmission "
                                          f"that started at {start} µs")
-        elif not _after(f["t_us"], end):
-            self.flag(index, "ordering", f"radio {f['radio']} reports a frame at {f['t_us']} µs during its own "
+        elif not _after(at, end):
+            self.flag(index, "ordering", f"radio {f['radio']} reports a frame at {at} µs during its own "
                                          f"transmission ({start}..{end} µs)")
         else:
             return False
@@ -369,8 +376,10 @@ def hex_problems(recording: dict) -> list[str]:
     """What is wrong with the `hex` of a recording's messages: a hex string that does not frame (a CRC that
     does not match, as after an edit by hand) or that decodes to something other than the recorded type, seq and
     fields. A host command kept without fields because its body does not decode (README.md §12.1) must still frame."""
+    from . import migrate  # here, not at the top: migrate reads recordings through this module's schema
+
     problems = []
-    for index, msg in enumerate(recording["messages"]):
+    for index, msg in enumerate(migrate.in_current_names(recording)["messages"]):
         try:
             decoded = bytes.fromhex(msg["hex"])
             try:
@@ -389,6 +398,18 @@ def hex_problems(recording: dict) -> list[str]:
     return problems
 
 
+def _named_for_schema(recording):
+    """A recording as session.schema.yaml names its keys: one made before 0.9 keeps the names of its version on
+    disk and is renamed for the check (migrate.in_current_names). Anything that is not a recording is returned as
+    it is, for the schema to refuse."""
+    from . import migrate
+
+    try:
+        return migrate.in_current_names(recording)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return recording
+
+
 def validate_files(paths: list[Path]) -> int:
     """Check recordings against session.schema.yaml and their `hex` against their fields; 0 when all are valid,
     1 otherwise."""
@@ -399,7 +420,7 @@ def validate_files(paths: list[Path]) -> int:
     for path in paths:
         recording = yaml.safe_load(path.read_text(encoding="utf-8"))
         try:
-            jsonschema.validate(recording, schema)
+            jsonschema.validate(_named_for_schema(recording), schema)
         except jsonschema.ValidationError as exc:
             print(f"{path}: {'/'.join(str(p) for p in exc.absolute_path) or '<root>'}: {exc.message}")
             status = 1

@@ -16,7 +16,7 @@ from bridle import conformance
 from bridle import session
 from bridle.testing import fake_world, stub_coproc
 
-EVENT_MASK = {"frame_start": True, "crc_error_rx": True}
+EVENT_MASK = {"rx_start": True, "rx_fcs_bad": True}
 
 
 class Trace(unittest.TestCase):
@@ -184,7 +184,7 @@ class SetUp(unittest.TestCase):
         benchkit.set_up(peer, radio, 0x56, bridle.CH20, listen=True, event_mask=EVENT_MASK)
         peer.drain()
         self.assertEqual((world.dut.sfd, world.dut.freq, world.dut.listening), (0x56, bridle.CH20, True))
-        self.assertEqual(world.dut.event_mask, {"frame_start", "crc_error_rx"})
+        self.assertEqual(world.dut.event_mask, {"rx_start", "rx_fcs_bad"})
 
     def test_without_listen_no_rx_on_is_sent(self):
         world = fake_world.World()
@@ -197,7 +197,7 @@ class SetUp(unittest.TestCase):
     def test_a_refused_set_params_is_a_bench_error(self):
         class Refuses(fake_world.FakeCoproc):
             def _set_params(self, seq, f):
-                self.emit("error", {"cmd_seq": seq, "code": "param_range", "detail": 0})
+                self.emit("error", {"cmd_seq": seq, "code": "out_of_range", "detail": 0})
         world = fake_world.World()
         world.dut = Refuses(world, "device", epoch_us=0)
         peer = conformance.Peer(world.dut)
@@ -206,8 +206,8 @@ class SetUp(unittest.TestCase):
             benchkit.set_up(peer, radio, 0x56, bridle.CH20, listen=True, event_mask={})
 
     def test_a_refused_rx_on_is_a_bench_error_naming_the_code(self):
-        errors = [conformance.Message("error", 1, {"code": "param_range", "detail": 7}, 0.0)]
-        with self.assertRaisesRegex(benchkit.BenchError, r"rx_on refused: param_range \(detail 7\)"):
+        errors = [conformance.Message("error", 1, {"code": "out_of_range", "detail": 7}, 0.0)]
+        with self.assertRaisesRegex(benchkit.BenchError, r"rx_on refused: out_of_range \(detail 7\)"):
             benchkit.refuse_on_error("rx_on", errors)
         benchkit.refuse_on_error("rx_on", [])  # no error: nothing raised
 

@@ -6,7 +6,7 @@
                                                           the same, with a second co-processor on REF as
                                                           the reference radio: every air-side check runs
                                                           on hardware; --port2 is the DUT's second link
-                                                          (C14)
+                                                          (C7)
     bridle-conformance --exec CMD [ARG...]                    a co-processor as a subprocess speaking
                                                           Bridle on its stdin/stdout (a simulator)
     bridle-conformance --sim CMD [ARG...]                     a simulated co-processor run in lockstep over
@@ -28,10 +28,10 @@
 
 Options: --path-loss-db N (with --ref-port: the bench's loss between the two radios, so a level asked
 of the reference radio is the level the co-processor hears; default 40; --frame-level-dbm N: the level
-frames are sent at when a check names none, default the strongest the reference radio can make), --checks C1,C11 (default: all), --scenarios NAME,... (default: all), --slack-ms N (link
+frames are sent at when a check names none, default the strongest the reference radio can make), --checks C1,C5 (default: all), --scenarios NAME,... (default: all), --slack-ms N (link
 latency allowed on top of every scenario deadline, default 20; 0 under --sim), --expect FILE
 (compare the results with an expected-results file and fail on any difference), --release-build
-(the co-processor is a release build: check C16 also requires that it sends no `info` or `debug`
+(the co-processor is a release build: check C8 also requires that it sends no `info` or `debug`
 log).
 
 Runs every check of conformance.yaml (README.md §11) and every scenario of scenarios.yaml that the link can
@@ -73,7 +73,7 @@ from . import session
 
 def profile_entry(profile: str) -> dict:
     """The .ksy `phy_profile` entry of a profile: what every radio with it does (`-events`,
-    `-turnaround-us`, `-preamble`)."""
+    `-then-rx-turnaround-us`, `-preamble`)."""
     return next(e for e in bridle._enum_entries("phy_profile").values() if e["id"] == profile)
 
 
@@ -131,7 +131,7 @@ class Link:
         return [(self.now(), data)] if data else []
 
     def hold(self, on: bool) -> None:
-        """The host stops (or resumes) draining the link, as a busy host does (checks C10, C16)."""
+        """The host stops (or resumes) draining the link, as a busy host does (checks C4, C8)."""
         self.held = on
 
     def close(self) -> None:
@@ -218,7 +218,7 @@ class SerialLink(Link):
     def hold(self, on: bool) -> None:
         """The host stops (or resumes) draining the link. Not reading is not enough for a real port: the
         operating system goes on taking what the co-processor writes. DTR low with RTS high is what tells a USB
-        co-processor that nobody listens, so its output queues up (checks C10, C16); both low would be a close,
+        co-processor that nobody listens, so its output queues up (checks C4, C8); both low would be a close,
         which releases the host link (spec §2.1). A UART has no such lines, and the checks that need them cannot run
         on one."""
         super().hold(on)
@@ -545,7 +545,7 @@ class RefRadioAirDriver(air.AirDriver):
     """The air of a bench with a second co-processor as the reference radio (README.md §11, §12).
 
     The reference radio is any Bridle co-processor with an 802.15.4 radio that offers `strobe` and
-    `scheduled_tx`, on its own link (`ref`). The driver runs its radio at the I/O SFD, listening on
+    `at_time`, on its own link (`ref`). The driver runs its radio at the I/O SFD, listening on
     channel 20 with every frame reported, and turns the `AirDriver` calls into Bridle commands:
 
     - **Clocks.** The driver's clock is the reference radio's `t_us`, extended to 64 bits, estimated
@@ -553,7 +553,7 @@ class RefRadioAirDriver(air.AirDriver):
       latency seen wins). The co-processor under test has a clock of its own; sync() ties the two with
       a frame the reference radio sends and the co-processor receives, so to_air_us() and
       to_device_us() are as exact as the two radios' SFD timestamps, a few µs.
-    - **Frames.** `send()` becomes a `tx` with `t_main_us`, one at a time: the reference radio
+    - **Frames.** `send()` becomes a `tx` with `t_main_start_us`, one at a time: the reference radio
       refuses a `tx` while it transmits, so frames closer than SEQUENTIAL_SPACING_US cannot follow each
       other. `send_series()` sends such a train as one `tx` with a strobe, which is what a train is.
       The frames go out at the SFD they ask for (the radio has one SFD for both directions, so it
@@ -701,8 +701,8 @@ class RefRadioAirDriver(air.AirDriver):
 
     def _on_ref(self, msg: Message) -> None:
         f = msg.fields
-        if msg.name == "rx":
-            t = self._extend(f["t_us"])
+        if msg.name == "rx_frame":
+            t = self._extend(f["t_sync_us"])
             psdu = bytes.fromhex(f["payload"])
             start, sync, end = air.frame_times(t - air.SYNC_US, len(psdu) - air.FCS_BYTES)
             self._heard.append(air.AirFrame(f["freq_hz"], start, sync, end, self._sfd, psdu))
@@ -779,12 +779,12 @@ class RefRadioAirDriver(air.AirDriver):
         except CheckFailed as failed:
             raise AirLimit(f"the reference radio: {failed}") from None
         radio = next((r for r in radios if r["profiles"].get("ieee802154_oqpsk_250k")), None)
-        if radio is None or not (radio["caps"].get("strobe") and radio["caps"].get("scheduled_tx")):
-            raise AirLimit("the reference radio needs an 802.15.4 radio with caps strobe and scheduled_tx")
+        if radio is None or not (radio["caps"].get("strobe") and radio["caps"].get("at_time")):
+            raise AirLimit("the reference radio needs an 802.15.4 radio with caps strobe and at_time")
         self.radio, self.tx_power_range = radio["radio"], (radio["tx_power_min_dbm"], radio["tx_power_max_dbm"])
         self._sfd, self._power_want, self._fcs_corruption, self._fcs_armed = air.IO_SFD, None, None, False
         for params, scope in ((_vector("set_params_io2g4")["params"], self.radio),
-                              ([{"id": "event_mask", "value": {"crc_error_rx": True}}], bridle.DEVICE_SCOPE)):
+                              ([{"id": "event_mask", "value": {"rx_fcs_bad": True}}], bridle.DEVICE_SCOPE)):
             with self._refusals_as_limits("its setup"):
                 self._call("set_params", {"radio": scope, "params": params}, "params_ack")
         with self._refusals_as_limits("rx_on"):
@@ -836,7 +836,7 @@ class RefRadioAirDriver(air.AirDriver):
     def _check_room(self, shot: _Shot) -> None:
         """Refuse a shot the reference radio could not place, before it is sent (README.md §5, "Parameter
         limits"): its first frame must start after the command can reach it, and the train must fit the limits
-        of `count · period_ns` and of `t_main_us` with room to send the `tx` in time for the first frame."""
+        of `count · period_ns` and of `t_main_start_us` with room to send the `tx` in time for the first frame."""
         now = self.now_us()
         if shot.first_us - now < self.COMMAND_LEAD_US:
             raise AirLimit(f"a frame {shot.first_us - now:.0f} µs ahead is sooner than the reference radio's "
@@ -926,7 +926,7 @@ class RefRadioAirDriver(air.AirDriver):
         self._prepare(shot.level_dbm, shot.sfd, shot.fcs_bad)
         self._fcs_armed = False  # the tx below uses it up
         fields = {"radio": self.radio, "freq_hz": shot.freq_hz, "then_rx": True,
-                  "t_main_us": int(round(shot.main_us)) % air.U32, "payload": shot.psdus[-1].hex()}
+                  "t_main_start_us": int(round(shot.main_us)) % air.U32, "payload": shot.psdus[-1].hex()}
         if len(shot.psdus) > 1:
             fields["strobe"] = self._strobe(shot)
         seq = self._command("tx", fields)
@@ -946,7 +946,7 @@ class RefRadioAirDriver(air.AirDriver):
         period_ns = round(shot.spacing_us * 1000)
         gap_ns = round(shot.main_gap_us * 1000)
         strobe = {"count": len(frames), "period_ns": period_ns, "main_gap_ns": gap_ns, "counter_unit_ns": period_ns,
-                  "template": frames[0].hex()}
+                  "frame_template": frames[0].hex()}
         if len(set(frames)) == 1 and len(frames) > 1:  # identical frames (a carrier): the counter is overwritten, whatever it says
             return {**strobe, "counter_offset": 0, "counter_width": 1, "counter_adjust": 0}
         first = int.from_bytes(frames[0][offset:offset + width], "big")
@@ -1030,7 +1030,7 @@ class RefRadioAirDriver(air.AirDriver):
         return shot.end_us
 
     def transmissions(self, since_us=0.0):
-        self.sleep_us(self.latency_slack_us)  # the frame's `rx` is still on its way to the PC
+        self.sleep_us(self.latency_slack_us)  # the frame's `rx_frame` is still on its way to the PC
         # The clock estimate is good to a few ms (it comes from the host clock and the radio's uptime), and a
         # `since` taken from it can lie after a frame the command it preceded caused: allow for that. The
         # checks leave tens of ms between what they do, so no frame from before is let in.
@@ -1045,10 +1045,10 @@ class RefRadioAirDriver(air.AirDriver):
             psdu = bytes([0xCA, 0x1B, attempt])
             wanted = air.with_fcs(psdu).hex()
             done = self._transmit_now(freq_hz, psdu, level_dbm=self.default_level_dbm)
-            heard = peer.wait_for(0.5, lambda m: m.name == "rx" and m.fields["payload"] == wanted)
+            heard = peer.wait_for(0.5, lambda m: m.name == "rx_frame" and m.fields["payload"] == wanted)
             if heard is not None:
                 sent_sync = done.fields["t_main_start_us"] + air.SYNC_US
-                self._device_offset = (sent_sync - heard.fields["t_us"]) % air.U32
+                self._device_offset = (sent_sync - heard.fields["t_sync_us"]) % air.U32
                 return
         raise CheckFailed("the co-processor did not receive the reference radio's calibration frame on "
                           f"{freq_hz} Hz: the two do not hear each other (antennas, distance, receiver)")
@@ -1368,7 +1368,7 @@ def check_c1(peer: Peer) -> str:
     boot = got if ack_lost else wait_boot_ready(peer, BOOT_TIMEOUT_S)
     _require(boot is not None, f"no ready within {BOOT_TIMEOUT_S:g} s of soft_reset")
     _require((boot.seq, boot.fields["cmd_seq"]) == (0, 0),
-             f"the boot ready carries event counter {boot.seq} and cmd_seq {boot.fields['cmd_seq']}, not 0 and 0")
+             f"the boot ready carries message counter {boot.seq} and cmd_seq {boot.fields['cmd_seq']}, not 0 and 0")
     _ready_ok(boot, "after soft_reset")
     reply, _ = peer.request("hello", {}, "ready", BOOT_TIMEOUT_S)  # matched by cmd_seq
     _ready_ok(reply, "to hello")
@@ -1381,8 +1381,8 @@ def _link_errors(peer: Peer) -> int:
     return stats.fields["link_err"]
 
 
-def check_c9(peer: Peer) -> str:
-    """Robustness: invalid vectors, random bytes and an oversize frame are dropped and counted."""
+def check_c3(peer: Peer) -> str:
+    """Robustness: invalid vectors, random bytes and an oversize link frame are dropped and counted."""
     peer.drain()
     before = _link_errors(peer)
     invalid = [bytes.fromhex(v["wire_hex"]) for v in _vectors() if not v["valid"]]
@@ -1396,11 +1396,11 @@ def check_c9(peer: Peer) -> str:
     _require(reply is not None, "no reply to hello after the invalid frames: the firmware hangs")
     after = _link_errors(peer)
     _require(after - before >= len(invalid) + 1, f"link_err rose by {after - before}, fewer than the "
-                                                 f"{len(invalid) + 1} invalid and oversize frames sent")
-    return f"{len(invalid)} invalid vectors, {len(noise)} random frames, 1 oversize frame; link_err +{after - before}"
+                                                 f"{len(invalid) + 1} invalid and oversize link frames sent")
+    return f"{len(invalid)} invalid vectors, {len(noise)} random link frames, 1 oversize link frame; link_err +{after - before}"
 
 
-def check_c11(peer: Peer) -> str:
+def check_c5(peer: Peer) -> str:
     """Params: a `set_params` with a TLV the co-processor cannot take is refused whole (one error naming the TLV,
     no params_ack, nothing applied); TX power clamped; bad radio index."""
     peer.drain()
@@ -1457,7 +1457,7 @@ def check_f1(peer: Peer) -> str:
         _require(param["id"] in applied, f"params_ack does not echo {param['id']}")
         if param["id"] == "rx_bw_hz":
             _require(applied["rx_bw_hz"] >= param["value"], "rx_bw_hz applied below the request")
-        elif param["id"] != "tx_power_dbm":  # clamped to the radio's range, checked by C11
+        elif param["id"] != "tx_power_dbm":  # clamped to the radio's range, checked by C5
             _require(applied[param["id"]] == param["value"], f"{param['id']} applied as {applied[param['id']]}")
     return f"radio {radio['radio']}: every value echoed, rx_bw_hz {applied['rx_bw_hz']} Hz"
 
@@ -1509,12 +1509,12 @@ def _needs_cap(index: int, freq: int) -> dict:
     return {
         "rx_scan": ("rx_scan", {"radio": index, "dwell_us": 1000, "hold_us": 0, "freqs_hz": [freq]}),
         "strobe": ("tx", {**tx, "strobe": {**bridle.IO_WAKE_LONG, "count": 1}}),
-        "scheduled_tx": ("tx", {**tx, "t_main_us": 1_000_000}),
+        "at_time": ("tx", {**tx, "t_main_start_us": 1_000_000}),
         "cca": ("tx", {**tx, "cca_threshold_dbm": -75}),
     }
 
 
-def check_c17(peer: Peer) -> str:
+def check_c9(peer: Peer) -> str:
     """Command errors (§2.2): each answered with exactly the error the check order names, and every accepted
     command with exactly one reply."""
     peer.drain()
@@ -1536,11 +1536,11 @@ def check_c17(peer: Peer) -> str:
     for retired in sorted(bridle.RETIRED_MSG_TYPES):
         _only_error(peer, raw(retired, b""), "unknown_type", f"the retired msg_type 0x{retired:02X}")
     rx_on = bridle.encode_body("rx_on", {"radio": index, "freq_hz": freq, "force": False})
-    _only_error(peer, raw(bridle.MSG_TYPE["rx_on"], rx_on[:-2]), "bad_length", "an rx_on two bytes short")
-    # The magic is layout (`contents` in the .ksy), so a wrong one is bad_length, checked before the
+    _only_error(peer, raw(bridle.MSG_TYPE["rx_on"], rx_on[:-2]), "malformed", "an rx_on two bytes short")
+    # The magic is layout (`contents` in the .ksy), so a wrong one is malformed, checked before the
     # bootloader capability. A firmware that reboots instead never answers and fails here.
     wrong_magic = bytes(b ^ 0xFF for b in bridle.encode_body("enter_bootloader", {}))
-    _only_error(peer, raw(bridle.MSG_TYPE["enter_bootloader"], wrong_magic), "bad_length",
+    _only_error(peer, raw(bridle.MSG_TYPE["enter_bootloader"], wrong_magic), "malformed",
                 "an enter_bootloader with a wrong magic")
     on = {"radio": index, "freq_hz": freq, "force": False}
     _only_error(peer, command("rx_on", on), "not_configured", "rx_on before configuration")
@@ -1561,14 +1561,14 @@ def check_c17(peer: Peer) -> str:
             break
     else:
         done += "unsupported not run (the radio has every capability the check can ask for), "
-    too_long = {"radio": index, "freq_hz": freq, "then_rx": False, "payload": "00" * (radio["max_payload"] + 1)}
-    _only_error(peer, command("tx", too_long), "payload_too_long", f"a tx of {radio['max_payload'] + 1} bytes")
+    too_long = {"radio": index, "freq_hz": freq, "then_rx": False, "payload": "00" * (radio["max_payload_bytes"] + 1)}
+    _only_error(peer, command("tx", too_long), "payload_too_long", f"a tx of {radio['max_payload_bytes'] + 1} bytes")
     done += "payload_too_long, "
     if radio["caps"].get("rx_scan"):
         scan = {"radio": index, "dwell_us": 100, "hold_us": 0, "freqs_hz": [freq]}
-        _only_error(peer, command("rx_scan", scan), "param_range", "an rx_scan with a 100 µs dwell",
+        _only_error(peer, command("rx_scan", scan), "out_of_range", "an rx_scan with a 100 µs dwell",
                     detail=bridle.field_index("rx_scan", "dwell_us"))
-        done += "param_range, "
+        done += "out_of_range, "
     _only_reply(peer, command("get_rssi", {"radio": index}), "rssi",
                 "get_rssi after the refused commands (a refusal changed the radio's receive state)")
     done += "a refused command changes nothing, "
@@ -1579,15 +1579,15 @@ def check_c17(peer: Peer) -> str:
                     "ack", "rx_scan")
     _only_reply(peer, command("idle", {"radio": index}), "ack", "idle")
     done += "ack for rx_on, rx_scan and idle, "
-    if profile == IEEE_154 and radio["caps"].get("strobe") and radio["caps"].get("scheduled_tx"):
-        done += _c17_transmit_rules(peer, index, freq)
-    return f"unknown_type, bad_length (short rx_on, wrong magic), {done}each alone"
+    if profile == IEEE_154 and radio["caps"].get("strobe") and radio["caps"].get("at_time"):
+        done += _c9_transmit_rules(peer, index, freq)
+    return f"unknown_type, malformed (short rx_on, wrong magic), {done}each alone"
 
 
-def _c17_transmit_rules(peer: Peer, index: int, freq: int) -> str:
-    """Two rules about a strobe (§2.2, §5): a radio param while the radio transmits is `busy`, nothing
+def _c9_transmit_rules(peer: Peer, index: int, freq: int) -> str:
+    """Two rules about a strobe (§2.2, §5): a radio param while the radio transmits is `radio_busy`, nothing
     of the `set_params` applies, and the transmission goes on to its `tx_done`; an `at_time` whose first strobe frame lies before the
-    command is `param_range` naming `t_main_us`."""
+    command is `out_of_range` naming `t_main_start_us`."""
     strobe = {**bridle.IO_WAKE_LONG, "count": 64}  # about 62 ms of strobe
     tx = {"radio": index, "freq_hz": freq, "then_rx": False, "strobe": strobe, "payload": bridle.EXAMPLE_PSDU}
     seq = peer.send("tx", tx)
@@ -1598,22 +1598,22 @@ def _c17_transmit_rules(peer: Peer, index: int, freq: int) -> str:
         heard.append(got)
         done = got if got.name == "tx_done" and got.fields["cmd_seq"] == seq else None
     answered = [m for m in heard if m.fields.get("cmd_seq") == param_seq]
-    _require([(m.name, m.fields.get("code"), m.fields.get("detail")) for m in answered] == [("error", "busy", 0)],
-             f"a radio param during a transmission: expected error(busy, 0) alone (nothing applied, no params_ack), "
+    _require([(m.name, m.fields.get("code"), m.fields.get("detail")) for m in answered] == [("error", "radio_busy", 0)],
+             f"a radio param during a transmission: expected error(radio_busy, 0) alone (nothing applied, no params_ack), "
              f"got {_describe(answered) or 'nothing'}")
     _require(done is not None, "the transmission that a radio param arrived during got no tx_done")
     # A train of 1.1 s that ends 300 ms from now must have begun 800 ms ago.
-    late = {**tx, "t_main_us": (done.fields["t_main_end_us"] + 300_000) % (1 << 32),
+    late = {**tx, "t_main_start_us": (done.fields["t_main_end_us"] + 300_000) % (1 << 32),
             "strobe": {**bridle.IO_WAKE_LONG, "count": 1000, "period_ns": 1_100_000}}
-    field = bridle.field_index("tx", "t_main_us")
+    field = bridle.field_index("tx", "t_main_start_us")
     reply, errors = peer.request("tx", late, "tx_done")
-    _require(reply is None and [(e.fields["code"], e.fields["detail"]) for e in errors] == [("param_range", field)],
-             f"an at_time strobe that could not begin on time: expected error(param_range, {field}), got "
+    _require(reply is None and [(e.fields["code"], e.fields["detail"]) for e in errors] == [("out_of_range", field)],
+             f"an at_time strobe that could not begin on time: expected error(out_of_range, {field}), got "
              f"{[e.fields for e in errors] or 'a tx_done'}")
-    return "busy for a param during a transmission, param_range for a strobe that starts late, "
+    return "radio_busy for a param during a transmission, out_of_range for a strobe that starts late, "
 
 
-def check_c12(_peer: Peer | None) -> str:
+def check_c6(_peer: Peer | None) -> str:
     """Codec: the runner's own codec reproduces every vector (implementations check theirs in their
     own unit tests, against the generated vector header)."""
     errors = bridle.vector_errors(_vectors())
@@ -1628,16 +1628,16 @@ OTHER_SFD = 0xA7  # the standard 802.15.4 SFD, which a radio set to 0x56 must ig
 SETTLE_US = 20_000  # how long a check lets the co-processor and the air run before it looks
 DRAIN_QUIET_US = 20_000
 DRAIN_MAX_US = 2_000_000
-FLOOD_MIN_FRAMES = 64  # C10 and C16 send at least this many frames, and four queues' worth
+FLOOD_MIN_FRAMES = 64  # C4 and C8 send at least this many frames, and four queues' worth
 FLOOD_SPACING_US = 1_000
-FLOOD_LATE_COMMANDS = 8  # C10 and C16 send this many commands behind the flood: more replies than any reserve holds (README.md §6)
-DEFAULT_QUEUE_DEPTH = 16  # `rx_queue_depth` when `ready` does not say (README.md §4)
-MAX_STROBE_JITTER_US = 50  # C5: the largest `strobe_jitter_us` a radio may advertise (in its radio descriptor)
+FLOOD_LATE_COMMANDS = 8  # C4 and C8 send this many commands behind the flood: more replies than any reserve holds (README.md §6)
+DEFAULT_QUEUE_DEPTH = 16  # `event_queue_depth` when `ready` does not say (README.md §4)
+MAX_STROBE_JITTER_US = 50  # Q4: the largest `strobe_jitter_us` a radio may advertise (in its radio descriptor)
 START_LATENCY_US = 1_000  # README.md §5
-TURNAROUND_US = profile_entry(IEEE_154)["-turnaround-us"]  # C6: the reply's start after the main frame's end
-SCAN_TRIALS = 30  # C13
-RANDOM_PHASE_SEED = 0x5EED  # the seed of every check that places its frames at random phase (C13, F7, C9, the forced retune of C20 and F10)
-CCA_MARGIN_DB = 12  # C15: how far above the threshold the carrier is (the check asks for at least 10)
+THEN_RX_TURNAROUND_US = profile_entry(IEEE_154)["-then-rx-turnaround-us"]  # Q5: the reply's start after the main frame's end
+SCAN_TRIALS = 30  # Q7
+RANDOM_PHASE_SEED = 0x5EED  # the seed of every check that places its frames at random phase (Q7, F7, C3, the forced retune of Q10 and F10)
+CCA_MARGIN_DB = 12  # Q8: how far above the threshold the carrier is (the check asks for at least 10)
 CCA_FREQ_HZ = 2_440_000_000  # channel 18, not among the scan's frequencies
 F868_CH2 = bridle.F868_CH2  # the io 868 MHz command channel, where the gfsk_raw checks work
 F5_SYNC_TIMEOUT_US = 20_000  # F5: short, so the check does not wait for a long one
@@ -1666,7 +1666,7 @@ class Bench:
     @property
     def link_settle_us(self) -> float:
         """What a check lets pass after the air event it waits for: SETTLE_US, the time a frame needs to get from the
-        reference radio's command to the air, and the links' latency (the frame's `rx` is still on its way to the PC)."""
+        reference radio's command to the air, and the links' latency (the frame's `rx_frame` is still on its way to the PC)."""
         return SETTLE_US + self.air.min_lead_us + self.air.latency_slack_us
 
     def settle(self, us: float | None = None, peer: Peer | None = None) -> list[Message]:
@@ -1707,18 +1707,18 @@ class Radio154:
 
     @property
     def queue_depth(self) -> int:
-        return self.info("rx_queue_depth", DEFAULT_QUEUE_DEPTH)
+        return self.info("event_queue_depth", DEFAULT_QUEUE_DEPTH)
 
 
 def _vector(name: str) -> dict:
     return next(v for v in _vectors() if v["name"] == name)["fields"]
 
 
-# How long a radio gets to be listening after the `ack` of an `rx_on` or `rx_scan`: the largest `-rx-start-us` of a
+# How long a radio gets to be listening after the `ack` of an `rx_on` or `rx_scan`: the largest `-rx-on-latency-us` of a
 # profile (README.md §4) plus the link margin. The ack comes when the command passed its checks; a frame that starts
 # before the receiver has ramped up is not heard.
 LINK_MARGIN_S = 0.02  # what a real link and a reference radio add to the profile's own bound
-LISTEN_SETTLE_S = max(e["-rx-start-us"] for e in bridle._enum_entries("phy_profile").values()) / 1e6 + LINK_MARGIN_S
+LISTEN_SETTLE_S = max(e["-rx-on-latency-us"] for e in bridle._enum_entries("phy_profile").values()) / 1e6 + LINK_MARGIN_S
 
 
 def _start_receiving(peer: Peer, index: int, freq_hz: int) -> None:
@@ -1764,45 +1764,45 @@ def _boot_154(bench: Bench, event_mask: tuple[str, ...] = ()) -> Radio154:
 
 
 def _rx_of(events: list[Message], freq_hz: int | None = None) -> list[Message]:
-    return [e for e in events if e.name == "rx" and (freq_hz is None or e.fields["freq_hz"] == freq_hz)]
+    return [e for e in events if e.name == "rx_frame" and (freq_hz is None or e.fields["freq_hz"] == freq_hz)]
 
 
 def _payload(psdu: bytes) -> str:
-    """The `rx` payload of a good frame carrying `psdu`: the PSDU and its FCS, in hex."""
+    """The `rx_frame` payload of a good frame carrying `psdu`: the PSDU and its FCS, in hex."""
     return air.with_fcs(psdu).hex()
 
 
 EXAMPLE_PSDU = bytes.fromhex(bridle.EXAMPLE_PSDU)
 
 
-def check_c2(bench: Bench) -> str:
+def check_q1(bench: Bench) -> str:
     """Custom SFD: frames with SFD 0x56 are received, frames with 0xA7 are not even reported."""
-    _boot_154(bench, ("frame_start",))
+    _boot_154(bench, ("rx_start",))
     heard = {}
     for sfd in (air.IO_SFD, OTHER_SFD):
         bench.air.send(CH20, EXAMPLE_PSDU, sfd=sfd)
-        heard[sfd] = [e for e in bench.settle() if e.name in ("rx", "frame_start")]
+        heard[sfd] = [e for e in bench.settle() if e.name in ("rx_frame", "rx_start")]
     rx = _rx_of(heard[air.IO_SFD])
-    _require(len(rx) == 1 and rx[0].fields["payload"] == _payload(EXAMPLE_PSDU) and rx[0].fields["crc"] == "ok",
+    _require(len(rx) == 1 and rx[0].fields["payload"] == _payload(EXAMPLE_PSDU) and rx[0].fields["fcs"] == "ok",
              f"the frame with SFD 0x56 was not received once and intact: {[e.fields for e in heard[air.IO_SFD]]}")
     _require(not heard[OTHER_SFD], f"a frame with SFD 0xA7 was reported: {[e.name for e in heard[OTHER_SFD]]}")
     return "SFD 0x56 received, SFD 0xA7 not reported"
 
 
-def check_c3(bench: Bench) -> str:
-    """FCS: a corrupted FCS never yields crc `ok`; with crc errors enabled it arrives as crc `bad` (every 802.15.4 radio
-    reports `rx.bad`, the profile's `-events`)."""
-    _boot_154(bench, ("crc_error_rx",))
+def check_q2(bench: Bench) -> str:
+    """FCS: a corrupted FCS never yields fcs `ok`; with `rx_fcs_bad` enabled it arrives as fcs `bad` (every 802.15.4 radio
+    reports `rx_frame.bad`, the profile's `-events`)."""
+    _boot_154(bench, ("rx_fcs_bad",))
     bench.air.send(CH20, EXAMPLE_PSDU)
     good = _rx_of(bench.settle())
-    _require(len(good) == 1 and good[0].fields["crc"] == "ok", "a frame with a good FCS is not received with crc ok")
+    _require(len(good) == 1 and good[0].fields["fcs"] == "ok", "a frame with a good FCS is not received with fcs ok")
     bench.air.send(CH20, EXAMPLE_PSDU, fcs_bad=True)
     bad = _rx_of(bench.settle())
-    _require(all(e.fields["crc"] != "ok" for e in bad), "a frame with a corrupted FCS was reported with crc ok")
-    if "rx.bad" not in profile_entry(IEEE_154)["-events"]:
-        return "a corrupted FCS is never reported ok (the profile reports no rx.bad, so none is expected)"
-    _require(len(bad) == 1 and bad[0].fields["crc"] == "bad",
-             f"with crc_error_rx enabled the corrupted frame must arrive as crc bad, got {[e.fields['crc'] for e in bad]}")
+    _require(all(e.fields["fcs"] != "ok" for e in bad), "a frame with a corrupted FCS was reported with fcs ok")
+    if "rx_frame.bad" not in profile_entry(IEEE_154)["-events"]:
+        return "a corrupted FCS is never reported ok (the profile reports no rx_frame.bad, so none is expected)"
+    _require(len(bad) == 1 and bad[0].fields["fcs"] == "bad",
+             f"with rx_fcs_bad enabled the corrupted frame must arrive as fcs bad, got {[e.fields['fcs'] for e in bad]}")
     return "a corrupted FCS is reported bad, never ok"
 
 
@@ -1815,7 +1815,7 @@ def _transmit(bench: Bench, radio: Radio154, **fields) -> tuple[Message, float]:
     return done, sent_at
 
 
-def check_c4(bench: Bench) -> str:
+def check_q3(bench: Bench) -> str:
     """TX: the reference receiver sees exactly the payload, a correct FCS and the PHR."""
     radio = _boot_154(bench)
     since = bench.air.now_us()
@@ -1830,14 +1830,14 @@ def check_c4(bench: Bench) -> str:
     return f"{len(EXAMPLE_PSDU)}-byte payload, FCS and PHR as expected"
 
 
-def check_c5(bench: Bench) -> str:
-    """Strobe: vector `tx_io_wake_strobe` goes out as its 510 frames on the schedule of §5, no drift."""
+def check_q4(bench: Bench) -> str:
+    """Strobe: vector `tx_io2g4_wake_strobe` goes out as its 510 frames on the schedule of §5, no drift."""
     radio = _boot_154(bench)
     _require(radio.caps.get("strobe"), "the radio does not offer cap strobe")
     jitter = radio.descriptor["strobe_jitter_us"]
     _require(0 < jitter <= MAX_STROBE_JITTER_US,
              f"strobe_jitter_us is {jitter}, not between 1 and {MAX_STROBE_JITTER_US}")
-    tx = {**_vector("tx_io_wake_strobe"), "radio": radio.index}
+    tx = {**_vector("tx_io2g4_wake_strobe"), "radio": radio.index}
     strobe = tx["strobe"]
     since = bench.air.now_us()
     done, _ = _transmit(bench, radio, **{k: v for k, v in tx.items() if k not in ("radio", "freq_hz")})
@@ -1845,7 +1845,7 @@ def check_c5(bench: Bench) -> str:
     count, period_us = strobe["count"], strobe["period_ns"] / 1000
     _require(len(frames) == count + 1, f"{len(frames)} frames on the air, expected {count} strobe frames and the main")
     slots, main = frames[:count], frames[count]
-    template_len = len(strobe["template"]) // 2
+    template_len = len(strobe["frame_template"]) // 2
     offset, width = strobe["counter_offset"], strobe["counter_width"]
     for k, frame in enumerate(slots):
         _require(len(frame.payload) == template_len, f"strobe frame {k} is {len(frame.payload)} bytes long")
@@ -1866,26 +1866,26 @@ def check_c5(bench: Bench) -> str:
     return f"{count} frames every {period_us:.1f} µs, drift {drift:.1f} µs, main frame after {gap:.1f} µs"
 
 
-def check_c6(bench: Bench) -> str:
+def check_q5(bench: Bench) -> str:
     """Turnaround: with then_rx, a reply sent 300 µs after the main frame ends is received. The reply
-    is placed before the transmission it answers, which the transmission's `t_main_us` makes
+    is placed before the transmission it answers, which the transmission's `t_main_start_us` makes
     possible: a reference radio behind a link cannot react to a `tx_done` in 300 µs."""
     radio = _boot_154(bench)
     start = bench.air.soonest_us() + SETTLE_US
     end = air.frame_times(start, len(EXAMPLE_PSDU))[2]
     reply = bytes.fromhex("01696f0a00aaaaaa55555500ffff")
-    bench.air.send(CH20, reply, at_us=end + TURNAROUND_US)
+    bench.air.send(CH20, reply, at_us=end + THEN_RX_TURNAROUND_US)
     done, _ = _transmit(bench, radio, then_rx=True, payload=EXAMPLE_PSDU.hex(),
-                        t_main_us=bench.air.to_device_us(start))
+                        t_main_start_us=bench.air.to_device_us(start))
     off = bench.air.to_air_us(done.fields["t_main_end_us"]) - end
-    _require(abs(off) <= MAX_STROBE_JITTER_US, f"the main frame ended {off:.0f} µs from where `t_main_us` put it")
+    _require(abs(off) <= MAX_STROBE_JITTER_US, f"the main frame ended {off:.0f} µs from where `t_main_start_us` put it")
     got = _rx_of(bench.settle())
     _require([e.fields["payload"] for e in got] == [_payload(reply)],
-             f"the reply {TURNAROUND_US} µs after the main frame was not received: {[e.fields for e in got]}")
-    return f"a reply {TURNAROUND_US} µs after the main frame's end received"
+             f"the reply {THEN_RX_TURNAROUND_US} µs after the main frame was not received: {[e.fields for e in got]}")
+    return f"a reply {THEN_RX_TURNAROUND_US} µs after the main frame's end received"
 
 
-def check_c8(bench: Bench) -> str:
+def check_c2(bench: Bench) -> str:
     """Ordering: at 200 frames/s of background traffic, no rx follows the tx_done of a transmission it
     preceded, and none is reported during the co-processor's own transmission (the session linter's
     `ordering` rule over this run)."""
@@ -1935,7 +1935,7 @@ def _replies_once(events: list[Message], hello: int, stats: list[int]) -> None:
         _require(len(got) == 1, f"{len(got)} {name} answered the command sent while the host did not read, not 1")
 
 
-def check_c10(bench: Bench) -> str:
+def check_c4(bench: Bench) -> str:
     """Overflow: with the host not draining, rx_overflow is reported afterwards and every frame is
     either delivered or counted; replies are never lost."""
     radio = _boot_154(bench)
@@ -1944,21 +1944,21 @@ def check_c10(bench: Bench) -> str:
     delivered = len(_rx_of(events))
     dropped = sum(e.fields["dropped"] for e in events if e.name == "rx_overflow")
     _require(dropped > 0, f"no rx_overflow after {frames} frames with the host not reading")
-    _require(delivered + dropped == frames, f"{delivered} rx and {dropped} counted as dropped, not {frames} frames")
+    _require(delivered + dropped == frames, f"{delivered} rx_frame and {dropped} counted as dropped, not {frames} frames")
     reported, _ = bench.peer.request("get_stats", {"reset_after_read": False}, "stats")
     _require(reported is not None and reported.fields["rx_overflow"] == dropped,
              f"stats.rx_overflow is {reported.fields['rx_overflow'] if reported else None}, not {dropped}")
     return f"{frames} frames: {delivered} delivered, {dropped} counted; {1 + len(stats)} replies arrived"
 
 
-def check_c13(bench: Bench) -> str:
-    """Scan: vector `rx_scan_io_idle` against an 8-frame train and its main frame on each listed
+def check_q7(bench: Bench) -> str:
+    """Scan: vector `rx_scan_io2g4_idle` against an 8-frame train and its main frame on each listed
     frequency in turn, at random phase: every main frame is received, no strobe frame after the first
     received one is missed, and scanning resumes after the hold."""
     radio = _boot_154(bench)
     _require(radio.caps.get("rx_scan"), "the radio does not offer cap rx_scan")
-    scan = {**_vector("rx_scan_io_idle"), "radio": radio.index}
-    strobe = _vector("tx_io_short_wake_strobe")["strobe"]
+    scan = {**_vector("rx_scan_io2g4_idle"), "radio": radio.index}
+    strobe = _vector("tx_io2g4_short_wake_strobe")["strobe"]
     freqs, dwell_us, hold_us = scan["freqs_hz"], scan["dwell_us"], scan["hold_us"]
     period_us, gap_us, count = strobe["period_ns"] / 1000, strobe["main_gap_ns"] / 1000, strobe["count"]
     seq = bench.peer.send("rx_scan", scan)
@@ -1979,12 +1979,12 @@ def check_c13(bench: Bench) -> str:
     return f"{SCAN_TRIALS} trains at random phase on {len(freqs)} frequencies, every main frame received"
 
 
-def check_c19(bench: Bench) -> str:
+def check_q9(bench: Bench) -> str:
     """Short frames: with `rx_min_psdu` 6 (vector `set_params_io2g4_min_psdu`) and every event enabled, a reference
-    radio's strobe of 510 frames of 5 bytes (vector `tx_io_wake_strobe`'s schedule) and its main frame give the host the
-    main frame's `frame_start` and `rx` and nothing else; `stats.rx_short` counts the strobe, `rx_ok` the main frame. A
-    frame of exactly 6 bytes is reported, a value over 127 is `param_range`, and a `gfsk_raw` radio answers `unsupported`."""
-    radio = _boot_154(bench, ("frame_start", "crc_error_rx", "rx_abort"))
+    radio's strobe of 510 frames of 5 bytes (vector `tx_io2g4_wake_strobe`'s schedule) and its main frame give the host the
+    main frame's `rx_start` and `rx_frame` and nothing else; `stats.rx_short` counts the strobe, `rx_ok` the main frame. A
+    frame of exactly 6 bytes is reported, a value over 127 is `out_of_range`, and a `gfsk_raw` radio answers `unsupported`."""
+    radio = _boot_154(bench, ("rx_start", "rx_fcs_bad", "rx_abort"))
     peer = bench.peer
     vector = _vector("set_params_io2g4_min_psdu")
     ack, errors = peer.request("set_params", {"radio": radio.index, "params": vector["params"]}, "params_ack")
@@ -1992,7 +1992,7 @@ def check_c19(bench: Bench) -> str:
     applied = {p["id"]: p["value"] for p in ack.fields["applied"]}
     _require(applied.get("rx_min_psdu") == 6, f"params_ack echoes rx_min_psdu {applied.get('rx_min_psdu')}, not 6")
     _start_receiving(peer, radio.index, CH20)
-    strobe = _vector("tx_io_wake_strobe")["strobe"]
+    strobe = _vector("tx_io2g4_wake_strobe")["strobe"]
     count, period_us, gap_us = strobe["count"], strobe["period_ns"] / 1000, strobe["main_gap_ns"] / 1000
 
     def counters() -> dict:
@@ -2007,26 +2007,26 @@ def check_c19(bench: Bench) -> str:
     end = bench.air.send_series(CH20, train, spacing_us=period_us, at_us=start, main_gap_us=gap_us)[-1][2]
     bench.air.sleep_us(end - bench.air.now_us() + SETTLE_US)
     events = bench.settle()
-    kept = [e for e in events if e.name in ("frame_start", "rx", "rx_abort")]
-    _require([e.name for e in kept] == ["frame_start", "rx"] and kept[1].fields["payload"] == _payload(EXAMPLE_PSDU),
+    kept = [e for e in events if e.name in ("rx_start", "rx_frame", "rx_abort")]
+    _require([e.name for e in kept] == ["rx_start", "rx_frame"] and kept[1].fields["payload"] == _payload(EXAMPLE_PSDU),
              f"a strobe of {count} frames under rx_min_psdu 6 gave the host {[e.name for e in kept][:6]}, "
-             "not the main frame's frame_start and rx alone")
+             "not the main frame's rx_start and rx_frame alone")
     after = counters()
     short, ok = after["rx_short"] - before["rx_short"], after["rx_ok"] - before["rx_ok"]
     _require(count * 98 // 100 <= short <= count, f"stats.rx_short rose by {short} for a strobe of {count} frames")
     _require(ok == 1, f"stats.rx_ok rose by {ok}, not by the main frame alone")
-    _require(after["rx_crc_err"] == before["rx_crc_err"] and after["rx_abort"] == before["rx_abort"],
-             "dropped frames were counted in rx_crc_err or rx_abort")
+    _require(after["rx_fcs_bad"] == before["rx_fcs_bad"] and after["rx_abort"] == before["rx_abort"],
+             "dropped frames were counted in rx_fcs_bad or rx_abort")
     edge = bytes.fromhex("00000001")  # 4 bytes + FCS = 6: not below the threshold
     bench.air.send(CH20, edge)
     got = bench.settle()
-    _require([e.name for e in got if e.name in ("frame_start", "rx", "rx_abort")] == ["frame_start", "rx"],
+    _require([e.name for e in got if e.name in ("rx_start", "rx_frame", "rx_abort")] == ["rx_start", "rx_frame"],
              "a frame of exactly rx_min_psdu bytes was not reported")
     bad = [{"id": "rx_min_psdu", "value": 128}]
     reply, errors = peer.request("set_params", {"radio": radio.index, "params": bad}, "params_ack")
-    _require(reply is None and [e.fields["code"] for e in errors] == ["param_range"]
+    _require(reply is None and [e.fields["code"] for e in errors] == ["out_of_range"]
              and errors[0].fields["detail"] == bridle.PARAM_ID["rx_min_psdu"],
-             "rx_min_psdu 128 was not refused with param_range naming the param")
+             "rx_min_psdu 128 was not refused with out_of_range naming the param")
     note = ""
     gfsk = next((r for r in _ready_ok(radio.ready, "of the boot") if r["profiles"].get("gfsk_raw")), None)
     if gfsk is not None:
@@ -2038,7 +2038,7 @@ def check_c19(bench: Bench) -> str:
     return f"{short} of {count} strobe frames counted in rx_short, only the main frame reported{note}"
 
 
-# === Signal readings: get_rssi (C20, F10) ===
+# === Signal readings: get_rssi (Q10, F10) ===
 
 RSSI_LONG_LISTEN_US = 500_000  # how long the receiver listens before the reading "on a channel listened on for a long time"
 RSSI_READINGS = 5  # readings per case (odd): the upper edge is judged on their median, so 3 foreign-loud readings are needed to fail it
@@ -2057,13 +2057,13 @@ def _rssi_carrier_us(air_driver: air.AirDriver) -> int:
     return SETTLE_US + (RSSI_READINGS - 1) * (RSSI_SPACING_US + RSSI_REPLY_ALLOWANCE_US + int(air_driver.latency_slack_us))
 
 
-# The lower-edge rule (README.md §11, C20 and F10) in one number: how many of a case's readings, the first excepted, may
+# The lower-edge rule (README.md §11, Q10 and F10) in one number: how many of a case's readings, the first excepted, may
 # fall below the window's lower edge. The reference carrier is a strobe of frames with a gap of about 60 µs between two,
 # so a reading that lands in a gap reads quiet however fresh it is (ADR 0009): one of five may.
 RSSI_LATER_READINGS_BELOW_ALLOWED = 1
 
 
-# The forced retune case of C20 and F10 (README.md §11): how often it is taken when the forced `rx_on` found no reception
+# The forced retune case of Q10 and F10 (README.md §11): how often it is taken when the forced `rx_on` found no reception
 # in progress to abort. The reference radio's carrier is a strobe of 32-byte frames: 1280 µs of airtime (SHR 160 µs, PHR,
 # PSDU and FCS) in a 1340 µs period. A reception is in progress from the SFD's end to the last bit, 1120 µs of each
 # period, so a command at a random instant finds none in 220 / 1340 = 16.4 % of attempts, and a correct port fails 5 such
@@ -2077,21 +2077,21 @@ def forced_retune_fault(events: list[Message], radio: int, freq_hz: int, ack_seq
     """The verdict on one forced `rx_on` from `freq_hz` to another frequency, from the events of `radio` on `freq_hz`
     around it (from before it until after its reply), in the order they arrived: None when the reception it cut was
     reported as `rx_abort(forced_retune)`, NOTHING_IN_PROGRESS when no reception was in progress (the last reception
-    ended with an `rx` or with `rx_abort(no_sync_after_preamble)`, or with another `rx_abort` that the radio queued
+    ended with an `rx_frame` or with `rx_abort(no_sync_after_preamble)`, or with another `rx_abort` that the radio queued
     before the `ack` of the `rx_on`, whose `cmd_seq` is `ack_seq`: the ack comes before any effect of the command, §3.1,
     so that reception ended before the retune; or none began), and otherwise the port's fault: a reception that began
-    with `frame_start` and was cut without `rx_abort(forced_retune)`, or one reported with another reason."""
+    with `rx_start` and was cut without `rx_abort(forced_retune)`, or one reported with another reason."""
     ack_at = next((i for i, e in enumerate(events) if e.name == "ack" and e.fields.get("cmd_seq") == ack_seq), None)
-    on_freq = [(i, e) for i, e in enumerate(events) if e.name in ("frame_start", "rx", "rx_abort")
+    on_freq = [(i, e) for i, e in enumerate(events) if e.name in ("rx_start", "rx_frame", "rx_abort")
                and e.fields["radio"] == radio and e.fields["freq_hz"] == freq_hz]
     if any(e.name == "rx_abort" and e.fields["reason"] == "forced_retune" for _, e in on_freq):
         return None
     at, last = on_freq[-1] if on_freq else (None, None)
-    if last is None or last.name == "rx" or (last.name == "rx_abort" and (
+    if last is None or last.name == "rx_frame" or (last.name == "rx_abort" and (
             last.fields["reason"] == "no_sync_after_preamble" or (ack_at is not None and at < ack_at))):
         return NOTHING_IN_PROGRESS
-    if last.name == "frame_start":
-        return (f"the reception that began with frame_start({last.fields['stage']}) on {freq_hz} Hz ended with no "
+    if last.name == "rx_start":
+        return (f"the reception that began with rx_start({last.fields['stage']}) on {freq_hz} Hz ended with no "
                 f"rx_abort(forced_retune)")
     return f"the reception on {freq_hz} Hz was reported as rx_abort({last.fields['reason']}), not forced_retune"
 
@@ -2111,7 +2111,7 @@ def lower_edge_fault(levels: list[int], lower_dbm: int) -> str | None:
 
 
 def signal_reading_fault(levels: list[int], lower_dbm: int, upper_dbm: int) -> str | None:
-    """The rule for a series of `get_rssi` levels taken one after the other against a carrier (README.md §11, C20 and
+    """The rule for a series of `get_rssi` levels taken one after the other against a carrier (README.md §11, Q10 and
     F10), or None when it holds. The lower edge: `lower_edge_fault()`. The median of all levels (an odd number) must
     be at or below the upper edge: a foreign signal that lifts a few readings cannot fail a correct port, one that
     returns nonsense does."""
@@ -2127,7 +2127,7 @@ def signal_reading_fault(levels: list[int], lower_dbm: int, upper_dbm: int) -> s
 
 
 def quiet_reading_fault(levels: list[int], threshold_dbm: int) -> str | None:
-    """The rule for a series of `get_rssi` levels taken on a quiet channel (README.md §11, C20 and F10), or None when
+    """The rule for a series of `get_rssi` levels taken on a quiet channel (README.md §11, Q10 and F10), or None when
     it holds: the median of the levels (an odd number) is below the threshold, so a foreign signal that lifts a
     reading or two cannot fail a correct port, while a port that reads loud on a quiet channel does."""
     if len(levels) % 2 == 0:
@@ -2139,7 +2139,7 @@ def quiet_reading_fault(levels: list[int], threshold_dbm: int) -> str | None:
 
 
 def _attempts_clause(what: str, failed: list[str], allowed: int) -> str:
-    """One clause of a result's detail per case of C15, F8, C20 and F10, in the form `case <what>: <n> attempt(s)`, followed by
+    """One clause of a result's detail per case of Q8, F8, Q10 and F10, in the form `case <what>: <n> attempt(s)`, followed by
     ` (attempt 1: <why>; attempt 2: <why>)` for each attempt that failed before the last. `failed` holds the faults of
     the attempts that failed; when all `allowed` did, the last one is the case's verdict and is reported by it."""
     taken = min(len(failed) + 1, allowed)
@@ -2148,7 +2148,7 @@ def _attempts_clause(what: str, failed: list[str], allowed: int) -> str:
 
 
 class _Attempts:
-    """The attempts of one case that a carrier's gaps may make retry (README.md §11): C15, F8, C20 and F10 each give a
+    """The attempts of one case that a carrier's gaps may make retry (README.md §11): Q8, F8, Q10 and F10 each give a
     case `allowed` tries (the driver's `carrier_attempts`) and report how many it took and why each earlier one failed.
     A retry is not a failure of the port, so the report is part of the result, passing or failing."""
 
@@ -2179,7 +2179,7 @@ class _Attempts:
 
 @dataclass
 class _BusyCase:
-    """What the last attempt of a clear-channel case (C15, F8) saw."""
+    """What the last attempt of a clear-channel case (Q8, F8) saw."""
     attempts: _Attempts
     since: float  # when the last attempt began, on the driver's clock
     carrier_end: float  # when its carrier ends
@@ -2188,7 +2188,7 @@ class _BusyCase:
 
 
 def _busy_case(bench: Bench, what: str, start_carrier, request_tx) -> _BusyCase:
-    """A case of C15 and F8: with a carrier above the threshold on the air, the `tx` is refused with
+    """A case of Q8 and F8: with a carrier above the threshold on the air, the `tx` is refused with
     error(channel_busy). A carrier's gaps may let it out (a `tx_done`): the case retries `carrier_attempts` times and
     says for each transmission what the driver's carrier_position() can tell about it.
     `start_carrier()` starts the carrier and returns its end; `request_tx()` sends the `tx` and returns
@@ -2274,7 +2274,7 @@ def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other
 
     def listen_on(freq_hz: int) -> None:
         # Forced, so a reception left over from the previous case (a carrier without a sync word keeps a `gfsk_raw`
-        # radio in a frame until its sync timeout) leaves no retune waiting: a reading behind one is `busy` (§3.1).
+        # radio in a frame until its sync timeout) leaves no retune waiting: a reading behind one is `radio_busy` (§3.1).
         ack, errors = bench.peer.request("rx_on", {"radio": radio.index, "freq_hz": freq_hz, "force": True}, "ack")
         _require(ack is not None and not errors, f"rx_on refused: {errors[0].fields if errors else 'no ack'}")
         bench.peer.pause(LISTEN_SETTLE_S)
@@ -2347,12 +2347,12 @@ def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other
         listen_on(freq)
         end = carrier(freq, carrier_us)
         heard = bench.settle()  # the carrier is on, the radio reports having heard it
-        if not any(e.name == "frame_start" and e.fields["radio"] == radio.index and e.fields["freq_hz"] == freq
+        if not any(e.name == "rx_start" and e.fields["radio"] == radio.index and e.fields["freq_hz"] == freq
                    for e in heard):
             if bench.air.carrier_is_receivable or profile != IEEE_154:
-                raise CheckFailed(f"the radio listening on {freq} Hz did not report the carrier with `frame_start`")
+                raise CheckFailed(f"the radio listening on {freq} Hz did not report the carrier with `rx_start`")
             # An external 802.15.4 carrier may be unmodulated or a preamble only, which has no SFD: no reception starts.
-            unjudged.append("no frame_start on the external carrier, so no reception was in progress")
+            unjudged.append("no rx_start on the external carrier, so no reception was in progress")
             bench.air.sleep_us(end - bench.air.now_us())
             bench.end_carrier()
             return None
@@ -2370,13 +2370,13 @@ def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other
             return fault  # judged and held, or not judged and taken again
         raise CheckFailed(f"{fault} (README.md §3.1)")  # a fault of the port fails the case at once, never retried
 
-    # The forced case runs first, with the events its verdict needs on (`frame_start`, every `rx`, a bad one included,
+    # The forced case runs first, with the events its verdict needs on (`rx_start`, every `rx_frame`, a bad one included,
     # and `rx_abort`), and off again after it, as after the boot, so that the other cases see no event traffic. A case
     # that fails leaves them on: the next check boots the co-processor, which clears them. A gap-free carrier (a
     # simulator's, a continuous preamble) holds a reception for every attempt; the reference radio's strobe does not
     # (FORCED_RETUNE_ATTEMPTS).
-    _set_event_mask(bench.peer, ("frame_start", "crc_error_rx", "rx_abort"))
-    delays = random.Random(RANDOM_PHASE_SEED)  # the delay before each forced rx_on, as C13 places its trains
+    _set_event_mask(bench.peer, ("rx_start", "rx_fcs_bad", "rx_abort"))
+    delays = random.Random(RANDOM_PHASE_SEED)  # the delay before each forced rx_on, as Q7 places its trains
     forced_replies_us: list[float] = []  # of every attempt of the forced case, as for the others
     unjudged: list[str] = []  # why the forced case was not judged, when it was not
     forced = _Attempts("a forced rx_on during a reception", FORCED_RETUNE_ATTEMPTS)
@@ -2439,7 +2439,7 @@ def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other
     return detail
 
 
-def check_c20(bench: Bench) -> str:
+def check_q10(bench: Bench) -> str:
     """Signal reading: `get_rssi` is a fresh reading (README.md §3.1), taken after the command arrives, with the
     receiver listening, on an 802.15.4 radio."""
     radio = _boot_154(bench)
@@ -2458,7 +2458,7 @@ def check_c20(bench: Bench) -> str:
 
 def _link_in_use(bench: Bench, host: Peer, other: Peer, radio: Radio154) -> None:
     """`host` speaks first, so it is the host link: `other` gets error(link_in_use) and no events."""
-    _configure_154(bench, host, radio, ("frame_start",))
+    _configure_154(bench, host, radio, ("rx_start",))
     got, errors = other.request("hello", {}, "ready")
     _require(got is None, "a command on the other link was answered as on the host link")
     _require([e.fields["code"] for e in errors] == ["link_in_use"],
@@ -2491,7 +2491,7 @@ def _take_over(bench: Bench, taker: Peer, old: Peer | None, radio: Radio154) -> 
     _require(got is not None, "`hello` on a released or expired claim was not answered with a `ready`")
     _require(_reset_cause(got) == "link_takeover",
              f"the `ready` of a takeover says reset_cause {_reset_cause(got)}, not link_takeover")
-    _require(got.seq == 0, f"the `ready` of a takeover carries event counter {got.seq}, not 0")
+    _require(got.seq == 0, f"the `ready` of a takeover carries message counter {got.seq}, not 0")
     ack, errors = taker.request("rx_on", {"radio": radio.index, "freq_hz": CH20, "force": False}, "ack")
     _require(ack is None and [e.fields["code"] for e in errors] == ["not_configured"],
              "after a takeover the radio is still configured: `rx_on` before `set_params` was "
@@ -2526,7 +2526,7 @@ def _usb_close_releases(bench: Bench, usb: Peer, uart: Peer, host: Peer, radio: 
     _configure_154(bench, usb, radio, ())
     strobe = radio.caps.get("strobe")
     if strobe:  # a transmission that lasts, so that its stopping can be seen on the air
-        tx = _vector("tx_io_wake_strobe")
+        tx = _vector("tx_io2g4_wake_strobe")
         since = bench.air.now_us()
         usb.send("tx", {"radio": radio.index, "freq_hz": CH20, "then_rx": False,
                         **{k: v for k, v in tx.items() if k not in ("radio", "freq_hz")}})
@@ -2562,7 +2562,7 @@ def _expiry_takeover(bench: Bench, host: Peer, other: Peer, radio: Radio154) -> 
     _take_over(bench, other, host, radio)
 
 
-def check_c14(bench: Bench) -> str:
+def check_c7(bench: Bench) -> str:
     """USB CDC-ACM binding and host link: the first link with a valid command is the host link until the next
     reset; a command on the other is answered error(link_in_use) and no events go there, both ways round. Closing the
     USB port releases the claim and stops the radios; a host link silent for 60 s keeps working until another link
@@ -2592,7 +2592,7 @@ def check_c14(bench: Bench) -> str:
     return f"{note}; a closed USB port releases it, {CLAIM_EXPIRY_S} s of silence lets a `hello` on the other link take it"
 
 
-def check_c15(bench: Bench) -> str:
+def check_q8(bench: Bench) -> str:
     """Clear-channel check: a carrier above the threshold gives error(channel_busy) with a plausible
     level; a quiet channel lets the frame out inside the start-latency bound; the check measures freq_hz
     even while rx_scan has the radio elsewhere. That the port sent nothing while the carrier was on is
@@ -2640,7 +2640,7 @@ def check_c15(bench: Bench) -> str:
             f"{'; '.join(attempts_made)}{blind}")
 
 
-def check_c16(bench: Bench) -> str:
+def check_c8(bench: Bench) -> str:
     """Debug text: with log enabled and the host not draining, logs are dropped before any rx (as
     many rx arrive as with log disabled), stats.log_dropped counts them, and every reply still
     arrives; a release build sends only `error` and `warn`."""
@@ -2659,13 +2659,13 @@ def check_c16(bench: Bench) -> str:
     _require(dropped > 0, f"no log was dropped (stats.log_dropped 0) with {frames} frames and the host not reading")
     delivered = len(_rx_of(events))
     lost = sum(e.fields["dropped"] for e in events if e.name == "rx_overflow")
-    _require(delivered + lost == frames, f"{delivered} rx and {lost} counted as dropped, not {frames} frames")
+    _require(delivered + lost == frames, f"{delivered} rx_frame and {lost} counted as dropped, not {frames} frames")
     _require(delivered >= baseline,
-             f"{delivered} rx delivered with log enabled, {baseline} with it disabled: logs took their places")
+             f"{delivered} rx_frame delivered with log enabled, {baseline} with it disabled: logs took their places")
     if bench.release_build:
         _require(all(e.fields["level"] in ("error", "warn") for e in logs),
                  f"a release build sent {sorted({e.fields['level'] for e in logs})} logs")
-    return f"{dropped} log(s) dropped and counted, {delivered} rx kept, replies intact"
+    return f"{dropped} log(s) dropped and counted, {delivered} rx_frame kept, replies intact"
 
 
 # === gfsk_raw checks (README.md §11, F2 to F8) ===
@@ -2675,7 +2675,7 @@ class RadioGfsk(Radio154):
     """The `gfsk_raw` radio a check works on, with the modem params of vector `set_params_io868` it was set to."""
     bitrate_bps: int = 0
     sync: bytes = b""
-    rx_len: int = 0
+    rx_capture_bytes: int = 0
     sync_timeout_us: int = 0
     freq_hz: int = F868_CH2
 
@@ -2704,7 +2704,7 @@ def _boot_gfsk(bench: Bench, event_mask: tuple[str, ...] = (), sync_timeout_us: 
     params = _gfsk_params(sync_timeout_us)
     values = {p["id"]: p["value"] for p in params}
     radio = RadioGfsk(descriptor["radio"], descriptor, boot, values["bitrate_bps"], bytes.fromhex(values["sync_word"]),
-                      values["rx_len"], values["sync_timeout_us"])
+                      values["rx_capture_bytes"], values["sync_timeout_us"])
     ack, errors = peer.request("set_params", {"radio": radio.index, "params": params}, "params_ack")
     _require(ack is not None and not errors, f"radio {radio.index} refuses the gfsk_raw setup of its vector")
     _set_event_mask(peer, event_mask)
@@ -2751,8 +2751,8 @@ def _need_gfsk_air(bench: Bench, *, sends: bool = False, hears: bool = False) ->
 
 
 def _gfsk_capture_us(radio: RadioGfsk) -> float:
-    """How long after its sync word a frame is delivered: the radio captures `rx_len` bytes."""
-    return radio.rx_len * air.GFSK_BITS_PER_BYTE * 1e6 / radio.bitrate_bps
+    """How long after its sync word a frame is delivered: the radio captures `rx_capture_bytes` bytes."""
+    return radio.rx_capture_bytes * air.GFSK_BITS_PER_BYTE * 1e6 / radio.bitrate_bps
 
 
 def _wait_for_frame(bench: Bench, radio: RadioGfsk, last_bit_us: float) -> list[Message]:
@@ -2803,40 +2803,40 @@ def check_f3(bench: Bench) -> str:
 
 
 def check_f4(bench: Bench) -> str:
-    """RX: a frame sent by the reference radio arrives as `rx` with exactly `rx_len` bytes after the sync word and
-    CRC state `not_checked`, whatever its length: one that is shorter is followed by what else was on the air."""
+    """RX: a frame sent by the reference radio arrives as `rx_frame` with exactly `rx_capture_bytes` bytes after the sync word and
+    FCS state `not_checked`, whatever its length: one that is shorter is followed by what else was on the air."""
     _need_gfsk_air(bench, sends=True)
     radio = _boot_gfsk(bench)
-    full = bytes(range(0xA0, 0xA0 + radio.rx_len))
-    for what, payload in (("a frame of rx_len bytes", full), ("a shorter frame", full[:12])):
+    full = bytes(range(0xA0, 0xA0 + radio.rx_capture_bytes))
+    for what, payload in (("a frame of rx_capture_bytes bytes", full), ("a shorter frame", full[:12])):
         bench.peer.take()
         last_bit = _send_gfsk(bench, radio, payload, at_us=bench.air.soonest_us() + 100)[2]
         got = _rx_of(_wait_for_frame(bench, radio, last_bit), radio.freq_hz)
-        _require(len(got) == 1, f"{what}: {len(got)} rx events, expected 1")
+        _require(len(got) == 1, f"{what}: {len(got)} rx_frame events, expected 1")
         rx, received = got[0], bytes.fromhex(got[0].fields["payload"])
-        _require(rx.fields["radio"] == radio.index, f"{what}: rx from radio {rx.fields['radio']}")
-        _require(rx.fields["crc"] == "not_checked", f"{what}: crc {rx.fields['crc']}, not not_checked")
-        _require(len(received) == radio.rx_len, f"{what}: rx carries {len(received)} bytes, not rx_len {radio.rx_len}")
-        _require(received[:len(payload)] == payload, f"{what}: the rx does not start with the frame's bytes")
-    return f"rx of exactly {radio.rx_len} bytes with crc not_checked, for a frame of {radio.rx_len} and of 12 bytes"
+        _require(rx.fields["radio"] == radio.index, f"{what}: rx_frame from radio {rx.fields['radio']}")
+        _require(rx.fields["fcs"] == "not_checked", f"{what}: fcs {rx.fields['fcs']}, not not_checked")
+        _require(len(received) == radio.rx_capture_bytes, f"{what}: rx_frame carries {len(received)} bytes, not rx_capture_bytes {radio.rx_capture_bytes}")
+        _require(received[:len(payload)] == payload, f"{what}: the rx_frame does not start with the frame's bytes")
+    return f"rx_frame of exactly {radio.rx_capture_bytes} bytes with fcs not_checked, for a frame of {radio.rx_capture_bytes} and of 12 bytes"
 
 
 def check_f5(bench: Bench) -> str:
-    """Preamble event and timeout: a preamble with no sync word gives `frame_start(stage preamble)`, then
+    """Preamble event and timeout: a preamble with no sync word gives `rx_start(stage preamble)`, then
     `rx_abort(no_sync_after_preamble)` no sooner than `sync_timeout_us` after it, and nothing else."""
     _need_gfsk_air(bench, sends=True)
-    if "frame_start.preamble" not in profile_entry(GFSK)["-events"]:
+    if "rx_start.preamble" not in profile_entry(GFSK)["-events"]:
         raise Skip("the profile reports no preamble")
-    radio = _boot_gfsk(bench, ("frame_start", "rx_abort"), F5_SYNC_TIMEOUT_US)
+    radio = _boot_gfsk(bench, ("rx_start", "rx_abort"), F5_SYNC_TIMEOUT_US)
     last_bit = _send_gfsk(bench, radio, b"", preamble_bytes=F5_PREAMBLE_BYTES, sync=b"",
                           at_us=bench.air.soonest_us() + 100)[2]
     bench.air.sleep_us(last_bit - bench.air.now_us() + F5_SYNC_TIMEOUT_US + SETTLE_US + bench.air.latency_slack_us)
     bench.peer.poll()
-    events = [e for e in bench.peer.take() if e.name in ("frame_start", "rx_abort", "rx")]
-    _require([e.name for e in events] == ["frame_start", "rx_abort"],
-             f"expected frame_start then rx_abort, got {[e.name for e in events]}")
+    events = [e for e in bench.peer.take() if e.name in ("rx_start", "rx_abort", "rx_frame")]
+    _require([e.name for e in events] == ["rx_start", "rx_abort"],
+             f"expected rx_start then rx_abort, got {[e.name for e in events]}")
     start, abort = events
-    _require(start.fields["stage"] == "preamble", f"frame_start has stage {start.fields['stage']}, not preamble")
+    _require(start.fields["stage"] == "preamble", f"rx_start has stage {start.fields['stage']}, not preamble")
     _require(abort.fields["reason"] == "no_sync_after_preamble", f"rx_abort reason {abort.fields['reason']}")
     waited = (abort.fields["t_us"] - start.fields["t_us"]) % air.U32
     _require(waited >= radio.sync_timeout_us - air.TIMESTAMP_RESOLUTION_US,
@@ -2855,7 +2855,7 @@ def check_f7(bench: Bench) -> str:
     seq = bench.peer.send("rx_scan", scan)
     _require(not [e for e in bench.settle(1_000) if e.name == "error" and e.fields["cmd_seq"] == seq], "rx_scan refused")
     rng = random.Random(RANDOM_PHASE_SEED)
-    payload = bytes(range(0xA0, 0xA0 + radio.rx_len))
+    payload = bytes(range(0xA0, 0xA0 + radio.rx_capture_bytes))
     for trial in range(SCAN_TRIALS * len(freqs)):
         freq = freqs[trial % len(freqs)]
         start = bench.air.soonest_us() + rng.uniform(0, dwell_us * len(freqs)) + 100
@@ -2869,7 +2869,7 @@ def check_f7(bench: Bench) -> str:
 
 
 def check_f8(bench: Bench) -> str:
-    """Clear-channel check: as C15, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference
+    """Clear-channel check: as Q8, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference
     radio or the external transmitter. At or above the threshold `error(channel_busy)` with a plausible level and
     nothing on the air; on a quiet channel the frame is sent. The start latency is recorded, not judged (README.md §5
     and its scenario `gfsk_cca_busy_and_clear` bound it for a simulator; a chip's own value is a measurement). A
@@ -2932,7 +2932,7 @@ def check_f9(bench: Bench) -> str:
         raise Skip("the reply is placed from the observed tx_done, which needs a lockstep simulator; a real board's "
                    "turnaround is measured on the bench")
     radio = _boot_gfsk(bench)
-    turnaround = profile_entry(GFSK)["-turnaround-us"]
+    turnaround = profile_entry(GFSK)["-then-rx-turnaround-us"]
     payload = bytes.fromhex(bridle.EXAMPLE_GFSK_PAYLOAD)
     done, _ = _transmit(bench, radio, freq_hz=radio.freq_hz, then_rx=True, payload=payload.hex())
     end = bench.air.to_air_us(done.fields["t_main_end_us"])
@@ -2947,7 +2947,7 @@ def check_f9(bench: Bench) -> str:
 
 
 def check_f10(bench: Bench) -> str:
-    """Signal reading: as C20, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio, or from
+    """Signal reading: as Q10, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference radio, or from
     the external transmitter (`--ref-cmd`) when the reference radio is 802.15.4 only."""
     radio = _boot_gfsk(bench)
 
@@ -2963,16 +2963,16 @@ def check_f10(bench: Bench) -> str:
                           transmit=transmit)
 
 
-LINK_CHECKS = {"C1": check_c1, "C9": check_c9, "C11": check_c11, "C17": check_c17, "F1": check_f1}
-AIR_CHECKS = {"C2": check_c2, "C3": check_c3, "C4": check_c4, "C5": check_c5, "C6": check_c6, "C8": check_c8,
-              "C10": check_c10, "C13": check_c13, "C14": check_c14, "C15": check_c15, "C16": check_c16, "C19": check_c19,
-              "C20": check_c20, "F2": check_f2, "F3": check_f3, "F4": check_f4, "F5": check_f5, "F7": check_f7,
+LINK_CHECKS = {"C1": check_c1, "C3": check_c3, "C5": check_c5, "C9": check_c9, "F1": check_f1}
+AIR_CHECKS = {"Q1": check_q1, "Q2": check_q2, "Q3": check_q3, "Q4": check_q4, "Q5": check_q5, "C2": check_c2,
+              "C4": check_c4, "Q7": check_q7, "C7": check_c7, "Q8": check_q8, "C8": check_c8, "Q9": check_q9,
+              "Q10": check_q10, "F2": check_f2, "F3": check_f3, "F4": check_f4, "F5": check_f5, "F7": check_f7,
               "F8": check_f8, "F9": check_f9, "F10": check_f10}
-OFFLINE_CHECKS = {"C12": check_c12}
+OFFLINE_CHECKS = {"C6": check_c6}
 # Checks whose pass criterion is the scenarios that cover them (`covers` in scenarios.yaml): the
-# check passes when they all do. C7 is the retune and command-timing scenarios (F6 is the gfsk_raw retune one);
-# C18 is the single-radio-activity scenario, skipped on a co-processor with fewer than two radios.
-SCENARIO_CHECKS = {"C7", "C18", "F6"}
+# check passes when they all do. Q6 is the retune and command-timing scenarios (F6 is the gfsk_raw retune one);
+# C10 is the single-radio-activity scenario, skipped on a co-processor with fewer than two radios.
+SCENARIO_CHECKS = {"Q6", "C10", "F6"}
 # A check in none of these tables fails the runner's own tests, so a new check in conformance.yaml
 # cannot go unnoticed.
 
@@ -3389,11 +3389,11 @@ def main(argv: list[str]) -> int:
                         help="how long a check waits for `ready` after a reset (check C1 allows 2 s; a USB co-processor "
                              "also has to re-enumerate, which takes longer, so pass about 15 over USB)")
     parser.add_argument("--ref-port", help="serial port of the reference radio, a second co-processor (with --port); "
-                                           "it needs the development build for check C3")
-    parser.add_argument("--port2", help="serial port of the co-processor's second link (with --port): check C14")
+                                           "it needs the development build for check Q2")
+    parser.add_argument("--port2", help="serial port of the co-processor's second link (with --port): check C7")
     parser.add_argument("--usb-port", choices=("port", "port2"), default="port",
                         help="with --port2: which of the two is the co-processor's USB port (the other is its UART "
-                             "behind an adapter); check C14 closes it")
+                             "behind an adapter); check C7 closes it")
     parser.add_argument("--path-loss-db", type=int, default=RefRadioAirDriver.DEFAULT_PATH_LOSS_DB,
                         help="with --ref-port: the loss between the two radios in dB")
     parser.add_argument("--frame-level-dbm", type=int, default=None,

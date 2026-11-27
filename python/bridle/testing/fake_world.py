@@ -68,7 +68,7 @@ class FakeCoproc(conformance.Link):
     """A co-processor with an 802.15.4 radio, behind a link the runner reads and writes."""
 
     settle_s = 0.0
-    link_delay_us = 0.0  # how long after the frame ends its `rx` reaches the host (a slow link)
+    link_delay_us = 0.0  # how long after the frame ends its `rx_frame` reaches the host (a slow link)
 
     def __init__(self, world: World, name: str, epoch_us: int, *, dev_build: bool = True):
         self.world, self.name, self.epoch_us, self.dev_build = world, name, epoch_us, dev_build
@@ -177,7 +177,7 @@ class FakeCoproc(conformance.Link):
         frames = []
         if "strobe" in f:
             st = f["strobe"]
-            template = bytearray.fromhex(st["template"])
+            template = bytearray.fromhex(st["frame_template"])
             for k in range(st["count"]):
                 start = round(main_us - st["main_gap_ns"] / 1000 - (st["count"] - 1 - k) * st["period_ns"] / 1000)
                 counter = math.floor((main_us - start) * 1000 / st["counter_unit_ns"]) + st["counter_adjust"]
@@ -190,13 +190,13 @@ class FakeCoproc(conformance.Link):
     def _refuse_untimely(self, seq: int, f: dict, main_us: float) -> bool:
         """Refuse a `tx` that breaks the `at_time` limits of README.md §5 (bridle.untimely_tx)."""
         if bridle.untimely_tx(f, main_us - self.world.now_us, RAMP_US):
-            self.emit("error", {"cmd_seq": seq, "code": "param_range", "detail": bridle.field_index("tx", "t_main_us")})
+            self.emit("error", {"cmd_seq": seq, "code": "out_of_range", "detail": bridle.field_index("tx", "t_main_start_us")})
             return True
         return False
 
     def _tx(self, seq: int, f: dict) -> None:
         w = self.world
-        main_us = self.world_us(f["t_main_us"]) if "t_main_us" in f else w.now_us + IMMEDIATE_US
+        main_us = self.world_us(f["t_main_start_us"]) if "t_main_start_us" in f else w.now_us + IMMEDIATE_US
         if self._refuse_untimely(seq, f, main_us):
             return
         frames = self._frames_of(f, main_us)
@@ -226,8 +226,8 @@ class FakeCoproc(conformance.Link):
         if not (self.listening and start_us >= self.rx_ready_at and heard_on and sfd == self.sfd):
             return
         frame = air.AirFrame(freq_hz, start_us, *air.frame_times(start_us, len(on_air) - air.FCS_BYTES)[1:], sfd, on_air)
-        if not frame.fcs_ok and "crc_error_rx" not in self.event_mask:
+        if not frame.fcs_ok and "rx_fcs_bad" not in self.event_mask:
             return
-        self.world.schedule(frame.end_us + self.link_delay_us, lambda: self.emit("rx", {
-            "radio": 0, "t_us": self.clock_us(frame.sync_us), "freq_hz": freq_hz, "rssi_dbm": -50, "lqi": 0,
-            "crc": "ok" if frame.fcs_ok else "bad", "payload": on_air.hex()}))
+        self.world.schedule(frame.end_us + self.link_delay_us, lambda: self.emit("rx_frame", {
+            "radio": 0, "t_sync_us": self.clock_us(frame.sync_us), "freq_hz": freq_hz, "rssi_dbm": -50, "lqi": 0,
+            "fcs": "ok" if frame.fcs_ok else "bad", "payload": on_air.hex()}))

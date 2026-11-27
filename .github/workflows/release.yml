@@ -32,6 +32,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="${GITHUB_REF_NAME#bridle-v}"
           gh release create "$GITHUB_REF_NAME" dist/bridle-cpp-*.zip dist/bridle_protocol-*.whl dist/SHA256SUMS \
-            --title "$GITHUB_REF_NAME" --notes "Bridle $version (protocol ${version%.*}). Sums: SHA256SUMS."
+            --title "$GITHUB_REF_NAME" --notes-file release/NOTES.md

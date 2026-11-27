@@ -27,8 +27,8 @@ protocol was first ported for did exactly this.
 - **Two exceptions.** `error(channel_busy)`: the clear-channel check is part of the `tx`, so the `tx` has begun and the
   radio is then in RX on `freq_hz` if `then_rx` was set, and idle otherwise. `error(radio_fault)`: it always leaves the
   radio idle, unsolicited or as the answer to a command (stated once, with the error code in README §3.2).
-- **Conformance** (C17) checks it: on a radio that was receiving, a refusal by unsupported capability, `payload_too_long`
-  and `param_range` leaves it receiving.
+- **Conformance** (C9) checks it: on a radio that was receiving, a refusal by unsupported capability, `payload_too_long`
+  and `out_of_range` leaves it receiving.
 
 ## Consequences
 

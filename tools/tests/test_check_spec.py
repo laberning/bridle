@@ -25,7 +25,7 @@ class HandWrittenTables(unittest.TestCase):
             return check_spec.hand_written_tables(path)
 
     def test_literal_enum_dict_is_flagged(self):
-        self.assertEqual(self._found("ERRORS = {'unknown_type': 1, 'bad_length': 2}\n"), ["ERRORS"])
+        self.assertEqual(self._found("ERRORS = {'unknown_type': 1, 'malformed': 2}\n"), ["ERRORS"])
 
     def test_literal_bit_list_is_flagged(self):
         self.assertEqual(self._found("CAPS = ['strobe', 'rx_scan']\n"), ["CAPS"])
@@ -233,7 +233,7 @@ class GfskScenarios(unittest.TestCase):
         sc["steps"] = [st for st in sc["steps"] if st.get("host", {}).get("msg_type") != "tx"]
         self.assertTrue(any("tx that causes it" in e for e in self._errors()))
 
-    def test_a_param_range_detail_that_is_no_field_of_the_command_is_caught(self):
+    def test_an_out_of_range_detail_that_is_no_field_of_the_command_is_caught(self):
         step = next(st for st in self._scenario("rx_scan_refused_keeps_receive_state")["steps"]
                     if st.get("expect", {}).get("msg_type") == "error")
         step["expect"]["fields"]["detail"] = 99
@@ -249,7 +249,7 @@ class GfskScenarios(unittest.TestCase):
     def _with_rssi_bound(self, us):
         ksy = copy.deepcopy(bridle.KSY)
         for entry in ksy["enums"]["phy_profile"].values():
-            entry["-rssi-reply-us"] = us
+            entry["-get-rssi-reply-us"] = us
         return mock.patch.object(bridle, "KSY", ksy)
 
     def test_an_rssi_deadline_shorter_than_a_stated_reply_bound_is_caught(self):
@@ -307,17 +307,17 @@ class Structure(unittest.TestCase):
         self.assertTrue(any("idle has no -replies" in e for e in self._errors(ksy)))
 
     def test_a_reply_that_is_not_a_reply_is_caught(self):
-        ksy = self._mutated(lambda k: self._entry(k, "msg_type", "idle").update({"-replies": ["rx"]}))
+        ksy = self._mutated(lambda k: self._entry(k, "msg_type", "idle").update({"-replies": ["rx_frame"]}))
         self.assertTrue(any("idle" in e and "not a reply" in e for e in self._errors(ksy)))
 
     def test_a_profile_without_its_keys_is_caught(self):
-        for key in ("-events", "-turnaround-us", "-rx-start-us", "-tx-start-us", "-preamble"):
+        for key in ("-events", "-then-rx-turnaround-us", "-rx-on-latency-us", "-tx-latency-us", "-preamble"):
             with self.subTest(key):
                 ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").pop(key))
                 self.assertTrue(any("gfsk_raw lacks " + key in e for e in self._errors(ksy)))
 
     def test_an_events_entry_that_does_not_resolve_is_caught(self):
-        for bad in ("rx.fine", "frame_start", "hello", "nothing.sync"):
+        for bad in ("rx.fine", "rx_start", "hello", "nothing.sync"):
             with self.subTest(bad):
                 ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw")["-events"].append(bad))
                 self.assertTrue(any(repr(bad) in e and "does not resolve" in e for e in self._errors(ksy)))
@@ -334,17 +334,17 @@ class Structure(unittest.TestCase):
                 self.assertTrue(any("placeholders of radio_caps" in e for e in self._errors(RETIRED_RADIO_CAP_BITS=bits)))
 
     def test_a_profile_without_its_get_rssi_reply_bound_is_caught(self):
-        ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").pop("-rssi-reply-us"))
-        self.assertTrue(any("gfsk_raw lacks -rssi-reply-us" in e for e in self._errors(ksy)))
+        ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").pop("-get-rssi-reply-us"))
+        self.assertTrue(any("gfsk_raw lacks -get-rssi-reply-us" in e for e in self._errors(ksy)))
 
     def test_a_get_rssi_reply_bound_is_a_positive_figure_or_pending(self):
         for bad in (0, -5, 1.5, "soon", None, True):
             with self.subTest(bad):
-                ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").update({"-rssi-reply-us": bad}))
-                self.assertTrue(any("-rssi-reply-us must be" in e for e in self._errors(ksy)))
+                ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").update({"-get-rssi-reply-us": bad}))
+                self.assertTrue(any("-get-rssi-reply-us must be" in e for e in self._errors(ksy)))
         for good in (400, bridle.RSSI_REPLY_PENDING):
             with self.subTest(good):
-                ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").update({"-rssi-reply-us": good}))
+                ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").update({"-get-rssi-reply-us": good}))
                 self.assertEqual(self._errors(ksy), [])
 
     def test_a_string_without_its_bound_is_caught(self):
@@ -368,14 +368,14 @@ class Structure(unittest.TestCase):
         self.assertTrue(any("rssi: -replies belongs to commands only" in e for e in self._errors(ksy)))
 
     def test_a_start_latency_of_the_wrong_shape_is_caught(self):
-        ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").update({"-tx-start-us": {"plain": 1000}}))
-        self.assertTrue(any("-tx-start-us must be {plain, cca}" in e for e in self._errors(ksy)))
+        ksy = self._mutated(lambda k: self._entry(k, "phy_profile", "gfsk_raw").update({"-tx-latency-us": {"plain": 1000}}))
+        self.assertTrue(any("-tx-latency-us must be {plain, cca}" in e for e in self._errors(ksy)))
 
 
 class ScenarioSchemaProfiles(unittest.TestCase):
     def test_a_profile_list_that_drifts_from_the_ksy_is_caught(self):
         ksy = copy.deepcopy(bridle.KSY)
-        ksy["enums"]["phy_profile"][2] = {"id": "lora", "doc": "x", "-events": [], "-turnaround-us": 1,
+        ksy["enums"]["phy_profile"][2] = {"id": "lora", "doc": "x", "-events": [], "-then-rx-turnaround-us": 1,
                                           "-preamble": {"standard_bytes": 1, "per_packet": False}}
         errors: list[str] = []
         with mock.patch.object(bridle, "KSY", ksy):

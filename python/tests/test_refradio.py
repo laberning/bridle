@@ -31,7 +31,7 @@ class Configure(unittest.TestCase):
     def test_the_reference_radio_listens_on_channel_20_with_the_io_sfd(self):
         world, driver, _ = _bench()
         self.assertEqual((world.ref.sfd, world.ref.freq, world.ref.listening), (air.IO_SFD, CH20, True))
-        self.assertEqual(world.ref.event_mask, {"crc_error_rx"})
+        self.assertEqual(world.ref.event_mask, {"rx_fcs_bad"})
 
     def test_the_clock_follows_the_reference_radio_to_within_the_link_latency(self):
         world, driver, _ = _bench()
@@ -98,7 +98,7 @@ class Sync(unittest.TestCase):
 
 
 class Frames(unittest.TestCase):
-    def _listening(self, world, bench, driver, event_mask=("frame_start",)):
+    def _listening(self, world, bench, driver, event_mask=("rx_start",)):
         """The device under test, booted and set up through the check helper, tied to the clock."""
         return conformance._boot_154(bench, event_mask)
 
@@ -108,16 +108,16 @@ class Frames(unittest.TestCase):
         at = driver.now_us() + 80_000
         times = driver.send(CH20, PSDU, at_us=at)
         self.assertEqual(times, air.frame_times(at, len(PSDU)))
-        got = [m for m in bench.settle(200_000) if m.name == "rx"]
+        got = [m for m in bench.settle(200_000) if m.name == "rx_frame"]
         self.assertEqual(len(got), 1)
         # The device's SFD-end timestamp is the reference radio's start plus 160 µs, on the device clock.
-        self.assertAlmostEqual(driver.to_air_us(got[0].fields["t_us"]), at + air.SYNC_US, delta=2)
+        self.assertAlmostEqual(driver.to_air_us(got[0].fields["t_sync_us"]), at + air.SYNC_US, delta=2)
 
     def test_a_frame_with_another_sfd_goes_out_with_it_and_the_reference_radio_listens_with_the_io_sfd_again(self):
         world, driver, bench = _bench()
         self._listening(world, bench, driver)
         driver.send(CH20, PSDU, sfd=0xA7)
-        got = [m for m in bench.settle() if m.name in ("rx", "frame_start")]
+        got = [m for m in bench.settle() if m.name in ("rx_frame", "rx_start")]
         self.assertEqual(got, [])  # the device's SFD is 0x56
         self.assertEqual(world.ref.air_log[-1][2], PSDU)
         self.assertEqual(world.ref.sfd, air.IO_SFD)
@@ -137,15 +137,15 @@ class Frames(unittest.TestCase):
 
     def test_a_corrupted_fcs_needs_the_development_param(self):
         world, driver, bench = _bench()
-        self._listening(world, bench, driver, ("crc_error_rx",))
+        self._listening(world, bench, driver, ("rx_fcs_bad",))
         driver.send(CH20, PSDU, fcs_bad=True)
-        got = [m for m in bench.settle() if m.name == "rx"]
-        self.assertEqual([m.fields["crc"] for m in got], ["bad"])
+        got = [m for m in bench.settle() if m.name == "rx_frame"]
+        self.assertEqual([m.fields["fcs"] for m in got], ["bad"])
         self.assertEqual(world.ref.fcs_xor, 0)  # consumed by the one frame
 
     def test_a_corrupted_fcs_covers_only_the_frames_asked_for_also_behind_another_frame(self):
         world, driver, bench = _bench()
-        self._listening(world, bench, driver, ("crc_error_rx",))
+        self._listening(world, bench, driver, ("rx_fcs_bad",))
         before = len(world.ref.air_log)
         now = driver.now_us()
         driver.send(CH20, PSDU, at_us=now + 10_000)  # sent to the radio: the next waits for its `tx_done`
@@ -182,7 +182,7 @@ class Trains(unittest.TestCase):
     def test_a_train_closer_than_one_command_can_follow_is_one_strobe_with_the_right_counter(self):
         world, driver, bench = _bench()
         conformance._boot_154(bench)
-        count, period, gap = 8, 1000.0, 1036.0  # vector tx_io_short_wake_strobe
+        count, period, gap = 8, 1000.0, 1036.0  # vector tx_io2g4_short_wake_strobe
         start = driver.now_us() + 90_000
         times = driver.send_series(CH20, self._train(count, period, gap), spacing_us=period, at_us=start,
                                    main_gap_us=gap)
@@ -192,7 +192,7 @@ class Trains(unittest.TestCase):
                           strobe["counter_offset"], strobe["counter_width"]), (8, 1000000, 1036000, -1, 2, 1))
         # Counts below 256 vary only the low byte, so that is the window; the vector's two-byte window is the
         # same strobe with a wider counter.
-        got = [m for m in bench.settle(300_000) if m.name == "rx"]
+        got = [m for m in bench.settle(300_000) if m.name == "rx_frame"]
         counters = [int.from_bytes(bytes.fromhex(m.fields["payload"])[1:3], "big") for m in got[:-1]]
         self.assertEqual(counters, list(range(count - 1, -1, -1)))
         self.assertEqual(got[-1].fields["payload"], conformance._payload(PSDU))
@@ -202,7 +202,7 @@ class Trains(unittest.TestCase):
         conformance._boot_154(bench)
         frames = [bytes([0x01, 0x69, 0x6F, 99 - i]) for i in range(100)]
         driver.send_series(CH20, frames, spacing_us=1000, at_us=driver.now_us() + 90_000)
-        got = [m for m in bench.settle(400_000) if m.name == "rx"]
+        got = [m for m in bench.settle(400_000) if m.name == "rx_frame"]
         self.assertEqual(len(got), 100)
         self.assertEqual([bytes.fromhex(m.fields["payload"])[3] for m in got], list(range(99, -1, -1)))
 
@@ -224,7 +224,7 @@ class Trains(unittest.TestCase):
         frames = [bytes([0x01, 0x69, 0x6F, i]) for i in range(4)]  # any payloads: no strobe is needed
         before = [name for name, _ in world.ref.received].count("tx")
         driver.send_series(CH20, frames, spacing_us=20_000, at_us=driver.now_us() + 60_000)
-        got = [m for m in bench.settle(200_000) if m.name == "rx"]
+        got = [m for m in bench.settle(200_000) if m.name == "rx_frame"]
         self.assertEqual(len(got), 4)
         self.assertEqual([name for name, _ in world.ref.received].count("tx") - before, 4)  # four commands, one each
 
@@ -273,14 +273,14 @@ class StepsBeforeTheTx(unittest.TestCase):
     def test_a_carrier_is_sent_in_time_when_the_power_step_is_slow(self):
         world, driver = self._slow_params_bench()
         before = len(world.ref.air_log)
-        driver.carrier(CH20, -40, 100_000)  # a refusal of the radio (param_range, t_main_us) would raise AirLimit
+        driver.carrier(CH20, -40, 100_000)  # a refusal of the radio (out_of_range, t_main_start_us) would raise AirLimit
         driver.sleep_us(150_000)
         self.assertGreater(len(world.ref.air_log), before)
 
     def test_a_frame_asked_for_as_soon_as_possible_is_not_late_when_the_power_step_is_slow(self):
         world, driver = self._slow_params_bench()
         before = len(world.ref.air_log)
-        times = driver.send(CH20, PSDU, level_dbm=-40)  # a refusal of the radio (param_range, t_main_us) would raise AirLimit
+        times = driver.send(CH20, PSDU, level_dbm=-40)  # a refusal of the radio (out_of_range, t_main_start_us) would raise AirLimit
         driver.sleep_us(100_000)
         self.assertEqual(len(world.ref.air_log), before + 1)
         # On the reference radio's own clock the frame starts when send() said it would.
@@ -295,12 +295,12 @@ class StepsBeforeTheTx(unittest.TestCase):
 
     def test_a_train_placed_by_a_check_after_a_carrier_at_another_level_is_not_late_when_the_power_step_is_slow(self):
         world, driver = self._slow_params_bench()
-        end = driver.carrier(CH20, -60, 50_000)  # as C15 leaves the power: not the frames' default level
+        end = driver.carrier(CH20, -60, 50_000)  # as Q8 leaves the power: not the frames' default level
         driver.sleep_us(end - driver.now_us() + 20_000)
         count, period, gap = 8, 1000.0, 1036.0
         train = [bytes([0, 0, count - 1 - k]) for k in range(count)] + [PSDU]
         before = len(world.ref.air_log)
-        start = driver.soonest_us() + 100  # as C19 places its train; a refusal of the radio would raise AirLimit
+        start = driver.soonest_us() + 100  # as Q9 places its train; a refusal of the radio would raise AirLimit
         times = driver.send_series(CH20, train, spacing_us=period, at_us=start, main_gap_us=gap)
         driver.sleep_us(100_000)
         self.assertEqual(len(world.ref.air_log), before + count + 1)
@@ -325,7 +325,7 @@ class StepsBeforeTheTx(unittest.TestCase):
                 world, driver = self._slow_params_bench()
                 before = len(world.ref.air_log)
                 driver.send(CH20, PSDU, at_us=driver.now_us() + 100_000, **first)
-                times = driver.send(CH20, PSDU, **second)  # the radio would refuse it (param_range, t_main_us)
+                times = driver.send(CH20, PSDU, **second)  # the radio would refuse it (out_of_range, t_main_start_us)
                 driver.sleep_us(500_000)
                 self.assertEqual(len(world.ref.air_log), before + 2)
                 self.assertEqual(world.ref.air_log[before + 1][1] + world.ref.epoch_us, round(times[0]))
@@ -338,10 +338,10 @@ class LongTrains(unittest.TestCase):
     def test_the_carrier_of_five_signal_readings_is_sent_in_time_for_its_first_frame(self):
         world, driver, bench = _bench()
         conformance._boot_154(bench)
-        duration = conformance._rssi_carrier_us(driver) + driver.latency_slack_us  # what C20 asks for
+        duration = conformance._rssi_carrier_us(driver) + driver.latency_slack_us  # what Q10 asks for
         self.assertGreater(duration, driver.DISPATCH_AHEAD_US)
         before = len(world.ref.air_log)
-        driver.carrier(CH20, -50, duration)  # a refusal of the radio (param_range, t_main_us) would raise AirLimit
+        driver.carrier(CH20, -50, duration)  # a refusal of the radio (out_of_range, t_main_start_us) would raise AirLimit
         driver.sleep_us(duration)
         self.assertGreaterEqual(world.ref.air_log[-1][1] - world.ref.air_log[before][1], duration)
 
@@ -375,12 +375,12 @@ class LongTrains(unittest.TestCase):
         conformance._boot_154(bench)
         main = int(driver.now_us() + 90_000)
         strobe = {"count": 433, "period_ns": 1_340_000, "main_gap_ns": 1_340_000, "counter_unit_ns": 1_340_000,
-                  "template": "a5" * 32, "counter_offset": 0, "counter_width": 1, "counter_adjust": 0}
-        seq = driver._command("tx", {"radio": 0, "freq_hz": CH20, "then_rx": True, "t_main_us": main % air.U32,
+                  "frame_template": "a5" * 32, "counter_offset": 0, "counter_width": 1, "counter_adjust": 0}
+        seq = driver._command("tx", {"radio": 0, "freq_hz": CH20, "then_rx": True, "t_main_start_us": main % air.U32,
                                      "payload": "a5" * 32, "strobe": strobe})
         driver.sleep_us(20_000)
         refusal = driver._refused[seq].fields
-        self.assertEqual((refusal["code"], refusal["detail"]), ("param_range", bridle.field_index("tx", "t_main_us")))
+        self.assertEqual((refusal["code"], refusal["detail"]), ("out_of_range", bridle.field_index("tx", "t_main_start_us")))
 
 
 class CarrierPower(unittest.TestCase):
@@ -390,7 +390,7 @@ class CarrierPower(unittest.TestCase):
         driver.path_loss_db = 35
         driver.carrier(CH20, -63, 20_000)  # -28 dBm at the reference radio: between the steps -20 and -40
         self.assertEqual(world.ref.tx_power, -20)
-        self.assertEqual(driver.power_overshoot_db, 8)  # -20 against the -28 asked: C15 allows for it
+        self.assertEqual(driver.power_overshoot_db, 8)  # -20 against the -28 asked: Q8 allows for it
 
     def test_a_frame_is_never_weaker_than_asked_either(self):
         world, driver, _ = _bench()
@@ -448,49 +448,49 @@ class Reception(unittest.TestCase):
 class ChecksAgainstTheReferenceRadio(unittest.TestCase):
     """The checks of the runner, unchanged, with a second co-processor as the air."""
 
-    def test_c4_passes(self):
+    def test_q3_passes(self):
         _, _, bench = _bench()
-        conformance.check_c4(bench)
+        conformance.check_q3(bench)
 
-    def test_c3_passes_with_a_development_build_reference_radio(self):
+    def test_q2_passes_with_a_development_build_reference_radio(self):
         _, _, bench = _bench()
-        conformance.check_c3(bench)
+        conformance.check_q2(bench)
 
-    def test_c3_is_skipped_with_a_release_build_reference_radio(self):
+    def test_q2_is_skipped_with_a_release_build_reference_radio(self):
         _, _, bench = _bench(dev_build=False)
         with self.assertRaises(conformance.Skip):
-            conformance.check_c3(bench)
+            conformance.check_q2(bench)
 
-    def test_c2_passes(self):
+    def test_q1_passes(self):
         _, _, bench = _bench()
-        conformance.check_c2(bench)
+        conformance.check_q1(bench)
 
-    def test_c6_passes_with_the_reply_placed_before_the_transmission(self):
+    def test_q5_passes_with_the_reply_placed_before_the_transmission(self):
         _, _, bench = _bench()
-        conformance.check_c6(bench)
+        conformance.check_q5(bench)
 
 
 class ScanOverASlowLink(unittest.TestCase):
-    """C13 waits for the main frame's `rx` with the link's latency allowed for, as every other check does."""
+    """Q7 waits for the main frame's `rx_frame` with the link's latency allowed for, as every other check does."""
 
-    def _c13(self, delay_us: float) -> str:
+    def _q7(self, delay_us: float) -> str:
         world, driver, bench = _bench()
         world.dut.link_delay_us = delay_us
-        return conformance.check_c13(bench)
+        return conformance.check_q7(bench)
 
-    def test_c13_passes_on_a_prompt_link(self):
-        self._c13(0)
+    def test_q7_passes_on_a_prompt_link(self):
+        self._q7(0)
 
     # The allowance every check gives a report on its way: SETTLE_US, the command lead and the links' latency.
     ALLOWANCE_US = (conformance.SETTLE_US + conformance.RefRadioAirDriver.min_lead_us
                     + conformance.RefRadioAirDriver.latency_slack_us)
 
-    def test_c13_passes_when_the_rx_arrives_later_than_the_settle_time_but_within_the_allowance(self):
-        self._c13(self.ALLOWANCE_US - 2_000)  # each of the three parts is needed to wait this long
+    def test_q7_passes_when_the_rx_arrives_later_than_the_settle_time_but_within_the_allowance(self):
+        self._q7(self.ALLOWANCE_US - 2_000)  # each of the three parts is needed to wait this long
 
-    def test_c13_fails_when_the_rx_arrives_beyond_the_allowance(self):
+    def test_q7_fails_when_the_rx_arrives_beyond_the_allowance(self):
         with self.assertRaisesRegex(conformance.CheckFailed, "main frame was not received"):
-            self._c13(self.ALLOWANCE_US + 2_000)
+            self._q7(self.ALLOWANCE_US + 2_000)
 
 
 class StaleReplies(unittest.TestCase):
@@ -509,7 +509,7 @@ class StaleReplies(unittest.TestCase):
     def test_a_refusal_left_under_a_reused_seq_does_not_refuse_a_later_command(self):
         _, driver, _ = _bench()
         seq = self._next_seq(driver)
-        driver._refused[seq] = conformance.Message("error", seq, {"cmd_seq": seq, "code": "busy", "detail": 0}, 0.0)
+        driver._refused[seq] = conformance.Message("error", seq, {"cmd_seq": seq, "code": "radio_busy", "detail": 0}, 0.0)
         self.assertIsInstance(driver._set_power(0), int)
 
     def test_transmit_now_returns_its_own_tx_done_not_a_stale_one(self):

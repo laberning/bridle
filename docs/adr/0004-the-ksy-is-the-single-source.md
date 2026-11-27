@@ -44,7 +44,7 @@ a hand-written field index in one implementation and not in another.
 - **C++ codecs stay hand-written and small.** Kaitai's C++ target is parse-only and uses exceptions and
   heap allocation. A host and a firmware keep codecs proven against the vectors and the scenarios;
   what is generated for them is the code tables, the field indices, the vectors and the scenarios
-  (`bridle_enums.h`, `bridle_vectors.h`, `bridle_scenarios.h`).
+  (`bridle_protocol.h`, `bridle_vectors.h`, `bridle_scenarios.h`).
 
 ## Consequences
 

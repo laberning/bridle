@@ -3,7 +3,7 @@
 # and the .ksy. Each scenario is a timeline on one clock (µs): what the host sends, what peers put
 # on the air, and exactly which events and transmissions a conforming co-processor produces.
 ---
-protocol: '0.8'
+protocol: '0.9'
 scenarios:
   - name: boot_handshake
     covers:
@@ -43,8 +43,8 @@ scenarios:
           fields: {cmd_seq: 0, proto_major: 0}
   - name: ordering_around_tx
     covers:
-      - C8
-      - C6
+      - C2
+      - Q5
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -91,19 +91,19 @@ scenarios:
           end_us: 3804
       - t_us: 2000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 4000
         expect:
           msg_type: tx_done
           fields: {cmd_seq: 10, radio: 0, strobe_sent: 0}
       - t_us: 6000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00123456fedcba000404b83b}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00123456fedcba000404b83b}
   - name: retune_deferred_during_frame
     covers:
-      - C7
+      - Q6
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -147,15 +147,15 @@ scenarios:
           fields: {cmd_seq: 20}
       - t_us: 1500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 4000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2475000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
   - name: retune_forced_during_frame
     covers:
-      - C7
+      - Q6
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -203,11 +203,11 @@ scenarios:
           fields: {radio: 0, freq_hz: 2450000000, reason: forced_retune}
       - t_us: 4000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2475000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
   - name: idle_drops_a_frame_in_progress
     covers:
-      - C7
+      - Q6
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -250,12 +250,12 @@ scenarios:
         expect:
           msg_type: ack
           fields: {cmd_seq: 24}
-  # The train is the short one of vector tx_io_short_wake_strobe. The dwell and the hold are this
+  # The train is the short one of vector tx_io2g4_short_wake_strobe. The dwell and the hold are this
   # scenario's own, a mechanism test of the hold rule (short enough to see the scan resume within 26 ms),
-  # not a recommended setting; the vector rx_scan_io_idle holds for 8 ms.
+  # not a recommended setting; the vector rx_scan_io2g4_idle holds for 8 ms.
   - name: scan_catches_short_train_then_resumes
     covers:
-      - C13
+      - Q7
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -353,13 +353,13 @@ scenarios:
           end_us: 12940
       - t_us: 14380
         expect:
-          msg_type: rx
+          msg_type: rx_frame
           count: {min: 1, max: 8}
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok}
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok}
       - t_us: 14380
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 17000
         air:
           freq_hz: 2475000000
@@ -446,16 +446,16 @@ scenarios:
           end_us: 23952
       - t_us: 25600
         expect:
-          msg_type: rx
+          msg_type: rx_frame
           count: {min: 1, max: 12}
-          fields: {radio: 0, freq_hz: 2475000000, crc: ok}
+          fields: {radio: 0, freq_hz: 2475000000, fcs: ok}
   # With rx_min_psdu 6 a frame shorter than 6 bytes (PHR length, FCS included) is dropped without a
-  # frame_start, an rx or an rx_abort. The eight 5-byte strobe frames still restart the scan hold, so the radio
+  # rx_start, an rx_frame or an rx_abort. The eight 5-byte strobe frames still restart the scan hold, so the radio
   # is still on the frequency when the main frame arrives 1 ms after the strobe's last frame; with a dwell of
   # 1 ms and no hold it would have hopped away. A frame of exactly 6 bytes is reported.
   - name: short_frames_below_rx_min_psdu_are_dropped
     covers:
-      - C19
+      - Q9
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -471,7 +471,7 @@ scenarios:
           radio: 255
           params:
             - id: event_mask
-              value: {frame_start: true, crc_error_rx: true, rx_abort: true}
+              value: {rx_start: true, rx_fcs_bad: true, rx_abort: true}
     steps:
       - t_us: 0
         host:
@@ -555,12 +555,12 @@ scenarios:
       - t_us: 12500
         not_before_us: 12396
         expect:
-          msg_type: frame_start
+          msg_type: rx_start
           fields: {radio: 0, freq_hz: 2450000000, stage: sync}
       - t_us: 14380
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 14500
         air:
           freq_hz: 2450000000
@@ -571,12 +571,12 @@ scenarios:
       - t_us: 14900
         not_before_us: 14660
         expect:
-          msg_type: frame_start
+          msg_type: rx_start
           fields: {radio: 0, freq_hz: 2450000000, stage: sync}
       - t_us: 16300
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: '000000018911'}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: '000000018911'}
       - t_us: 18000
         host:
           msg_type: get_stats
@@ -585,12 +585,12 @@ scenarios:
       - t_us: 19000
         expect:
           msg_type: stats
-          fields: {cmd_seq: 33, rx_ok: 2, rx_crc_err: 0, rx_abort: 0, rx_short: 8}
-  # A frame below rx_min_psdu is dropped whatever its FCS: with crc_error_rx enabled a bad-FCS frame of 5 bytes
-  # gives no event and counts only in stats.rx_short, not in rx_crc_err.
+          fields: {cmd_seq: 33, rx_ok: 2, rx_fcs_bad: 0, rx_abort: 0, rx_short: 8}
+  # A frame below rx_min_psdu is dropped whatever its FCS: with rx_fcs_bad enabled a bad-FCS frame of 5 bytes
+  # gives no event and counts only in stats.rx_short, not in rx_fcs_bad.
   - name: short_frame_with_bad_fcs_is_dropped
     covers:
-      - C19
+      - Q9
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -606,7 +606,7 @@ scenarios:
           radio: 255
           params:
             - id: event_mask
-              value: {frame_start: true, crc_error_rx: true, rx_abort: true}
+              value: {rx_start: true, rx_fcs_bad: true, rx_abort: true}
     steps:
       - t_us: 0
         host:
@@ -634,12 +634,12 @@ scenarios:
       - t_us: 5400
         not_before_us: 5160
         expect:
-          msg_type: frame_start
+          msg_type: rx_start
           fields: {radio: 0, freq_hz: 2450000000, stage: sync}
       - t_us: 6800
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: '000000018911'}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: '000000018911'}
       - t_us: 8000
         host:
           msg_type: get_stats
@@ -648,10 +648,10 @@ scenarios:
       - t_us: 9000
         expect:
           msg_type: stats
-          fields: {cmd_seq: 35, rx_ok: 1, rx_crc_err: 0, rx_abort: 0, rx_short: 1}
+          fields: {cmd_seq: 35, rx_ok: 1, rx_fcs_bad: 0, rx_abort: 0, rx_short: 1}
   - name: short_strobe_slot_times
     covers:
-      - C5
+      - Q4
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -684,7 +684,7 @@ scenarios:
               counter_width: 2
               counter_unit_ns: 1000000
               counter_adjust: -1
-              template: '000000'
+              frame_template: '000000'
             payload: 01696f0a00fedcba123456000104
       - at: {step: main, offset_ns: -8036000}
         tolerance_us: 50
@@ -719,7 +719,7 @@ scenarios:
           fields: {cmd_seq: 11, radio: 0, strobe_sent: 8, strobe_late: 0}
   - name: tx_while_transmitting_is_busy
     covers:
-      - C17
+      - C9
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -752,7 +752,7 @@ scenarios:
               counter_width: 2
               counter_unit_ns: 1000000
               counter_adjust: -1
-              template: '000000'
+              frame_template: '000000'
             payload: 01696f0a00fedcba123456000104
       - t_us: 10000
         host:
@@ -762,7 +762,7 @@ scenarios:
       - t_us: 400000
         expect:
           msg_type: error
-          fields: {cmd_seq: 13, code: busy}
+          fields: {cmd_seq: 13, code: radio_busy}
       - t_us: 600000
         expect:
           msg_type: tx_done
@@ -770,7 +770,7 @@ scenarios:
   # A peer frame on the air counts as energy above any cca threshold.
   - name: tx_cca_busy_then_clear
     covers:
-      - C15
+      - Q8
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -854,7 +854,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -862,7 +862,7 @@ scenarios:
           radio: 255
           params:
             - id: event_mask
-              value: {frame_start: true, rx_abort: true}
+              value: {rx_start: true, rx_abort: true}
       - msg_type: rx_on
         fields: {radio: 1, freq_hz: 868250000, force: false}
     steps:
@@ -870,7 +870,7 @@ scenarios:
         air: {freq_hz: 868250000, preamble_bytes: 480, end_us: 100000}
       - t_us: 5000
         expect:
-          msg_type: frame_start
+          msg_type: rx_start
           fields: {radio: 1, freq_hz: 868250000, stage: preamble}
       - t_us: 260000
         not_before_us: 250000
@@ -893,7 +893,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -932,12 +932,12 @@ scenarios:
           fields: {cmd_seq: 50}
       - t_us: 228958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
       - t_us: 263958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 869850000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 869850000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
   - name: gfsk_tx_long_preamble
     covers:
       - F2
@@ -954,7 +954,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -1001,7 +1001,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -1009,7 +1009,7 @@ scenarios:
           radio: 255
           params:
             - id: event_mask
-              value: {frame_start: true}
+              value: {rx_start: true}
       - msg_type: rx_scan
         fields: {radio: 1, dwell_us: 2700, hold_us: 0, freqs_hz: [868250000, 868950000, 869850000]}
     steps:
@@ -1039,43 +1039,43 @@ scenarios:
           end_us: 723958
       - t_us: 9000
         expect:
-          msg_type: frame_start
+          msg_type: rx_start
           fields: {radio: 1, freq_hz: 868250000, stage: preamble}
       - t_us: 214958
         not_before_us: 213958
         expect:
-          msg_type: frame_start
+          msg_type: rx_start
           fields: {radio: 1, freq_hz: 868250000, stage: sync}
       - t_us: 228958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868250000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868250000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
       - t_us: 259000
         expect:
-          msg_type: frame_start
+          msg_type: rx_start
           fields: {radio: 1, freq_hz: 868950000, stage: preamble}
       - t_us: 464958
         not_before_us: 463958
         expect:
-          msg_type: frame_start
+          msg_type: rx_start
           fields: {radio: 1, freq_hz: 868950000, stage: sync}
       - t_us: 478958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
       - t_us: 509000
         expect:
-          msg_type: frame_start
+          msg_type: rx_start
           fields: {radio: 1, freq_hz: 869850000, stage: preamble}
       - t_us: 714958
         not_before_us: 713958
         expect:
-          msg_type: frame_start
+          msg_type: rx_start
           fields: {radio: 1, freq_hz: 869850000, stage: sync}
       - t_us: 728958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 869850000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 869850000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
   - name: gfsk_cca_busy_and_clear
     covers:
       - F8
@@ -1091,7 +1091,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -1125,7 +1125,7 @@ scenarios:
           fields: {cmd_seq: 71, radio: 1, strobe_sent: 0}
   - name: single_radio_activity
     covers:
-      - C18
+      - C10
     profile: any
     requires_profiles: [ieee802154_oqpsk_250k, gfsk_raw]
     setup:
@@ -1146,7 +1146,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -1207,27 +1207,27 @@ scenarios:
           end_us: 30704
       - t_us: 2000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 3500
         expect:
           msg_type: ack
           fields: {cmd_seq: 80}
       - t_us: 20000
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
       - t_us: 25500
         expect:
           msg_type: ack
           fields: {cmd_seq: 81}
       - t_us: 32000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00123456fedcba000404b83b}
-  - name: newer_rx_on_replaces_a_pending_retune
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00123456fedcba000404b83b}
+  - name: newer_rx_on_replaces_a_waiting_retune
     covers:
-      - C7
+      - Q6
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -1287,15 +1287,15 @@ scenarios:
           fields: {cmd_seq: 23}
       - t_us: 1500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 4000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
-  - name: rx_on_to_the_current_frequency_cancels_a_pending_retune
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2425000000, fcs: ok, payload: 01696f0a00fedcba123456000105e986}
+  - name: rx_on_to_the_current_frequency_cancels_a_waiting_retune
     covers:
-      - C7
+      - Q6
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -1355,15 +1355,15 @@ scenarios:
           fields: {cmd_seq: 25}
       - t_us: 1500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 4000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000105e986}
   - name: rx_scan_refused_keeps_receive_state
     covers:
-      - C17
+      - C9
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -1403,19 +1403,19 @@ scenarios:
           end_us: 3704
       - t_us: 1500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 2500
         expect:
           msg_type: error
-          fields: {cmd_seq: 31, code: param_range, detail: 1}
+          fields: {cmd_seq: 31, code: out_of_range, detail: 1}
       - t_us: 4500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
   - name: commands_during_a_transmission_are_acked_at_once_and_applied_after_it
     covers:
-      - C7
+      - Q6
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -1502,8 +1502,8 @@ scenarios:
           fields: {cmd_seq: 60, radio: 0, strobe_sent: 0}
       - t_us: 6000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2475000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
       - t_us: 8700
         expect:
           msg_type: ack
@@ -1522,11 +1522,11 @@ scenarios:
           fields: {cmd_seq: 64, radio: 0, strobe_sent: 0}
       - t_us: 18000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2425000000, fcs: ok, payload: 01696f0a00fedcba123456000105e986}
   - name: rx_on_listens_within_the_start_bound
     covers:
-      - C7
+      - Q6
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -1561,8 +1561,8 @@ scenarios:
           fields: {cmd_seq: 40}
       - t_us: 3000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
   - name: gfsk_rx_on_listens_within_the_start_bound
     covers:
       - F6
@@ -1578,7 +1578,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -1607,12 +1607,12 @@ scenarios:
           fields: {cmd_seq: 51}
       - t_us: 22000
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
   - name: get_rssi_behind_a_waiting_retune_is_busy
     covers:
-      - C20
-      - C7
+      - Q10
+      - Q6
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -1662,11 +1662,11 @@ scenarios:
       - t_us: 900
         expect:
           msg_type: error
-          fields: {cmd_seq: 21, code: busy, detail: 0}
+          fields: {cmd_seq: 21, code: radio_busy, detail: 0}
       - t_us: 1500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 3000
         host:
           msg_type: get_rssi
@@ -1674,8 +1674,8 @@ scenarios:
           fields: {radio: 0}
       - t_us: 4000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2475000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
       - t_us: 5000
         expect:
           msg_type: rssi
@@ -1696,7 +1696,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -1741,11 +1741,11 @@ scenarios:
       - t_us: 100700
         expect:
           msg_type: error
-          fields: {cmd_seq: 51, code: busy, detail: 0}
+          fields: {cmd_seq: 51, code: radio_busy, detail: 0}
       - t_us: 228958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
       - t_us: 263958
         host:
           msg_type: get_rssi
@@ -1753,16 +1753,16 @@ scenarios:
           fields: {radio: 1}
       - t_us: 263958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 869850000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 869850000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
       - t_us: 267958
         expect:
           msg_type: rssi
           fields: {cmd_seq: 52, radio: 1}
   - name: get_rssi_behind_a_waiting_scan_is_busy
     covers:
-      - C20
-      - C13
+      - Q10
+      - Q7
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -1812,11 +1812,11 @@ scenarios:
       - t_us: 900
         expect:
           msg_type: error
-          fields: {cmd_seq: 21, code: busy, detail: 0}
+          fields: {cmd_seq: 21, code: radio_busy, detail: 0}
       - t_us: 1500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 3000
         host:
           msg_type: get_rssi
@@ -1824,8 +1824,8 @@ scenarios:
           fields: {radio: 0}
       - t_us: 4000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2475000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
       - t_us: 5000
         expect:
           msg_type: rssi
@@ -1846,7 +1846,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -1891,11 +1891,11 @@ scenarios:
       - t_us: 100700
         expect:
           msg_type: error
-          fields: {cmd_seq: 51, code: busy, detail: 0}
+          fields: {cmd_seq: 51, code: radio_busy, detail: 0}
       - t_us: 228958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
       - t_us: 263958
         host:
           msg_type: get_rssi
@@ -1903,8 +1903,8 @@ scenarios:
           fields: {radio: 1}
       - t_us: 263958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 869850000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 869850000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
       - t_us: 267958
         expect:
           msg_type: rssi
@@ -1915,8 +1915,8 @@ scenarios:
   # deadline is not the reply bound (README.md §12).
   - name: a_later_command_replaces_one_that_waits
     covers:
-      - C7
-      - C20
+      - Q6
+      - Q10
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -1995,8 +1995,8 @@ scenarios:
           fields: {cmd_seq: 23, radio: 0}
       - t_us: 5500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2425000000, fcs: ok, payload: 01696f0a00fedcba123456000105e986}
       - t_us: 7000
         air:
           freq_hz: 2425000000
@@ -2039,19 +2039,19 @@ scenarios:
           fields: {cmd_seq: 25}
       - t_us: 8500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2425000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 11500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2425000000, fcs: ok, payload: 01696f0a00fedcba123456000105e986}
   # A refused command changes nothing (README.md §2.2), so it does not replace a command that waits: an `rx_scan`
   # refused for its dwell leaves a retune that waits for a frame in place, which applies when the frame ends; a `tx`
-  # refused `busy` leaves an `rx_on` that waits for a transmission in place, which applies when the transmission ends.
+  # refused `radio_busy` leaves an `rx_on` that waits for a transmission in place, which applies when the transmission ends.
   - name: a_refused_command_leaves_a_waiting_one_waiting
     covers:
-      - C7
-      - C17
+      - Q6
+      - C9
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -2102,15 +2102,15 @@ scenarios:
       - t_us: 800
         expect:
           msg_type: error
-          fields: {cmd_seq: 21, code: param_range, detail: 1}
+          fields: {cmd_seq: 21, code: out_of_range, detail: 1}
       - t_us: 1500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 3000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2475000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2475000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
       - t_us: 5000
         host:
           msg_type: tx
@@ -2141,15 +2141,15 @@ scenarios:
       - t_us: 5800
         expect:
           msg_type: error
-          fields: {cmd_seq: 24, code: busy}
+          fields: {cmd_seq: 24, code: radio_busy}
       - t_us: 9000
         expect:
           msg_type: tx_done
           fields: {cmd_seq: 22, radio: 0, strobe_sent: 0}
       - t_us: 12000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2425000000, fcs: ok, payload: 01696f0a00fedcba123456000105e986}
   - name: gfsk_get_rssi_during_the_shortest_scan_dwell
     description: A reading during an rx_scan over two frequencies whose dwell is the shortest allowed (200 µs). A carrier
       is on both frequencies from 500 µs after the scan began, before the command arrives, and stays past the last
@@ -2171,7 +2171,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -2209,8 +2209,8 @@ scenarios:
     description: As the gfsk_raw scenario of the same name, on 802.15.4. The frames on both frequencies have a bad FCS, so
       the host hears nothing of them.
     covers:
-      - C20
-      - C13
+      - Q10
+      - Q7
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -2265,7 +2265,7 @@ scenarios:
     description: A scan over one frequency hops to the frequency the radio is already on; that does not restart the
       receiver, so a frame that arrives across the hops is received.
     covers:
-      - C13
+      - Q7
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -2293,8 +2293,8 @@ scenarios:
           end_us: 704
       - t_us: 1500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
   - name: gfsk_scan_on_one_frequency_keeps_a_frame_in_progress
     description: As the 802.15.4 scenario of the same name. Detecting a preamble takes longer than the shortest dwell, so
       a receiver that restarted at every hop to the frequency it is on would never see the frame.
@@ -2312,7 +2312,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -2334,12 +2334,12 @@ scenarios:
           end_us: 223958
       - t_us: 228958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
   - name: forced_rx_on_to_the_current_frequency_keeps_the_frame
     description: An `rx_on` with `force` to the frequency the radio is on is no retune, so the frame in progress is received, no `rx_abort` is sent and the radio goes on listening.
     covers:
-      - C7
+      - Q6
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -2383,12 +2383,12 @@ scenarios:
           fields: {cmd_seq: 26}
       - t_us: 1500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 4000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
   - name: gfsk_forced_rx_on_to_the_current_frequency_keeps_the_preamble
     description: As the 802.15.4 scenario of the same name, with the `rx_on` during a preamble that waits for its sync word.
     covers:
@@ -2405,7 +2405,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -2444,16 +2444,16 @@ scenarios:
           fields: {cmd_seq: 53}
       - t_us: 228958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
       - t_us: 263958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
   - name: forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune
     description: A retune waits behind a frame; an `rx_on` with `force` to the frequency the radio is on cancels it and aborts nothing, so the radio stays on that frequency and the frame is received.
     covers:
-      - C7
+      - Q6
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -2513,12 +2513,12 @@ scenarios:
           fields: {cmd_seq: 28}
       - t_us: 1500
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000103dfe3}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
       - t_us: 4000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2450000000, crc: ok, payload: 01696f0a00fedcba123456000105e986}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000105e986}
   - name: gfsk_forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune
     description: As the 802.15.4 scenario of the same name, during a preamble that waits for its sync word.
     covers:
@@ -2535,7 +2535,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -2591,16 +2591,16 @@ scenarios:
           fields: {cmd_seq: 55}
       - t_us: 228958
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
       - t_us: 289700
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868950000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
   - name: forced_rx_on_replaces_a_waiting_retune
     description: A retune waits behind a frame; an `rx_on` with `force` to another frequency replaces it, so the frame is `rx_abort(forced_retune)`, the radio listens on the forced frequency and the retune that waited never happens.
     covers:
-      - C7
+      - Q6
     profile: ieee802154_oqpsk_250k
     setup:
       - msg_type: set_params
@@ -2664,8 +2664,8 @@ scenarios:
           fields: {radio: 0, freq_hz: 2450000000, reason: forced_retune}
       - t_us: 4000
         expect:
-          msg_type: rx
-          fields: {radio: 0, freq_hz: 2425000000, crc: ok, payload: 01696f0a00fedcba1234560001046097}
+          msg_type: rx_frame
+          fields: {radio: 0, freq_hz: 2425000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
   - name: gfsk_forced_rx_on_replaces_a_waiting_retune
     description: As the 802.15.4 scenario of the same name, during a preamble that waits for its sync word.
     covers:
@@ -2682,7 +2682,7 @@ scenarios:
             - {id: rx_bw_hz, value: 117300}
             - {id: pulse_shape, value: gaussian_bt_1_0}
             - {id: sync_word, value: 57fd99}
-            - {id: rx_len, value: 48}
+            - {id: rx_capture_bytes, value: 48}
             - {id: preamble_detect_bits, value: 8}
             - {id: sync_timeout_us, value: 250000}
       - msg_type: set_params
@@ -2742,5 +2742,5 @@ scenarios:
           fields: {radio: 1, freq_hz: 868950000, reason: forced_retune}
       - t_us: 190000
         expect:
-          msg_type: rx
-          fields: {radio: 1, freq_hz: 868250000, crc: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+          msg_type: rx_frame
+          fields: {radio: 1, freq_hz: 868250000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}

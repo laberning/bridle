@@ -1,0 +1,146 @@
+protocol: '0.9'
+header:
+  host_version: null
+  firmware_version: 0.1.0+g1a2b3c4
+  board: itsybitsy-nrf52840
+  mcu: nrf52840
+  proto: '0.9'
+  reset_cause: pin
+  radios:
+  - radio: 0
+    chip: nrf52840
+    profiles:
+      ieee802154_oqpsk_250k: true
+    band_min_hz: 2400000000
+    band_max_hz: 2483500000
+    tx_power_min_dbm: -40
+    tx_power_max_dbm: 8
+    max_payload_bytes: 125
+    max_preamble_bytes: 0
+    strobe_jitter_us: 2
+    caps:
+      strobe: true
+      at_time: true
+      rx_scan: true
+      cca: true
+source:
+  origin: synthetic-bootstrap
+  recorded_by: a test of the migration tool
+  description: a 0.5 boot, a heartbeat and a hello
+migrated:
+  from: '0.5'
+  steps:
+  - 0.5->0.6
+  - 0.6->0.7
+  - 0.7->0.8
+  - 0.8->0.9
+  tool: bridle-protocol 0.6.0
+  original_sha256: 668f96d97914988790be96f7df3e77070240756ccae114db77984b7c277b1977
+messages:
+- dir: coproc_to_host
+  host_ms: 0
+  hex: 8000000009010001000000010e302e312e302b673161326233633402126974737962697473792d6e726635323834300318000100010000180d8fe0330794d8087d000002000f000000040110050101c939
+  msg_type: ready
+  seq: 0
+  fields:
+    cmd_seq: 0
+    proto_major: 0
+    proto_minor: 9
+    mcu: nrf52840
+    caps:
+      bootloader: true
+    info:
+    - id: fw_version
+      value: 0.1.0+g1a2b3c4
+    - id: board
+      value: itsybitsy-nrf52840
+    - id: radio
+      value:
+        radio: 0
+        chip: nrf52840
+        profiles:
+          ieee802154_oqpsk_250k: true
+        band_min_hz: 2400000000
+        band_max_hz: 2483500000
+        tx_power_min_dbm: -40
+        tx_power_max_dbm: 8
+        max_payload_bytes: 125
+        max_preamble_bytes: 0
+        strobe_jitter_us: 2
+        caps:
+          strobe: true
+          at_time: true
+          rx_scan: true
+          cca: true
+    - id: event_queue_depth
+      value: 16
+    - id: reset_cause
+      value: pin
+- dir: host_to_coproc
+  host_ms: 100
+  hex: 0801001adf
+  msg_type: get_stats
+  seq: 1
+  fields:
+    reset_after_read: false
+- dir: coproc_to_host
+  host_ms: 104
+  hex: 85010100000000000000000000000000000000000000000000000000000000680000000000000009d2
+  msg_type: stats
+  seq: 1
+  fields:
+    cmd_seq: 1
+    rx_ok: 0
+    rx_fcs_bad: 0
+    rx_abort: 0
+    rx_overflow: 0
+    tx_ok: 0
+    tx_err: 0
+    link_err: 0
+    uptime_ms: 104
+    log_dropped: 0
+- dir: host_to_coproc
+  host_ms: 30100
+  hex: 0102ca3a
+  msg_type: hello
+  seq: 2
+  fields: {}
+- dir: coproc_to_host
+  host_ms: 30103
+  hex: 8002020009010001000000010e302e312e302b673161326233633402126974737962697473792d6e726635323834300318000100010000180d8fe0330794d8087d000002000f00000004011005010371df
+  msg_type: ready
+  seq: 2
+  fields:
+    cmd_seq: 2
+    proto_major: 0
+    proto_minor: 9
+    mcu: nrf52840
+    caps:
+      bootloader: true
+    info:
+    - id: fw_version
+      value: 0.1.0+g1a2b3c4
+    - id: board
+      value: itsybitsy-nrf52840
+    - id: radio
+      value:
+        radio: 0
+        chip: nrf52840
+        profiles:
+          ieee802154_oqpsk_250k: true
+        band_min_hz: 2400000000
+        band_max_hz: 2483500000
+        tx_power_min_dbm: -40
+        tx_power_max_dbm: 8
+        max_payload_bytes: 125
+        max_preamble_bytes: 0
+        strobe_jitter_us: 2
+        caps:
+          strobe: true
+          at_time: true
+          rx_scan: true
+          cca: true
+    - id: event_queue_depth
+      value: 16
+    - id: reset_cause
+      value: soft

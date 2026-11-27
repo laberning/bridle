@@ -4,7 +4,7 @@
 Writes, byte-reproducibly (nothing in them depends on the commit, the clock, the machine or the
 zlib version):
 
-    bridle-cpp-<version>.zip                       BRIDLE_VERSION, bridle_enums.h, bridle_vectors.h,
+    bridle-cpp-<version>.zip                       BRIDLE_VERSION, bridle_protocol.h, bridle_vectors.h,
                                                    bridle_scenarios.h: what a firmware or host
                                                    codec compiles against
     bridle_protocol-<version>-py3-none-any.whl     the Python package (codec, session tools, runner)
@@ -44,9 +44,9 @@ def release_version() -> str:
 
 def unset_bounds() -> list[str]:
     """What the .ksy still leaves open that a release must state: each profile whose `get_rssi` reply bound
-    (`-rssi-reply-us`, README.md §4) is `pending`. A release names a bound a port was measured against, so it is
+    (`-get-rssi-reply-us`, README.md §4) is `pending`. A release names a bound a port was measured against, so it is
     never built while one is missing."""
-    return [f"phy_profile {entry['id']}: -rssi-reply-us is '{bridle.RSSI_REPLY_PENDING}'"
+    return [f"phy_profile {entry['id']}: -get-rssi-reply-us is '{bridle.RSSI_REPLY_PENDING}'"
             for entry in bridle._enum_entries("phy_profile").values() if bridle.rssi_reply_bound_us(entry) is None]
 
 
@@ -69,7 +69,7 @@ def write_zip(path: Path, entries: dict[str, bytes], epoch: int) -> None:
 
 def cpp_zip(out: Path, epoch: int) -> Path:
     headers = {
-        "bridle_enums.h": cpp_gen.enums_header(),
+        "bridle_protocol.h": cpp_gen.protocol_header(),
         "bridle_vectors.h": cpp_gen.vectors_header(data_path("vectors.yaml")),
         "bridle_scenarios.h": cpp_gen.scenarios_header(data_path("scenarios.yaml")),
     }

@@ -8,7 +8,7 @@ working tree with the nearest release tag (`git describe --tags --abbrev=0 --mat
 - no tag: nothing to compare, a notice is printed and the guard passes;
 - the `-protocol-version` of the tag's bridle.ksy differs from the tree's: the protocol was bumped, pass;
 - otherwise the tag's and the tree's inputs are compared, both through the generators of this checkout:
-  (a) the three C++ headers (enums, vectors, scenarios) rendered from each side's inputs, comments stripped;
+  (a) the three C++ headers (protocol, vectors, scenarios) rendered from each side's inputs, comments stripped;
   (b) vectors.yaml and scenarios.yaml as data, free text removed (`reject_reason` of an invalid vector and the
       `description` of a scenario);
   (c) bridle.ksy as data, `doc` and `doc-ref` removed at any depth and the descriptive `meta` keys (`title`,
@@ -53,7 +53,7 @@ from pathlib import Path
 from bridle import cpp_gen
 from bridle._data import data_path
 print(json.dumps({
-    "enums": cpp_gen.enums_header(),
+    "protocol": cpp_gen.protocol_header(),
     "vectors": cpp_gen.vectors_header(data_path("vectors.yaml")),
     "scenarios": cpp_gen.scenarios_header(data_path("scenarios.yaml")),
 }))
@@ -200,7 +200,7 @@ def check(repo: Path) -> int:
     if isinstance(rendered_new, str):
         print(f"wire-guard: the generators cannot read the inputs of the working tree: {rendered_new}")
         return 1
-    for name in ("enums", "vectors", "scenarios"):
+    for name in ("protocol", "vectors", "scenarios"):
         if rendered_old[name] != rendered_new[name]:
             diff = [line for line in difflib.unified_diff(rendered_old[name], rendered_new[name], f"{tag}", "tree", n=0,
                                                           lineterm="") if not line.startswith(("---", "+++", "@@"))]

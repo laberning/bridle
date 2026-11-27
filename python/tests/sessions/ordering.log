@@ -1,4 +1,4 @@
-# Negative session fixture for rule `ordering` (bridle-session check): ordering_around_tx with the rx of the frame received before the transmission emitted after its tx_done.
+# Negative session fixture for rule `ordering` (bridle-session check): ordering_around_tx with the rx_frame of the frame received before the transmission emitted after its tx_done.
 # Derived from the scenario's rendered trace (tests/scenario_traces.py); the linter must report
 # exactly this rule.
 [bridle] < 0 80000000050100010000000105302e322e3002187869616f2d6e726635323834302d77696f2d7378313236320318000100010000180d8fe0330794d8087d000002000f00000003180100010200c05570338025db33f71693ff1f00000c000000050100c24f

@@ -3,10 +3,10 @@
 Two headers, both generated at build time and never committed (the .ksy and vectors.yaml are the
 sources):
 
-- ``enums_header()``: every .ksy enum as an ``enum class``, the bits of every group of one-bit
+- ``protocol_header()``: every .ksy enum as an ``enum class``, the bits of every group of one-bit
   fields as mask constants, ``PROTO_MAJOR`` / ``PROTO_MINOR``, the message-direction functions
   (``is_command``, ``is_reply``, ``is_event``, ``is_known_command``), the reply each command draws,
-  every command field's index (``field::<command>::<FIELD>``, the ``param_range`` detail), each
+  every command field's index (``field::<command>::<FIELD>``, the ``out_of_range`` detail), each
   profile's turnaround bound, standard preamble and, once measured, `get_rssi` reply bound, and the fixed body size of every reply and
   event. A codec takes its codes from here instead of copying a table.
 - ``vectors_header()``: every vector of vectors.yaml as a ``constexpr`` table (name, direction,
@@ -20,7 +20,7 @@ sources):
   the host step it answers, so a driver's tests see the spec's own examples of legal orderings.
 
 The output is deterministic (no timestamps, no host paths), valid C++17, and depends only on the
-standard library and PyYAML, like bridle.py, so any build script can run it. Driven by ``bridle gen-cpp-enums`` / ``gen-cpp-vectors`` /
+standard library and PyYAML, like bridle.py, so any build script can run it. Driven by ``bridle gen-cpp-protocol`` / ``gen-cpp-vectors`` /
 ``gen-cpp-scenarios`` and ``bridle-session gen-cpp``.
 """
 
@@ -149,7 +149,7 @@ def _direction_functions() -> list[str]:
 
 def _field_indices() -> list[str]:
     out = ["/// Index of each command field in its .ksy `seq` (0-based, every entry counted): the",
-           "/// `param_range` detail for a command other than set_params (README.md section 2.2).",
+           "/// `out_of_range` detail for a command other than set_params (README.md section 2.2).",
            "namespace field {"]
     for value, entry in sorted(bridle._enum_entries("msg_type").items()):
         type_name = bridle.body_types().get(entry["id"])
@@ -171,13 +171,13 @@ def _profile_constants() -> list[str]:
         bound = bridle.rssi_reply_bound_us(entry)
         # No constant while the bound is still `pending`: a port that uses it does not compile until it is set.
         reply = [] if bound is None else [
-            f"static constexpr uint32_t RSSI_REPLY_US = {bound};  ///< `get_rssi`: command's last byte in to reply queued"]
-        out += [f"/// What every radio with profile `{name}` does (the .ksy keys `-turnaround-us`, `-preamble`).",
+            f"static constexpr uint32_t GET_RSSI_REPLY_US = {bound};  ///< `get_rssi`: command's last byte in to reply queued"]
+        out += [f"/// What every radio with profile `{name}` does (the .ksy keys `-then-rx-turnaround-us`, `-preamble`).",
                 f"namespace profile_{name} {{",
-                f"static constexpr uint32_t TURNAROUND_US = {entry['-turnaround-us']};  ///< `then_rx` bound",
-                f"static constexpr uint32_t RX_START_US = {entry['-rx-start-us']};  ///< `rx_on` to listening",
-                f"static constexpr uint32_t TX_START_US = {entry['-tx-start-us']['plain']};  ///< `tx` to main frame",
-                f"static constexpr uint32_t TX_START_CCA_US = {entry['-tx-start-us']['cca']};  ///< `tx` with `cca`",
+                f"static constexpr uint32_t THEN_RX_TURNAROUND_US = {entry['-then-rx-turnaround-us']};  ///< `then_rx` bound",
+                f"static constexpr uint32_t RX_ON_LATENCY_US = {entry['-rx-on-latency-us']};  ///< `rx_on` to listening",
+                f"static constexpr uint32_t TX_LATENCY_US = {entry['-tx-latency-us']['plain']};  ///< `tx` to main frame",
+                f"static constexpr uint32_t TX_CCA_LATENCY_US = {entry['-tx-latency-us']['cca']};  ///< `tx` with `cca`",
                 *reply,
                 f"static constexpr uint16_t STANDARD_PREAMBLE_BYTES = {pre['standard_bytes']};",
                 f"static constexpr bool PER_PACKET_PREAMBLE = {'true' if pre['per_packet'] else 'false'};",
@@ -201,9 +201,9 @@ def _body_sizes() -> list[str]:
     return out + [""]
 
 
-def enums_header() -> str:
+def protocol_header() -> str:
     """The enum header text: see the module docstring."""
-    out = [_BANNER.format(source=_KSY_NAME, command="gen-cpp-enums").rstrip("\n"),
+    out = [_BANNER.format(source=_KSY_NAME, command="gen-cpp-protocol").rstrip("\n"),
            "#pragma once", "", "#include <cstddef>", "#include <cstdint>", ""] + _open_namespace(DEFAULT_NAMESPACE)
     out += [f"/// Protocol version this header was generated for (`-protocol-version` {bridle.PROTO_VERSION}).",
             f"static constexpr uint8_t PROTO_MAJOR = {bridle.PROTO_MAJOR};",
@@ -242,7 +242,7 @@ SCENARIO_PROFILE = "ieee802154_oqpsk_250k"
 # runner's `air` request defaults, README.md §11.1).
 _AIR_LEVEL_DBM = -60
 # The start-latency bound of README.md §5 for the scenario profile: the latest a `tx` without `at_time` may start.
-_TX_START_LATENCY_US = next(e["-tx-start-us"]["plain"] for e in bridle._enum_entries("phy_profile").values()
+_TX_START_LATENCY_US = next(e["-tx-latency-us"]["plain"] for e in bridle._enum_entries("phy_profile").values()
                             if e["id"] == SCENARIO_PROFILE)
 _AIR_BYTE_US = 32  # 802.15.4 at 250 kb/s
 _AIR_OVERHEAD_BYTES = 6  # preamble 4, SFD 1, PHR 1
@@ -260,7 +260,7 @@ def _fcs(psdu: bytes) -> bytes:
 
 
 def _air_payload(air: dict) -> bytes:
-    """The `rx` payload of an air frame: the PSDU plus the FCS the radio received (a bad one for
+    """The `rx_frame` payload of an air frame: the PSDU plus the FCS the radio received (a bad one for
     `fcs: bad`)."""
     psdu = bytes.fromhex(air["psdu_hex"])
     fcs = _fcs(psdu)
@@ -273,30 +273,30 @@ def complete_event(msg: str, fields: dict, when_us: int, host: dict | None, air:
     A scenario step lists only the fields it asserts. Every other field takes a neutral value: 0
     or empty, except where the scenario itself implies one, in which case it takes that:
 
-    - ``rx``: the payload, frequency and end time of the next air frame on the asserted frequency
+    - ``rx_frame``: the payload, frequency and end time of the next air frame on the asserted frequency
       (``air``), RSSI -60 dBm, LQI 0, CRC ``ok``;
     - ``tx_done``: the main frame starts one start-latency bound (1 ms) after the answered ``tx``
       and lasts as long as its payload takes on air; ``strobe_sent`` is the strobe's count;
     - ``error(channel_busy)``: ``detail`` is the answered ``tx``'s threshold, the lowest level that
       counts as busy;
-    - ``frame_start`` / ``rx_abort``: the step's time and frequency.
+    - ``rx_start`` / ``rx_abort``: the step's time and frequency.
     """
     f = dict(fields)
     host_fields = host["fields"] if host else {}
-    if msg == "rx":
+    if msg == "rx_frame":
         f.setdefault("radio", 0)
         f.setdefault("freq_hz", air["freq_hz"] if air else 0)
-        f.setdefault("t_us", air["end_us"] if air else when_us)
+        f.setdefault("t_sync_us", air["end_us"] if air else when_us)
         f.setdefault("rssi_dbm", _AIR_LEVEL_DBM)
         f.setdefault("lqi", 0)
-        f.setdefault("crc", "bad" if air and air.get("fcs") == "bad" else "ok")
+        f.setdefault("fcs", "bad" if air and air.get("fcs") == "bad" else "ok")
         f.setdefault("payload", _air_payload(air).hex() if air else "")
     elif msg == "rx_abort":
         f.setdefault("radio", 0)
         f.setdefault("t_us", when_us)
         f.setdefault("freq_hz", 0)
         f.setdefault("reason", "no_end_after_sync")
-    elif msg == "frame_start":
+    elif msg == "rx_start":
         f.setdefault("radio", 0)
         f.setdefault("t_us", when_us)
         f.setdefault("freq_hz", 0)
@@ -366,7 +366,7 @@ def scenario_events(scenario: dict) -> tuple[list[dict], list[dict]]:
                 answers = candidates[-1]
                 host = hosts[answers]
             matched = None
-            if msg == "rx":
+            if msg == "rx_frame":
                 freq = exp["fields"].get("freq_hz")
                 for i, frame in enumerate(air):
                     if i not in used and (freq is None or frame["freq_hz"] == freq):
@@ -392,7 +392,7 @@ def scenarios_header(scenarios_path: Path) -> str:
             "};", "",
             "/// A message the co-processor emits in a scenario, complete with CRC.",
             "///",
-            "/// Byte 1 of `message` is the event counter and, for a reply, byte 2 the answered command's",
+            "/// Byte 1 of `message` is the message counter and, for a reply, byte 2 the answered command's",
             "/// `seq`: both belong to the scenario's own numbering, so a player rewrites them to match the",
             "/// driver under test and recomputes the CRC.",
             "struct ScenarioEvent {",
@@ -496,10 +496,10 @@ def vectors_header(vectors_path: Path) -> str:
     data = yaml.safe_load(vectors_path.read_text())
     out = [_BANNER.format(source=vectors_path.name, command="gen-cpp-vectors").rstrip("\n"),
            "#pragma once", "", "#include <cstddef>", "#include <cstdint>", ""] + _open_namespace(DEFAULT_NAMESPACE)
-    out += ["/// Which way a vector's message travels; invalid frames apply to `EITHER`.",
+    out += ["/// Which way a vector's message travels; invalid link frames apply to `EITHER`.",
             "enum class VectorDirection : uint8_t { HOST_TO_COPROC, COPROC_TO_HOST, EITHER };", "",
             "/// One entry of vectors.yaml. `decoded` is the message between COBS decoding and the delimiter",
-            "/// (msg_type, seq, body, crc); `wire` is the encoded frame including its 0x00 delimiter.",
+            "/// (msg_type, seq, body, crc); `wire` is the link frame, the encoded message including its 0x00 delimiter.",
             "/// An invalid vector has only `wire` and `reject_reason`.",
             "struct Vector {",
             "  const char *name;",

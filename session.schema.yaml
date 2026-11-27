@@ -18,7 +18,7 @@ properties:
   header:
     description: Taken from the first `ready` in the trace; null or empty when there is none.
     type: object
-    required: [host_version, firmware_version, board, chip_id, proto, reset_cause, radios]
+    required: [host_version, firmware_version, board, mcu, proto, reset_cause, radios]
     additionalProperties: false
     properties:
       host_version:
@@ -28,8 +28,8 @@ properties:
         type: [string, 'null']
       board:
         type: [string, 'null']
-      chip_id:
-        description: The .ksy `chip_id` name, or the number for an unregistered id.
+      mcu:
+        description: The .ksy `chip` name of the MCU, or the number for an unregistered id.
         type: [string, integer, 'null']
       proto:
         description: The protocol version the co-processor reported, "major.minor".
@@ -105,7 +105,7 @@ properties:
           pattern: ^([0-9a-f]{2}){4,255}$
         msg_type:
           description: The .ksy `msg_type` name, or the number of a type the spec does not define, or of
-            a host command whose body does not decode (the co-processor answers it `bad_length`).
+            a host command whose body does not decode (the co-processor answers it `malformed`).
           type: [string, integer]
         seq:
           type: integer

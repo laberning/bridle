@@ -29,7 +29,7 @@ class PlaceholdersBlockARelease(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bridle, "rssi_reply_bound_us", return_value=None):
             code, err = self._run(Path(tmp) / "dist")
             self.assertEqual(code, 2)
-            self.assertIn("-rssi-reply-us is 'pending'", err)
+            self.assertIn("-get-rssi-reply-us is 'pending'", err)
             self.assertFalse((Path(tmp) / "dist").exists())
 
     def test_stated_bounds_leave_nothing_open(self):

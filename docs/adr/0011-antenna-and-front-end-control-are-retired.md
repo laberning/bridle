@@ -24,7 +24,7 @@ params, because it has no capability to test for.
   retired in 0.8. They leave the enums and are listed in the `.ksy`'s `meta` under `-retired` (`param_id` and `radio_cap`),
   where `tools/check_spec.py` keeps them out of every enum. The two bits stay in `radio_caps` as `retired_4` and
   `retired_5`, so no later capability takes their numbers.
-- A `set_params` that carries a retired id is answered `error(unsupported)` naming it, like any unknown param; C11 checks
+- A `set_params` that carries a retired id is answered `error(unsupported)` naming it, like any unknown param; C5 checks
   it. A co-processor sends a retired capability bit as 0, and a host ignores it.
 - The tables of README §3.2 and §4 show each retired code as a row, as §3.1 does for a retired message type.
 - The vendor range `0x80–0xFF` stays free for a board that needs a host switch, and a switch of that kind is a vendor

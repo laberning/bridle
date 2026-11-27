@@ -126,18 +126,18 @@ class ConformanceListShape(unittest.TestCase):
         from bridle import bridle
         needs = conformance_list.requirements(bridle.conformance_checks())
         self.assertEqual(needs["C1"], [])
-        self.assertEqual(needs["C2"], ["802.15.4 radio"])
+        self.assertEqual(needs["Q1"], ["802.15.4 radio"])
         self.assertEqual(needs["F8"], ["gfsk_raw radio", "cca"])
-        self.assertEqual(needs["C14"], ["usb_cdc"])
-        self.assertEqual(needs["C18"], ["concurrent_radios", "one radio"])
+        self.assertEqual(needs["C7"], ["usb_cdc"])
+        self.assertEqual(needs["C10"], ["concurrent_radios", "one radio"])
 
     def test_a_capability_counts_only_as_a_whole_word(self):
-        rows = "| C1 | hardware | |\n| F10 | hardware | |\n| C15 | not applicable | the radio refuses occasional checks |\n"
-        errors = conformance_list.list_errors(_list(rows), IDS + ["C15"])
+        rows = "| C1 | hardware | |\n| F10 | hardware | |\n| Q8 | not applicable | the radio refuses occasional checks |\n"
+        errors = conformance_list.list_errors(_list(rows), IDS + ["Q8"])
         self.assertEqual(len(errors), 1)
-        self.assertIn("C15 is 'not applicable' with a reason that names none", errors[0])
+        self.assertIn("Q8 is 'not applicable' with a reason that names none", errors[0])
         rows = rows.replace("refuses occasional checks", "has no cap cca")
-        self.assertEqual(conformance_list.list_errors(_list(rows), IDS + ["C15"]), [])
+        self.assertEqual(conformance_list.list_errors(_list(rows), IDS + ["Q8"]), [])
 
     def test_a_capability_is_named_with_backticks_and_any_spacing(self):
         for reason in ("the port has no `gfsk_raw` radio", "no GFSK_RAW  radio", "no gfsk_raw\tradio"):

@@ -23,15 +23,15 @@ modulation: `gfsk_raw` has no framing and no CRC, so a wake-up is a long per-pac
 ## Decision
 
 - **A profile defines what every radio of it does.** The `.ksy` states, per profile, the events it
-  sends, the CRC state its frames carry, the longest `then_rx` turnaround, the standard preamble and
+  sends, the FCS state its frames carry, the longest `then_rx` turnaround, the standard preamble and
   the start latencies (`rx_on` to listening, `tx` to main frame, with and without `cca`). The
   conformance checks test these once.
-- **Radio capabilities exist only for what varies between radios**: `strobe`, `scheduled_tx`,
+- **Radio capabilities exist only for what varies between radios**: `strobe`, `at_time`,
   `rx_scan`, `cca`. The radio descriptor adds `chip`,
   `max_preamble_bytes` and `strobe_jitter_us`, so a host checks "a preamble of up to 4096 bytes" at the
   handshake instead of at the first wake-up.
 - **`gfsk_raw` is raw.** It sends a preamble, a sync word and the bytes it is given, and receives
-  exactly `rx_len` bytes behind the sync word, whatever they mean. The preamble length is per packet
+  exactly `rx_capture_bytes` bytes behind the sync word, whatever they mean. The preamble length is per packet
   (`tx.preamble_bytes`; `0` is the profile's standard). Framing, whitening and checksums are the host's,
   which is what lets one radio carry a protocol such as 868 MHz io-homecontrol, whose frames the host
   encodes itself.

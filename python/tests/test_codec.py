@@ -23,17 +23,17 @@ class DecodeEveryVector(unittest.TestCase):
 
 
 class MaxPayloadBound(unittest.TestCase):
-    """The radio descriptor's documented `max_payload` limit is exactly what fits: the largest `tx`
+    """The radio descriptor's documented `max_payload_bytes` limit is exactly what fits: the largest `tx`
     (at_time, cca, a 32-byte strobe template) with that payload is one message, one byte more is not."""
 
     def test_documented_bound_is_exact(self):
         ksy = bridle.KSY_PATH.read_text()
-        bound = int(re.search(r"id: max_payload\n\s+type: u1\n\s+doc: [^\n]*at most (\d+)", ksy).group(1))
+        bound = int(re.search(r"id: max_payload_bytes\n\s+type: u1\n\s+doc: [^\n]*at most (\d+)", ksy).group(1))
         strobe = {"count": 1, "period_ns": 1, "main_gap_ns": 1, "counter_offset": 1, "counter_width": 2,
-                  "counter_unit_ns": 1, "counter_adjust": 0, "template": "00" * 32}
+                  "counter_unit_ns": 1, "counter_adjust": 0, "frame_template": "00" * 32}
 
         def largest_tx(payload: int) -> bytes:
-            fields = {"radio": 0, "freq_hz": 1, "then_rx": True, "t_main_us": 1, "cca_threshold_dbm": -70,
+            fields = {"radio": 0, "freq_hz": 1, "then_rx": True, "t_main_start_us": 1, "cca_threshold_dbm": -70,
                       "strobe": strobe, "payload": "00" * payload}
             return bridle.frame(bridle.MSG_TYPE["tx"], 1, bridle.encode_body("tx", fields))[0]
 
@@ -86,7 +86,7 @@ class TxTimingLimits(unittest.TestCase):
     STROBE = {"count": 100, "period_ns": 1_000_000, "main_gap_ns": 1_000_000}  # first frame 100 ms before the main
 
     def untimely(self, main_after_arrival_us, strobe=None, timed=True):
-        f = {"t_main_us": 0, **({"strobe": strobe} if strobe else {})} if timed else {}
+        f = {"t_main_start_us": 0, **({"strobe": strobe} if strobe else {})} if timed else {}
         return bridle.untimely_tx(f, main_after_arrival_us, self.RAMP_US)
 
     def test_the_main_frame_starts_between_1_ms_and_1_1_s_after_the_command(self):

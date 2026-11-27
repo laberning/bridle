@@ -87,7 +87,7 @@ def open_peer(args: argparse.Namespace) -> conformance.Peer:
 def describe_ready(ready: conformance.Message) -> str:
     """One line on what a `ready` says: firmware, board, chip, protocol and why the co-processor booted."""
     info = {item["id"]: item["value"] for item in ready.fields["info"] if item["id"] != "radio"}
-    return (f"ready: {info.get('fw_version')} on {info.get('board')}, chip {ready.fields['chip_id']}, "
+    return (f"ready: {info.get('fw_version')} on {info.get('board')}, MCU {ready.fields['mcu']}, "
             f"protocol {ready.fields['proto_major']}.{ready.fields['proto_minor']}, reset cause {info.get('reset_cause')}")
 
 
@@ -149,7 +149,7 @@ def refuse_on_error(command: str, errors: list[conformance.Message]) -> None:
 def set_up(peer: conformance.Peer, radio: dict, sfd: int, freq_hz: int, *, listen: bool,
            event_mask: dict[str, bool]) -> None:
     """Configure the radio as an io-homecontrol host does (spec vector `set_params_io2g4`, but with `sfd`), set the
-    device-wide `event_mask` (the bits named True) and, when `listen`, receive on `freq_hz`."""
+    device-scope `event_mask` (the bits named True) and, when `listen`, receive on `freq_hz`."""
     params = [{**p, "value": sfd} if p["id"] == "sfd" else p for p in conformance._vector("set_params_io2g4")["params"]]
     for scope, scope_params in ((radio["radio"], params),
                                 (bridle.DEVICE_SCOPE, [{"id": "event_mask", "value": event_mask}])):

@@ -31,8 +31,16 @@ release before then is carried to 1.0 and beyond, so a feature that no port has 
   §11. A hook that failed, timed out or gave an unusable report did not observe its part: the check is reported as
   skipped. A part that nothing on the bench could observe was not judged, and the result line
   names it; a part that was not judged has not been passed.
+- **A release that changes no byte and no required behaviour may rest on the runs of the release before it.** Such a
+  release (new names, corrected descriptions) declares itself in the `.ksy` `meta` (`-names-only: true`). Three things
+  then stand in for a new round of hardware runs. `tools/names_guard.py` proves, in `make check`, that the `.ksy`, the
+  vectors, the scenarios, the list of checks and the generated C++ headers equal the earlier release's once the rename
+  table of the migration step is applied. The port passes the simulator conformance on the commit that speaks the new
+  names. And one pass of the checks runs on hardware with that firmware, on one board, to show that the renamed
+  firmware runs on the chip, which the simulator does not execute. The conformance list of such a release repeats the
+  earlier rows under the new names and says which runs they are; the one pass is recorded with it. A release without the declaration needs its own runs.
 - **A release states every figure it refers to.** A figure that is not measured yet is a placeholder (the
-  `-rssi-reply-us` of a profile can be `pending`). `tools/check_spec.py` accepts the placeholder, and `tools/release.py`
+  `-get-rssi-reply-us` of a profile can be `pending`). `tools/check_spec.py` accepts the placeholder, and `tools/release.py`
   refuses to build a release while one is open, so a release cannot go out with an empty figure.
 
 ## Consequences
@@ -41,6 +49,8 @@ release before then is carried to 1.0 and beyond, so a feature that no port has 
 - The first release after a placeholder is added is the one that carries the measured figure.
 - A check that no available setup can run is a gap in the evidence; the runner's external-transmitter hook
   (`--ref-cmd`, README §11) exists so that a check such as F10 can run on a board without a reference radio of its own band.
+- Renaming things before the protocol is published does not cost a full bench round, so a wrong name is not kept
+  because the release that fixes it would be expensive.
 - The rule is a statement of what a release contains; no tool can decide that a port has passed a check, so a release
   review verifies it and writes the release's conformance list.
 - The conformance list is `release/CONFORMANCE.md`. It names the release it belongs to, then has one table per port: the

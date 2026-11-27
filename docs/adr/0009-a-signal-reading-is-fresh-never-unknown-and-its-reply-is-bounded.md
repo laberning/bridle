@@ -44,8 +44,8 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   frame in progress or a transmission (today an `rx_on` that retunes and an `rx_scan` behind a frame, and an `rx_on`,
   `rx_scan` or `idle` during a transmission): until it takes effect the radio is not in the state the host asked for,
   and a later `rx_on`, `rx_scan`, `idle` or `tx` replaces it unless it is refused (a `tx` answered `channel_busy` has
-  begun and replaces it, [ADR 0010](0010-a-refused-command-changes-nothing.md)). `get_rssi` is answered `error(busy)` at once (the definition of
-  `busy` is widened), instead of being held for as long as the frame lasts, which on `gfsk_raw` can be a second or more. The
+  begun and replaces it, [ADR 0010](0010-a-refused-command-changes-nothing.md)). `get_rssi` is answered `error(radio_busy)` at once (the definition of
+  `radio_busy` is widened), instead of being held for as long as the frame lasts, which on `gfsk_raw` can be a second or more. The
   scenarios `get_rssi_behind_a_waiting_retune_is_busy` and `get_rssi_behind_a_waiting_scan_is_busy` and their `gfsk_` counterparts
   check it.
 - **No value stands for "unknown".** `rssi_dbm` is a measurement. A radio that cannot take a reading answers
@@ -54,23 +54,23 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   last byte at the co-processor to the first byte of the reply being queued. The transit over the link and the host's
   processing are outside it. It is measured on the co-processor's own clock, on every port of the profile, and covers the
   wait for a receiver that is starting. The bound has no exception.
-- **A conformance check holds a port to it** (C20 for 802.15.4, F10 for `gfsk_raw`; the external transmitter of README §11,
+- **A conformance check holds a port to it** (Q10 for 802.15.4, F10 for `gfsk_raw`; the external transmitter of README §11,
   `--ref-cmd`, supplies the carrier where the reference radio cannot send one): with the reference radio sending a
   carrier on the frequency from the moment the command arrives, a reading right after a retune, right after a send and on a
   channel listened on for a long time must all see it, and each reply must come within the bound. A further case holds
   a forced `rx_on` to it: with the radio in a reception on the carrier (a frame, or on `gfsk_raw` a preamble that waits
   for its sync word), a forced retune is reported as `rx_abort(forced_retune)` and the `get_rssi` behind it is
-  answered within the bound, not `busy`. The runner tells from the radio's events whether a reception was in progress
+  answered within the bound, not `radio_busy`. The runner tells from the radio's events whether a reception was in progress
   when the retune came; a port that cut one without that abort fails at once, and only an attempt that found none is
   taken again, up to 5 times. On the reference radio's carrier, a strobe of 32-byte frames, a frame is 40 bytes on the
   air (5 of SHR, 1 of PHR, 32 of PSDU, 2 of FCS) at 32 µs each, 1280 µs, in a period of 1340 µs (60 µs of ramp). A
   reception is in progress from the end of the SFD, 160 µs into the frame, to its last bit: 1120 µs of each period. A
   command at a random instant finds none in 220 / 1340 = 16.4 % of attempts. The instant is random by construction: the
-  runner waits a seeded random delay of up to one strobe period (the seed that C13 uses for its random phase) between the
+  runner waits a seeded random delay of up to one strobe period (the seed that Q7 uses for its random phase) between the
   radio's report of the carrier and the forced `rx_on`, so the attempts are independent of each other and of the
   carrier's phase, and a correct port fails 5 such attempts in a row in 0.164^5 = 1.2e-4 of runs (3 attempts would be
   4.4e-3). The result line lists these attempts, so a series of runs shows the observed share next to the derived one.
-  Where the forced part cannot be judged (an external carrier that gives an 802.15.4 radio no `frame_start`), the check
+  Where the forced part cannot be judged (an external carrier that gives an 802.15.4 radio no `rx_start`), the check
   is skipped with the reason and says which other parts were observed and held: a part not judged is not passed (ADR
   0012). Five attempts without a reception in progress fail the check. A figure that is not
   stated is a placeholder (`pending`) that the checker accepts and the release build refuses (ADR 0012).
@@ -82,7 +82,7 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   and so bounds it from above; the host's clock and the link are in none of it. It ran on two nRF52840 boards
   (802.15.4) and on one nRF52840 board with an SX1262 (`gfsk_raw` at 868 MHz), 500 readings per case, board and profile
   in four cases: right after a retune (the command in the same write as the `rx_on`), right after a transmission (a
-  `get_rssi` timed to land just after its end, and asked again at once after a `busy`), on a channel listened on for 500
+  `get_rssi` timed to land just after its end, and asked again at once after a `radio_busy`), on a channel listened on for 500
   ms, and during an `rx_scan` with the shortest dwell. Correctness runs of 200 readings per case with the reference
   radio's carrier (settled, retune, send, retune-delay pairs) on the two 802.15.4 boards, with the same build, reached
   508 µs (board A, send) and 480 µs (board B); these are the larger 802.15.4 figures. Median / 99th percentile / maximum
@@ -103,7 +103,7 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   be judged.
 - A port that answered from a cache or with a level that meant "no reading" has to change, which is allowed in a 0.y
   version; a port that already waited for its receiver passes unchanged.
-- The bound is a figure per profile in the specification and in the generated headers (`RSSI_REPLY_US`, present when it is
+- The bound is a figure per profile in the specification and in the generated headers (`GET_RSSI_REPLY_US`, present when it is
   stated), so a host's reply timeout is the bound plus its own transit, not a per-firmware constant.
 - A host reading during an `rx_scan` gets the level of the frequency the scan is on at that moment, and `rssi` does not name
   it, so the host cannot attribute the reading to a channel and does not use it as the level of one; a host that needs a
@@ -113,10 +113,10 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   and its 802.15.4 counterpart check it, with two frequencies so that a hop falls due during a reading that outlasts the
   dwell. A hop to the frequency the radio is already on does not restart the receiver (README §3.1), which the
   scenarios `scan_on_one_frequency_keeps_a_frame_in_progress` and `gfsk_scan_on_one_frequency_keeps_a_frame_in_progress`
-  check. C20 and F10 check that a reading during a scan over one frequency is still fresh.
-- The reading rule of C20 and F10: the first of five readings, 40 ms apart, and at least four of the five are at or above
+  check. Q10 and F10 check that a reading during a scan over one frequency is still fresh.
+- The reading rule of Q10 and F10: the first of five readings, 40 ms apart, and at least four of the five are at or above
   the window's lower edge; the upper edge is judged on the median of the five; the quiet-channel check is judged on the
-  median of five quiet readings. The rule is stated once, in the criterion of C20 (F10 says "as C20"), and in
+  median of five quiet readings. The rule is stated once, in the criterion of Q10 (F10 says "as Q10"), and in
   `RSSI_LATER_READINGS_BELOW_ALLOWED` and `lower_edge_fault()` of the runner. The first reading is taken right after the
   event under test, so a stale or cached level shows there; a port whose later readings go stale has four below the
   edge and fails.
@@ -134,7 +134,7 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
 - **The tolerance is a property of the reference carrier.** The share of 4 % is that of a strobe with a 60 µs gap every
   1340 µs, not of any carrier. A conformance run whose carrier comes from elsewhere, for example an external
   transmitter behind `--ref-cmd`, shows the tolerance is justified only by measuring it: take 400 readings of a port
-  known to be correct, each 40 ms apart and the first of each series right after a retune as in the first case of C20,
+  known to be correct, each 40 ms apart and the first of each series right after a retune as in the first case of Q10,
   against that carrier, and count those below the lower edge. The tolerance holds for that carrier if the count is at
   most 24. The limit is the 99th percentile of the binomial distribution of 400 readings at the reference carrier's
   gap share, q = 15/400, which was measured as the 8 of 200 and 7 of 200 readings below the lower edge right after a
@@ -147,14 +147,14 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   correct port fail a case about 5 times in 10 000 (0.079^3) and a check of four cases about 2 times in 1 000, still a
   tenth of what "every reading" costs with the reference carrier. With a larger count the carrier needs fewer or
   shorter gaps before the run is a conformance result; the rule is not loosened for it.
-- **Retries are reported.** A case of C20 and F10 whose readings break the lower-edge rule is taken again, up to the air
+- **Retries are reported.** A case of Q10 and F10 whose readings break the lower-edge rule is taken again, up to the air
   driver's attempts (3 for the reference radio and for `--ref-cmd`), and the result line says for each case how many
   attempts it took and why each earlier one failed (`case <name>: <n> attempts (attempt 1: <why>; ...)`), so a run that
-  needed retries is visible, and a carrier that needs many of them is noticed. A retry is not a failure. C15 and F8
+  needed retries is visible, and a carrier that needs many of them is noticed. A retry is not a failure. Q8 and F8
   retry the same way, with one report from the same code, when the port transmits into the carrier instead of
   refusing with `error(channel_busy)`, because the carrier's gaps may let a clear-channel check find the channel
   clear.
-- **The runner does not say where in the carrier a port transmitted.** The clause of an earlier attempt of C15 and F8
+- **The runner does not say where in the carrier a port transmitted.** The clause of an earlier attempt of Q8 and F8
   says that the port transmitted, and that the runner cannot tell whether its clear-channel check fell in a gap
   between the carrier's frames or on a frame. What decides is the instant the port sampled the channel, and the port
   does not report it: it lies before the start of the transmission by the port's own measurement window and
@@ -164,4 +164,4 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   only by a calibration frame at the start of the check and part from then on at a rate no part of this specification
   bounds. With a simulator the clocks are one clock and the carrier has no gaps, so the clause says that the port
   transmitted into the carrier.
-- A host that meets `busy` behind a waiting command asks again once the frame or transmission is over.
+- A host that meets `radio_busy` behind a waiting command asks again once the frame or transmission is over.

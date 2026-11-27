@@ -25,6 +25,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
+import struct
 from importlib import metadata
 from pathlib import Path
 from typing import Callable
@@ -118,6 +119,16 @@ def reencode(msg: dict) -> None:
     msg["hex"] = bridle.frame(bridle.MSG_TYPE[msg["msg_type"]], msg["seq"], body)[0].hex()
 
 
+def set_ready_minor(msg: dict, minor: int) -> None:
+    """Make a recorded `ready` report `proto_minor` `minor`: the field and the one byte of `hex` that carries it
+    (§10.3 fixes its place), with the CRC. It works on the bytes, so a step needs no codec of the older layout."""
+    decoded = bytes.fromhex(msg["hex"])
+    body = bytearray(decoded[2:-2])
+    body[2] = minor  # cmd_seq, proto_major, proto_minor
+    msg["hex"] = bridle.frame(decoded[0], decoded[1], bytes(body))[0].hex()
+    msg["fields"]["proto_minor"] = minor
+
+
 def retarget_header(recording: dict, frm: str, to: str) -> None:
     """Move the header's reported `proto` from `frm` to `to` when it names `frm`."""
     if recording["header"].get("proto") == frm:
@@ -137,8 +148,7 @@ def _step_0_5_to_0_6(recording: dict) -> None:
         if (f["proto_major"], f["proto_minor"]) != (0, 5):
             raise MigrationRefused(f"message {index}: a ready reports protocol {f['proto_major']}.{f['proto_minor']}, "
                                    "not 0.5; the recording is not a 0.5 conversation")
-        f["proto_minor"] = 6
-        reencode(msg)
+        set_ready_minor(msg, 6)
     retarget_header(recording, "0.5", "0.6")
 
 
@@ -153,8 +163,7 @@ def _step_0_6_to_0_7(recording: dict) -> None:
         if (f["proto_major"], f["proto_minor"]) != (0, 6):
             raise MigrationRefused(f"message {index}: a ready reports protocol {f['proto_major']}.{f['proto_minor']}, "
                                    "not 0.6; the recording is not a 0.6 conversation")
-        f["proto_minor"] = 7
-        reencode(msg)
+        set_ready_minor(msg, 7)
     retarget_header(recording, "0.6", "0.7")
 
 
@@ -195,9 +204,201 @@ def _step_0_7_to_0_8(recording: dict) -> None:
         if (f["proto_major"], f["proto_minor"]) != (0, 7):
             raise MigrationRefused(f"message {index}: a ready reports protocol {f['proto_major']}.{f['proto_minor']}, "
                                    "not 0.7; the recording is not a 0.7 conversation")
-        f["proto_minor"] = 8
-        reencode(msg)
+        set_ready_minor(msg, 8)
     retarget_header(recording, "0.7", "0.8")
+
+
+# 0.9 renamed messages, fields, codes, profile keys, examples and checks by the rules of ADR 0015 and changed no
+# byte (ADR 0012). The whole
+# mapping is this table: the step below applies it to a recording, tools/names_guard.py applies it to the 0.8 release
+# to prove that nothing but names differs, and the release notes print it.
+RENAMES_0_9: dict[str, dict] = {
+    # .ksy type (a message body or a structure inside one) -> its new name
+    "types": {"rx": "rx_frame", "frame_start": "rx_start"},
+    # .ksy type (by its 0.8 name) -> {field: new name}
+    "fields": {
+        "rx": {"t_us": "t_sync_us", "crc": "fcs"},
+        "ready": {"chip_id": "mcu"},
+        "tx": {"t_main_us": "t_main_start_us"},
+        "strobe": {"len_template": "len_frame_template", "template": "frame_template"},
+        "radio_descriptor": {"max_payload": "max_payload_bytes"},
+        "radio_caps": {"scheduled_tx": "at_time"},
+        "event_mask": {"frame_start": "rx_start", "crc_error_rx": "rx_fcs_bad"},
+        "stats": {"rx_crc_err": "rx_fcs_bad"},
+    },
+    # enum -> its new name
+    "enums": {"frame_stage": "rx_stage", "crc_state": "fcs_state", "chip_id": "chip"},
+    # enum (by its 0.8 name) -> {value: new name}
+    "values": {
+        "msg_type": {"rx": "rx_frame", "frame_start": "rx_start"},
+        "param_id": {"rx_len": "rx_capture_bytes"},
+        "info_id": {"rx_queue_depth": "event_queue_depth"},
+        "rx_abort_reason": {"aborted_for_tx": "tx_started"},
+        "error_code": {"busy": "radio_busy", "param_range": "out_of_range", "bad_length": "malformed"},
+    },
+    # keys of a `phy_profile` value in the .ksy
+    "profile_keys": {"-crc": "-fcs", "-turnaround-us": "-then-rx-turnaround-us", "-rx-start-us": "-rx-on-latency-us",
+                     "-tx-start-us": "-tx-latency-us", "-rssi-reply-us": "-get-rssi-reply-us"},
+    # the constants of a profile in the generated C++ header
+    "constants": {"TURNAROUND_US": "THEN_RX_TURNAROUND_US", "RX_START_US": "RX_ON_LATENCY_US",
+                  "TX_START_US": "TX_LATENCY_US", "TX_START_CCA_US": "TX_CCA_LATENCY_US",
+                  "RSSI_REPLY_US": "GET_RSSI_REPLY_US"},
+    "vectors": {
+        "tx_io_wake_strobe": "tx_io2g4_wake_strobe", "tx_io_short_wake_strobe": "tx_io2g4_short_wake_strobe",
+        "rx_scan_io_idle": "rx_scan_io2g4_idle", "frame_start_sync": "rx_start_sync",
+        "frame_start_preamble_868": "rx_start_preamble_io868", "rx_crc_ok": "rx_frame_fcs_ok",
+        "rx_crc_bad": "rx_frame_fcs_bad", "rx_io868_raw": "rx_frame_io868_raw",
+        "rx_abort_for_tx": "rx_abort_tx_started", "rx_abort_no_sync_868": "rx_abort_no_sync_io868",
+        "error_bad_length": "error_malformed", "error_param_range_field": "error_out_of_range_field",
+    },
+    "scenarios": {
+        "newer_rx_on_replaces_a_pending_retune": "newer_rx_on_replaces_a_waiting_retune",
+        "rx_on_to_the_current_frequency_cancels_a_pending_retune":
+            "rx_on_to_the_current_frequency_cancels_a_waiting_retune",
+    },
+    # conformance checks: C keeps the common checks, the 802.15.4 checks take Q; F (gfsk_raw) is unchanged
+    "checks": {
+        "C1": "C1", "C8": "C2", "C9": "C3", "C10": "C4", "C11": "C5", "C12": "C6", "C14": "C7", "C16": "C8",
+        "C17": "C9", "C18": "C10",
+        "C2": "Q1", "C3": "Q2", "C4": "Q3", "C5": "Q4", "C6": "Q5", "C7": "Q6", "C13": "Q7", "C15": "Q8",
+        "C19": "Q9", "C20": "Q10",
+    },
+    "release_files": {"bridle_enums.h": "bridle_protocol.h"},
+}
+
+# Where a decoded message nests a structure of another .ksy type: (message, path) -> type. A path names the keys from
+# the message's fields down; `[]` stands for every item of a list.
+_NESTED_0_8 = {
+    ("tx", ("strobe",)): "strobe",
+}
+_ENUM_FIELDS_0_8 = {("error", "code"): "error_code", ("rx_abort", "reason"): "rx_abort_reason"}
+
+
+def _renamed_keys(old_type: str, data: dict) -> dict:
+    """`data` with the keys that `old_type` renames in 0.9, order kept."""
+    names = RENAMES_0_9["fields"].get(old_type, {})
+    return {names.get(key, key): value for key, value in data.items()}
+
+
+def _rename_param(param: dict) -> dict:
+    """One decoded param TLV of `set_params` or `params_ack` with its 0.9 names."""
+    out = dict(param)
+    if out["id"] == "event_mask" and isinstance(out.get("value"), dict):
+        out["value"] = _renamed_keys("event_mask", out["value"])
+    if isinstance(out["id"], str):
+        out["id"] = RENAMES_0_9["values"]["param_id"].get(out["id"], out["id"])
+    return out
+
+
+def rename_radio_0_9(radio: dict) -> dict:
+    """A decoded radio descriptor (in a `ready` or in a recording's header) with its 0.9 names."""
+    out = _renamed_keys("radio_descriptor", radio)
+    if isinstance(out.get("caps"), dict):
+        out["caps"] = _renamed_keys("radio_caps", out["caps"])
+    return out
+
+
+def rename_message_0_9(msg_type: str, fields: dict) -> tuple[str, dict]:
+    """A decoded 0.8 message as 0.9 names it: (message type, fields). No value changes, only names."""
+    out = _renamed_keys(msg_type, fields)
+    for (message, path), nested in _NESTED_0_8.items():
+        if message == msg_type and isinstance(out.get(path[0]), dict):
+            out[path[0]] = _renamed_keys(nested, out[path[0]])
+    for (message, field), enum in _ENUM_FIELDS_0_8.items():
+        if message == msg_type and isinstance(out.get(field), str):
+            out[field] = RENAMES_0_9["values"][enum].get(out[field], out[field])
+    if msg_type in ("set_params", "params_ack"):
+        key = "params" if msg_type == "set_params" else "applied"
+        if key in out:
+            out[key] = [_rename_param(param) for param in out[key]]
+    if msg_type == "ready" and "info" in out:
+        info = []
+        for item in out["info"]:
+            item = dict(item)
+            if item["id"] == "radio" and isinstance(item.get("value"), dict):
+                item["value"] = rename_radio_0_9(item["value"])
+            if isinstance(item["id"], str):
+                item["id"] = RENAMES_0_9["values"]["info_id"].get(item["id"], item["id"])
+            info.append(item)
+        out["info"] = info
+    return RENAMES_0_9["values"]["msg_type"].get(msg_type, msg_type), out
+
+
+def renamed_0_9(recording: dict) -> dict:
+    """A copy of a recording made before 0.9 with every name as 0.9 spells it: the header and each decoded message.
+    Its `protocol`, its `hex` and its values stay."""
+    out = copy.deepcopy(recording)
+    header = {("mcu" if key == "chip_id" else key): value for key, value in out["header"].items()}
+    if "radios" in header:
+        header["radios"] = [rename_radio_0_9(radio) for radio in header["radios"]]
+    out["header"] = header
+    for msg in out["messages"]:
+        if isinstance(msg.get("msg_type"), str) and "fields" in msg:  # an undecoded message stays as its bytes
+            msg["msg_type"], msg["fields"] = rename_message_0_9(msg["msg_type"], msg["fields"])
+    return out
+
+
+def in_current_names(recording: dict) -> dict:
+    """The recording as the current codec and schema name things: one of a protocol before 0.9 is renamed
+    (`renamed_0_9`), any other comes back as it is. For checking an older recording against the current tools without
+    migrating it."""
+    version = tuple(map(int, str(recording["protocol"]).split(".")))
+    return renamed_0_9(recording) if version < (0, 9) else recording
+
+
+@step("0.8", "0.9")
+def _step_0_8_to_0_9(recording: dict) -> None:
+    """0.8 -> 0.9: names only. Every message, field and code takes its 0.9 name (`RENAMES_0_9`) and `ready` reports
+    `proto_minor` 9. No other byte changes: each renamed message is encoded again and must give the recorded `hex`,
+    and those bytes must decode to exactly the renamed fields, so a recording this step cannot name exactly (a field
+    missing, one 0.8 did not have, a value it did not define) is refused, naming the message."""
+    renamed = renamed_0_9(recording)
+    recording["header"], recording["messages"] = renamed["header"], renamed["messages"]
+    for index, msg in enumerate(recording["messages"]):
+        # A message kept by its type number (a command whose body does not decode, or a type the spec does not
+        # define, README.md §12.1) has no name to change and keeps its bytes.
+        if not isinstance(msg.get("msg_type"), str) or "fields" not in msg:
+            continue
+        refusal = (f"message {index}: the {msg['msg_type']} does not encode to its recorded bytes under the 0.9 "
+                   "names; 0.9 changes no byte, so the recording is not one this step can rename")
+        try:
+            recorded = msg["hex"]
+            reencode(msg)
+            _, _, decoded = bridle.decode_message(bytes.fromhex(msg["hex"]))
+        except (KeyError, ValueError, TypeError, struct.error) as exc:
+            raise MigrationRefused(f"{refusal} ({exc!r})") from exc
+        if msg["hex"] != recorded or decoded != msg["fields"]:
+            raise MigrationRefused(refusal)
+        if msg["msg_type"] != "ready":
+            continue
+        f = msg["fields"]
+        if (f["proto_major"], f["proto_minor"]) != (0, 8):
+            raise MigrationRefused(f"message {index}: a ready reports protocol {f['proto_major']}."
+                                   f"{f['proto_minor']}, not 0.8; the recording is not a 0.8 conversation")
+        set_ready_minor(msg, 9)
+    retarget_header(recording, "0.8", "0.9")
+
+
+def renames_markdown(table: dict[str, dict]) -> str:
+    """A rename table (`RENAMES_0_9`) as the Markdown tables of the release notes: one row per name, old and new."""
+    def rows(title: str, pairs: list[tuple[str, str]]) -> list[str]:
+        return [f"**{title}**", "", "| Before | Now |", "|---|---|", *(f"| `{old}` | `{new}` |" for old, new in pairs), ""]
+
+    types = table["types"]
+    out = rows("Messages", sorted(table["values"].get("msg_type", {}).items()))
+    out += rows("Fields", [(f"{owner}.{old}", f"{types.get(owner, owner)}.{new}")
+                           for owner, names in table["fields"].items() for old, new in names.items()])
+    out += rows("Enums", sorted(table["enums"].items()))
+    out += rows("Codes and ids", [(f"{enum}: {old}", f"{table['enums'].get(enum, enum)}: {new}")
+                                  for enum, names in table["values"].items() if enum != "msg_type"
+                                  for old, new in names.items()])
+    out += rows("Profile keys in the `.ksy`", list(table["profile_keys"].items()))
+    out += rows("Profile constants in the generated header", list(table["constants"].items()))
+    out += rows("Release files", list(table["release_files"].items()))
+    out += rows("Vectors", list(table["vectors"].items()))
+    out += rows("Scenarios", list(table["scenarios"].items()))
+    out += rows("Conformance checks", [(old, new) for old, new in table["checks"].items() if old != new])
+    return "\n".join(out)
 
 
 def load_text(path: Path) -> tuple[dict, bytes]:

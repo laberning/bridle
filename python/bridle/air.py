@@ -126,7 +126,7 @@ class AirDriver:
     `t_us` onto it, since the two clocks are not synchronized (README.md §5)."""
 
     lockstep = False  # True when time moves only through sleep_us (a simulator)
-    # How far ahead of now_us() a frame, or a co-processor command with `t_main_us`, has to be placed
+    # How far ahead of now_us() a frame, or a co-processor command with `t_main_start_us`, has to be placed
     # for the driver to meet it: a real reference radio is a second co-processor behind a link whose
     # latency is milliseconds. A check that places something in the future adds it to its lead.
     min_lead_us = 0
@@ -226,7 +226,7 @@ class AirDriver:
 
     def to_device_us(self, air_us: float) -> int:
         """An instant of this driver's clock as the co-processor's 32-bit `t_us`: what goes into a
-        command's `t_main_us` to have it happen at `air_us`."""
+        command's `t_main_start_us` to have it happen at `air_us`."""
         raise NotImplementedError
 
     def pulse_reset(self) -> None:

@@ -34,7 +34,7 @@ properties:
           minItems: 1
           items:
             type: string
-            pattern: ^[CF][0-9]+$
+            pattern: ^[CQF][0-9]+$
         profile:
           enum: [any, ieee802154_oqpsk_250k, gfsk_raw]
         requires_profiles:

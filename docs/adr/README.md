@@ -18,3 +18,4 @@ latest release.
 - [0012: Nothing is released that no port has passed a check for](0012-nothing-is-released-that-no-port-has-passed-a-check-for.md)
 - [0013: A check a port has no capability for is not applicable](0013-a-check-a-port-has-no-capability-for-is-not-applicable.md)
 - [0014: The conformance list counts the runs of a check](0014-the-conformance-list-counts-the-runs-of-a-check.md)
+- [0015: Names follow a few rules](0015-names-follow-a-few-rules.md)
