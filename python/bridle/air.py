@@ -47,6 +47,12 @@ def frame_times(start_us: float, psdu_len: int) -> tuple[float, float, float]:
     return start_us, sync, sync + (PHR_BYTES + psdu_len + FCS_BYTES) * BYTE_US
 
 
+def strobe_gap_us(strobe: dict) -> float:
+    """The gap a `tx.strobe` leaves between the end of one strobe frame and the start of the next, in µs: its period
+    less the airtime of the frame (SPECIFICATION.md §5, `strobe_min_gap_us`)."""
+    return strobe["period_ns"] / 1000 - frame_times(0, len(bytes.fromhex(strobe["frame_template"])))[2]
+
+
 def gfsk_frame_times(start_us: float, preamble_bytes: int, sync_bytes: int, payload_bytes: int,
                      bitrate_bps: int) -> tuple[float, float, float]:
     """(start, sync word end, last bit) of a `gfsk_raw` frame; with no sync word the second value is

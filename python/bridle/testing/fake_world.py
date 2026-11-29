@@ -199,6 +199,9 @@ class FakeCoproc(conformance.Link):
         main_us = self.world_us(f["t_main_start_us"]) if "t_main_start_us" in f else w.now_us + IMMEDIATE_US
         if self._refuse_untimely(seq, f, main_us):
             return
+        if "strobe" in f and air.strobe_gap_us(f["strobe"]) < max(RAMP_US, stub_coproc.RADIO_154["strobe_min_gap_us"]):
+            self.emit("error", {"cmd_seq": seq, "code": "out_of_range", "detail": bridle.field_index("tx", "strobe")})
+            return
         frames = self._frames_of(f, main_us)
         self.freq, self.scan_freqs = f["freq_hz"], []  # a `then_rx` listens on the frequency sent on
         self.listening = False

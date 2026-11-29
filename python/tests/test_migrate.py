@@ -329,15 +329,64 @@ class Step08To09(unittest.TestCase):
         named = migrate.in_current_names(self.recording)
         self.assertEqual((named["protocol"], named["header"]["mcu"]), ("0.8", "nrf52840"))
         self.assertIn("chip_id", self.recording["header"], "the recording itself is not changed")
-        current, _ = migrate.migrate(self.recording, self.raw, "0.9")
+        current, _ = migrate.migrate(self.recording, self.raw)
         self.assertIs(migrate.in_current_names(current), current)
 
 
+class Step09To010(unittest.TestCase):
+    """0.10 adds `strobe_min_gap_us` to the radio descriptor: a 0.9 co-processor stated none, which is 0."""
+
+    def setUp(self):
+        self.recording, self.raw = _load("expected_0_9.yaml")
+
+    def test_the_output_is_byte_exact(self):
+        with _fixed_tool():
+            migrated, steps = migrate.migrate(self.recording, self.raw, "0.10")
+        self.assertEqual(steps, ["0.9->0.10"])
+        self.assertEqual(_dump(migrated), (FIXTURES / "expected_0_10.yaml").read_text())
+
+    def test_each_radio_gains_a_gap_of_zero_and_each_ready_the_new_version_and_bytes(self):
+        migrated, _ = migrate.migrate(self.recording, self.raw, "0.10")
+        self.assertEqual((migrated["protocol"], migrated["header"]["proto"]), ("0.10", "0.10"))
+        self.assertTrue(all(r["strobe_min_gap_us"] == 0 for r in migrated["header"]["radios"]))
+        readies = 0
+        for before, after in zip(self.recording["messages"], migrated["messages"]):
+            if before["msg_type"] != "ready":
+                self.assertEqual(before, after)
+                continue
+            readies += 1
+            self.assertEqual(after["fields"]["proto_minor"], 10)
+            radios = [i["value"] for i in after["fields"]["info"] if i["id"] == "radio"]
+            self.assertTrue(radios and all(r["strobe_min_gap_us"] == 0 for r in radios))
+            self.assertEqual(len(bytes.fromhex(after["hex"])), len(bytes.fromhex(before["hex"])) + 2 * len(radios))
+        self.assertGreater(readies, 0)
+        self.assertEqual(session.hex_problems(migrated), [])
+        jsonschema.validate(migrated, SCHEMA)
+
+    def test_a_ready_of_another_version_is_refused_naming_the_message(self):
+        migrate.set_ready_minor(self.recording["messages"][0], 8)
+        with self.assertRaisesRegex(migrate.MigrationRefused, r"message 0: a ready reports protocol 0\.8, not 0\.9"):
+            migrate.migrate(self.recording, self.raw, "0.10")
+
+    def test_a_chain_from_0_5_records_every_step_to_the_current_version(self):
+        recording, raw = _load("recording_0_5.yaml")
+        migrated, steps = migrate.migrate(recording, raw)
+        self.assertEqual(steps[-1], "0.9->0.10")
+        self.assertEqual(session.hex_problems(migrated), [])
+
+    def test_an_older_recording_is_read_with_its_descriptors_in_the_current_layout(self):
+        lifted = migrate.in_current_names(self.recording)
+        self.assertEqual(session.hex_problems(self.recording), [])
+        self.assertTrue(all("strobe_min_gap_us" in r for r in lifted["header"]["radios"]))
+        self.assertNotIn("strobe_min_gap_us", self.recording["header"]["radios"][0], "the recording itself is not changed")
+
+
 class ReleaseNotes(unittest.TestCase):
-    def test_the_notes_of_the_release_carry_the_whole_rename_table(self):
-        notes = (bridle.KSY_PATH.parent / "release" / "NOTES.md").read_text()
+    def test_the_rename_table_is_complete_and_the_notes_of_a_renaming_release_carry_it(self):
         table = migrate.renames_markdown(migrate.RENAMES_0_9)
-        self.assertIn(table, notes, "release/NOTES.md lags RENAMES_0_9: write the table of renames_markdown() into it")
+        if bridle.KSY["meta"].get("-names-only"):  # only the notes of a release that renamed carry the table
+            notes = (bridle.KSY_PATH.parent / "release" / "NOTES.md").read_text()
+            self.assertIn(table, notes, "release/NOTES.md lags RENAMES_0_9: write the table of renames_markdown() into it")
         for old, new in (("rx.t_us", "rx_frame.t_sync_us"), ("error_code: busy", "error_code: radio_busy"),
                          ("C20", "Q10"), ("-turnaround-us", "-then-rx-turnaround-us"), ("TX_START_CCA_US", "TX_CCA_LATENCY_US"),
                          ("bridle_enums.h", "bridle_protocol.h"), ("rx_crc_ok", "rx_frame_fcs_ok")):

@@ -41,6 +41,9 @@ The lockstep form has one bug per air-side check:
 - `idle-aborts-frame` (scenario `idle_drops_a_frame_in_progress`): `idle` during a frame reports `rx_abort`
 - `idle-delivers-frame` (scenario `idle_drops_a_frame_in_progress`): the frame an `idle` interrupted is still delivered at its end
 - `tx-drops-commands` (Q6): an `rx_on`, `idle` or `rx_scan` during a transmission is acked but never applied
+- `strobe-gap-ignored` (C9): a `tx` whose strobe leaves a gap below `strobe_min_gap_us` is accepted
+- `tx-ignores-idle` (Q6): an `idle` during a transmission is acked and not applied, so the radio receives after it as
+  its `then_rx` asks; the other commands behind a transmission are applied
 - `slow-listen` (Q6): `rx_on` starts the 802.15.4 receiver 1.2 ms after the command, not 40 µs
 - `gfsk-slow-listen` (F6): `rx_on` starts the `gfsk_raw` receiver 5 ms after the command, not 0.1
 - `late-rx` (C2): every `rx_frame` is written 2 ms after its frame ended
@@ -991,6 +994,9 @@ class SimStub:
         if msg == "tx" and self.bug != "late-strobe-accepted" and bridle.untimely_tx(
                 f, f.get("t_main_start_us", 0) - self.now, RAMP_US):
             return self.error(link, seq, "out_of_range", bridle.field_index("tx", "t_main_start_us"))
+        if (msg == "tx" and "strobe" in f and self.bug != "strobe-gap-ignored"
+                and air_module.strobe_gap_us(f["strobe"]) < max(RAMP_US, RADIO_154["strobe_min_gap_us"])):
+            return self.error(link, seq, "out_of_range", bridle.field_index("tx", "strobe"))
         if msg in ("rx_on", "idle", "rx_scan") and self.tx_busy:
             return self.during_tx(link, msg, seq, f)
         if msg == "hello":
@@ -1120,7 +1126,7 @@ class SimStub:
             self.tx_acks.append((link, seq))
         else:
             self.reply(link, "ack", {"cmd_seq": seq})
-        if self.bug != "tx-drops-commands":
+        if self.bug != "tx-drops-commands" and not (self.bug == "tx-ignores-idle" and msg == "idle"):
             self.after_tx = (msg, f)
 
     def end_tx(self, then_rx: bool, freq: int) -> None:
@@ -1524,7 +1530,7 @@ if __name__ == "__main__":
             "gfsk-no-timeout", "gfsk-retune-cuts-frame", "gfsk-scan-hops-in-preamble", "gfsk-cca-ignored", "gfsk-sends-twice", "gfsk-sends-nothing",
             "both-radios-active", "ack-after-retune", "gfsk-slow-turnaround", "refused-scan-idles", "no-ack-for-idle",
             "set-params-partial",
-            "retune-keeps-first", "cancel-ignored", "tx-defers-ack", "tx-drops-commands", "slow-listen",
+            "retune-keeps-first", "cancel-ignored", "tx-defers-ack", "tx-drops-commands", "tx-ignores-idle", "strobe-gap-ignored", "slow-listen",
             "gfsk-slow-listen", "idle-aborts-frame", "idle-delivers-frame", "no-release-on-close", "takeover-by-any",
             "takeover-keeps-radios", "no-expiry", "rssi-cached", "rssi-no-reading", "rssi-not-held", "rssi-slow",
             "rssi-held-over-send", "rssi-blind", "rssi-loud", "rssi-foreign-first", "rssi-foreign-later", "rssi-stale-later", "rssi-dip-later", "rssi-dip-two-later", "rssi-dip-first-once", "rssi-loud-quiet", "rssi-foreign-quiet", "rssi-held-behind-retune", "rssi-scan-early", "rssi-scan-silent", "scan-dwell-not-extended", "scan-restarts-same-frequency", "reading-immediate", "reading-213us", "scan-cuts-frame", "rssi-stays-busy",

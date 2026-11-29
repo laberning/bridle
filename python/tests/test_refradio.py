@@ -218,6 +218,13 @@ class Trains(unittest.TestCase):
         with self.assertRaises(conformance.AirLimit):
             driver.send_series(CH20, frames, spacing_us=976.563, at_us=driver.now_us() + 90_000)
 
+    def test_frames_closer_than_the_reference_radio_keeps_are_a_limit(self):
+        # A frame of 3 bytes is 352 µs on the air; at 400 µs the gap is 48 µs, under the 71 µs the radio states.
+        _, driver, _ = _bench()
+        self.assertEqual(driver.strobe_min_gap_us, fake_world.stub_coproc.RADIO_154["strobe_min_gap_us"])
+        with self.assertRaisesRegex(conformance.AirLimit, "strobe_min_gap_us"):
+            driver.send_series(CH20, self._train(8, 400, 400), spacing_us=400, at_us=driver.now_us() + 90_000, main_gap_us=400)
+
     def test_frames_far_enough_apart_are_sent_one_by_one(self):
         world, driver, bench = _bench()
         conformance._boot_154(bench)
@@ -241,6 +248,18 @@ class Carrier(unittest.TestCase):
         frames = world.ref.air_log[before:]
         self.assertGreaterEqual(frames[-1][1] + 1_340 - frames[0][1], 20_000)  # about duration_us of frames
         self.assertTrue(all(len(f[2]) == 32 for f in frames))
+
+
+    def test_the_carrier_leaves_the_gap_the_reference_radio_keeps(self):
+        world, driver, bench = _bench()
+        conformance._boot_154(bench)
+        before = len(world.ref.air_log)
+        driver.carrier(CH20, -50, 20_000)
+        frames = world.ref.air_log[before:]
+        airtime_us = air.frame_times(0, 32)[2]
+        gaps = [b[1] - a[1] - airtime_us for a, b in zip(frames, frames[1:])]
+        self.assertGreater(len(gaps), 2)
+        self.assertGreaterEqual(min(gaps), driver.strobe_min_gap_us)
 
 
 class CarrierPosition(unittest.TestCase):

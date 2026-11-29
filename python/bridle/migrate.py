@@ -339,11 +339,47 @@ def renamed_0_9(recording: dict) -> dict:
 
 
 def in_current_names(recording: dict) -> dict:
-    """The recording as the current codec and schema name things: one of a protocol before 0.9 is renamed
-    (`renamed_0_9`), any other comes back as it is. For checking an older recording against the current tools without
-    migrating it."""
+    """The recording as the current codec and schema read it: one of a protocol before 0.9 is renamed
+    (`renamed_0_9`), one before 0.10 has its radio descriptors laid out as 0.10 does (`lifted_0_10`), any other
+    comes back as it is. For checking an older recording against the current tools without migrating it."""
     version = tuple(map(int, str(recording["protocol"]).split(".")))
-    return renamed_0_9(recording) if version < (0, 9) else recording
+    out = renamed_0_9(recording) if version < (0, 9) else recording
+    return lifted_0_10(out) if version < (0, 10) else out
+
+
+READY_FIXED_BYTES = 9  # cmd_seq, proto_major, proto_minor, mcu (2), caps (4): where a `ready`'s info TLVs begin
+
+
+def with_strobe_min_gap(ready_hex: str) -> str:
+    """A recorded `ready` of 0.9 or earlier as 0.10 lays it out: each radio descriptor gets the two bytes of
+    `strobe_min_gap_us`, 0, and the message its CRC again. It lets a step that works in the names of an older
+    version prove that a message still encodes to its recorded bytes with the current codec."""
+    raw = bytes.fromhex(ready_hex)
+    body, tlvs = raw[2:-2][:READY_FIXED_BYTES], raw[2:-2][READY_FIXED_BYTES:]
+    out, at = bytearray(), 0
+    while at < len(tlvs):
+        info_id, length = tlvs[at], tlvs[at + 1]
+        value = tlvs[at + 2:at + 2 + length]
+        if info_id == bridle.INFO_ID["radio"]:
+            value += bytes(2)
+        out += bytes([info_id, len(value)]) + value
+        at += 2 + length
+    return bridle.frame(raw[0], raw[1], body + bytes(out))[0].hex()
+
+
+def lifted_0_10(recording: dict) -> dict:
+    """A copy of a recording made before 0.10 with each radio descriptor as 0.10 lays it out: `strobe_min_gap_us` 0 in
+    the fields and its two bytes in the `hex` of each `ready`. Its `protocol` and the version a `ready` reports stay."""
+    out = copy.deepcopy(recording)
+    for radio in out["header"].get("radios", []):
+        radio.setdefault("strobe_min_gap_us", 0)
+    for msg in out["messages"]:
+        if msg.get("msg_type") == "ready" and "fields" in msg:
+            msg["hex"] = with_strobe_min_gap(msg["hex"])
+            for info in msg["fields"]["info"]:
+                if info["id"] == "radio":
+                    info["value"].setdefault("strobe_min_gap_us", 0)
+    return out
 
 
 @step("0.8", "0.9")
@@ -361,13 +397,16 @@ def _step_0_8_to_0_9(recording: dict) -> None:
             continue
         refusal = (f"message {index}: the {msg['msg_type']} does not encode to its recorded bytes under the 0.9 "
                    "names; 0.9 changes no byte, so the recording is not one this step can rename")
+        # The codec is the current one, whose radio descriptor is longer than 0.9's: a `ready` is proved on a copy in
+        # the 0.10 layout (`with_strobe_min_gap`) and keeps the bytes it was recorded with.
+        probe = lifted_0_10({"header": {}, "messages": [msg]})["messages"][0]
         try:
-            recorded = msg["hex"]
-            reencode(msg)
-            _, _, decoded = bridle.decode_message(bytes.fromhex(msg["hex"]))
+            recorded = probe["hex"]
+            reencode(probe)
+            _, _, decoded = bridle.decode_message(bytes.fromhex(probe["hex"]))
         except (KeyError, ValueError, TypeError, struct.error) as exc:
             raise MigrationRefused(f"{refusal} ({exc!r})") from exc
-        if msg["hex"] != recorded or decoded != msg["fields"]:
+        if probe["hex"] != recorded or decoded != probe["fields"]:
             raise MigrationRefused(refusal)
         if msg["msg_type"] != "ready":
             continue
@@ -377,6 +416,29 @@ def _step_0_8_to_0_9(recording: dict) -> None:
                                    f"{f['proto_minor']}, not 0.8; the recording is not a 0.8 conversation")
         set_ready_minor(msg, 9)
     retarget_header(recording, "0.8", "0.9")
+
+
+@step("0.9", "0.10")
+def _step_0_9_to_0_10(recording: dict) -> None:
+    """0.9 -> 0.10: `ready` reports `proto_minor` 10, and each radio descriptor (in a `ready` and in the header) gains
+    `strobe_min_gap_us`, which is 0: a 0.9 co-processor stated no gap, so the ramp-up rule of §5 was the only limit a
+    host was told, and 0 says exactly that. Nothing else changes; the descriptor is longer, so each `ready` is encoded
+    again, with its CRC. A recording that holds a `ready` which is not a 0.9 one is refused, naming the message."""
+    for radio in recording["header"].get("radios", []):
+        radio.setdefault("strobe_min_gap_us", 0)
+    for index, msg in enumerate(recording["messages"]):
+        if msg["msg_type"] != "ready":
+            continue
+        f = msg["fields"]
+        if (f["proto_major"], f["proto_minor"]) != (0, 9):
+            raise MigrationRefused(f"message {index}: a ready reports protocol {f['proto_major']}.{f['proto_minor']}, "
+                                   "not 0.9; the recording is not a 0.9 conversation")
+        f["proto_minor"] = 10
+        for info in f["info"]:
+            if info["id"] == "radio":
+                info["value"].setdefault("strobe_min_gap_us", 0)
+        reencode(msg)
+    retarget_header(recording, "0.9", "0.10")
 
 
 def renames_markdown(table: dict[str, dict]) -> str:

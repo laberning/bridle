@@ -294,7 +294,7 @@ def _radio_descriptor(v: dict) -> bytes:
     return (struct.pack("<BH", v["radio"], CHIP[v["chip"]]) + _bits(PROFILE_BITS, v["profiles"], 2)
             + struct.pack("<IIbbBHH", v["band_min_hz"], v["band_max_hz"], v["tx_power_min_dbm"],
                           v["tx_power_max_dbm"], v["max_payload_bytes"], v["max_preamble_bytes"], v["strobe_jitter_us"])
-            + _bits(RADIO_CAPS_BITS, v["caps"], 4))
+            + _bits(RADIO_CAPS_BITS, v["caps"], 4) + struct.pack("<H", v["strobe_min_gap_us"]))
 
 
 def _info_value(iid: str, value) -> bytes:
@@ -434,7 +434,7 @@ def _radio_descriptor_from(raw: bytes) -> dict:
     return {"radio": radio, "chip": _name(CHIP, chip), "profiles": profiles, "band_min_hz": band_min,
             "band_max_hz": band_max, "tx_power_min_dbm": p_min, "tx_power_max_dbm": p_max,
             "max_payload_bytes": max_payload_bytes, "max_preamble_bytes": max_preamble, "strobe_jitter_us": jitter,
-            "caps": _unbits(RADIO_CAPS_BITS, r.raw(4))}
+            "caps": _unbits(RADIO_CAPS_BITS, r.raw(4)), "strobe_min_gap_us": r.take("H")}
 
 
 _INFO_DECODERS = {
@@ -577,13 +577,13 @@ EXAMPLE_PSDU = "01696f" + "0a00fedcba123456000103"
 EXAMPLE_GFSK_PAYLOAD = "a0f02a7ce0c75fc2a0ff00ff1e5f2c0f"
 RADIO_2G4 = {"radio": 0, "chip": "nrf52840", "profiles": {"ieee802154_oqpsk_250k": True},
              "band_min_hz": 2_400_000_000, "band_max_hz": 2_483_500_000, "tx_power_min_dbm": -40,
-             "tx_power_max_dbm": 8, "max_payload_bytes": 125, "max_preamble_bytes": 0, "strobe_jitter_us": 2,
+             "tx_power_max_dbm": 8, "max_payload_bytes": 125, "max_preamble_bytes": 0, "strobe_jitter_us": 2, "strobe_min_gap_us": 71,
              "caps": {"strobe": True, "at_time": True, "rx_scan": True, "cca": True}}
 # The gfsk_raw radio of a board with an SX1262 behind the nRF52840: the EU 868 MHz band, frames that fit one
 # event-queue entry, and no timed transmission (the chip has none), so no `strobe` or `at_time`.
 RADIO_868 = {"radio": 1, "chip": "sx1262", "profiles": {"gfsk_raw": True}, "band_min_hz": 863_000_000,
              "band_max_hz": 870_000_000, "tx_power_min_dbm": -9, "tx_power_max_dbm": 22, "max_payload_bytes": 147,
-             "max_preamble_bytes": 8191, "strobe_jitter_us": 0, "caps": {"rx_scan": True, "cca": True}}
+             "max_preamble_bytes": 8191, "strobe_jitter_us": 0, "strobe_min_gap_us": 0, "caps": {"rx_scan": True, "cca": True}}
 
 POSITIVE = [
     ("hello", "host_to_coproc", "hello", 1, {}),
@@ -696,6 +696,9 @@ POSITIVE = [
     # `detail` of out_of_range for a command is the field's index in the .ksy (SPECIFICATION.md §2.2).
     ("error_out_of_range_field", "coproc_to_host", "error", 23,
      {"cmd_seq": 10, "code": "out_of_range", "detail": field_index("tx", "preamble_bytes")}),
+    # A strobe that leaves a gap below the radio's `strobe_min_gap_us` names the `strobe` field (§5).
+    ("error_out_of_range_strobe_gap", "coproc_to_host", "error", 25,
+     {"cmd_seq": 11, "code": "out_of_range", "detail": field_index("tx", "strobe")}),
     # `detail` of unsupported for a command is the bit of the missing capability (radio cap rx_scan).
     ("error_unsupported_cap", "coproc_to_host", "error", 24,
      {"cmd_seq": 15, "code": "unsupported", "detail": RADIO_CAPS_BITS.index("rx_scan")}),

@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 HERE = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(HERE / "tools"))
 sys.path.insert(0, str(HERE / "python"))
@@ -18,6 +20,18 @@ from bridle import bridle, migrate  # noqa: E402
 
 TABLE = migrate.RENAMES_0_9
 RENAME = migrate.rename_message_0_9
+
+class _AsNamesOnly:
+    """`yaml` for a guard run on a tree that does not claim to be names only (the tree is past 0.9): every `.ksy` it
+    loads says it is protocol 0.9, a renaming of 0.8, so the guard runs its comparisons and reports what differs."""
+
+    @staticmethod
+    def safe_load(text):
+        data = yaml.safe_load(text)
+        if isinstance(data, dict) and "-protocol-version" in data.get("meta", {}):
+            data["meta"].update({"-protocol-version": "0.9", "-migration-from": "0.8", "-names-only": True})
+        return data
+
 
 OLD_KSY = {
     "meta": {"id": "bridle", "-protocol-version": "0.8", "-migration-from": "0.7"},
@@ -137,6 +151,7 @@ class Vectors(unittest.TestCase):
 
     def test_the_version_a_ready_reports_is_the_one_byte_that_may_differ(self):
         ready = next(copy.deepcopy(v[4]) for v in bridle.POSITIVE if v[0] == "ready_nrf52840_boot")
+        ready["proto_minor"] = 9  # the guard compares the release it checks (0.9), whatever version the tree is at
         decoded9, wire9 = bridle.frame(bridle.MSG_TYPE["ready"], 5, bridle.encode_body("ready", ready))
         new = {"name": "ready_x", "direction": "coproc_to_host", "valid": True, "msg_type": "ready", "seq": 5,
                "fields": ready, "decoded_hex": decoded9.hex(), "wire_hex": wire9.hex()}
@@ -267,7 +282,7 @@ class Headers(unittest.TestCase):
         for headers, expected in ((changed, "bridle_scenarios.h differs"), ("boom", "cannot be rendered: boom")):
             out = io.StringIO()
             with self.subTest(expected=expected), mock.patch.object(names_guard, "tag_headers", return_value=headers), \
-                    contextlib.redirect_stdout(out):
+                    mock.patch.object(names_guard, "yaml", _AsNamesOnly), contextlib.redirect_stdout(out):
                 self.assertEqual(names_guard.check(HERE), 1)
             self.assertIn(expected, out.getvalue())
 

@@ -551,7 +551,7 @@ class Lockstep(unittest.TestCase):
         cases = {"sfd-ignored": "Q1", "crc-always-ok": "Q2", "tx-bad-fcs": "Q3", "strobe-drift": "Q4",
                  "slow-turnaround": "Q5", "retune-cuts-frame": "Q6", "late-rx": "C2", "overflow-silent": "C4", "replies-take-no-slot": "C4",
                  "scan-no-hold": "Q7", "both-links": "C7", "cca-ignored": "Q8", "logs-first": "C8",
-                 "param-during-tx": "C9", "late-strobe-accepted": "C9",
+                 "param-during-tx": "C9", "late-strobe-accepted": "C9", "strobe-gap-ignored": "C9",
                  "gfsk-sync-wrong": "F2", "gfsk-short-preamble": "F3", "gfsk-rx-len": "F4", "gfsk-no-timeout": "F5",
                  "gfsk-retune-cuts-frame": "F6", "gfsk-scan-hops-in-preamble": "F7", "gfsk-cca-ignored": "F8",
                  "gfsk-sends-twice": "F8", "gfsk-sends-nothing": "F8",
@@ -867,6 +867,15 @@ class Lockstep(unittest.TestCase):
         name = "scenario rx_scan_refused_keeps_receive_state"
         self.assertEqual(self.good[name].status, "PASS")
         results = _sim("refused-scan-idles", scenarios=["rx_scan_refused_keeps_receive_state"], checks=[])
+        self.assertEqual(results[name].status, "FAIL", str(results[name]))
+
+    def test_an_idle_behind_a_transmission_that_is_not_applied_fails_its_scenario(self):
+        # After the `tx` with `then_rx` the radio receives on the frame's frequency unless the `idle` behind it was
+        # applied, and the scenario puts a frame on that frequency.
+        name = "scenario commands_during_a_transmission_are_acked_at_once_and_applied_after_it"
+        self.assertEqual(self.good[name].status, "PASS", str(self.good[name]))
+        results = _sim("tx-ignores-idle", scenarios=["commands_during_a_transmission_are_acked_at_once_and_applied_after_it"],
+                       checks=[])
         self.assertEqual(results[name].status, "FAIL", str(results[name]))
 
     def test_a_frame_dropped_by_idle_is_neither_aborted_nor_delivered(self):

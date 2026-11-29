@@ -1,7 +1,7 @@
 # Bridle protocol specification
 
 <!-- generated from bridle.ksy by bridle gen-docs: version -->
-**Protocol version 0.9 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
+**Protocol version 0.10 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
 <!-- /generated -->
 
 This protocol connects a host, typically an ESP32, to a radio co-processor over a UART
@@ -114,7 +114,7 @@ names only a feature that differs between radios of one profile (`strobe`, `at_t
 `event_mask`.
 
 **Radios.** `ready` lists each radio in a `radio` info TLV (§4): its index, its chip, the profiles it
-supports, its band, TX power range, maximum payload, maximum preamble length, strobe jitter and
+supports, its band, TX power range, maximum payload, maximum preamble length, strobe jitter, the least gap between strobe frames and
 radio capabilities. Every radio-level
 command and event carries the radio index. Radios are numbered from 0. A co-processor with one
 radio uses only index 0. Unless device capability `concurrent_radios` is set, only one radio
@@ -149,14 +149,16 @@ UART is the required binding because it is the one both sides always have. Every
 UARTs, but only the S2, S3 and P4 can act as a USB host, so a USB-only co-processor would not work
 with a classic ESP32 or a C3/C6 host. Many 802.15.4 radio chips have no native USB either. The UART
 binding also carries a hardware reset line, so the host can recover a co-processor whose firmware
-has hung. Over USB it can only send `soft_reset`, which a hung firmware never reads. A PC reaches
-the UART binding through a USB-UART adapter.
+has hung. The line is optional: a host that has no free pin leaves it unwired and starts as in §8.1 without a reset
+line, and it cannot restart a co-processor that hangs, because `soft_reset` is a command a hung firmware never reads.
+Over USB the host can only send `soft_reset`, for the same reason. A PC reaches the UART binding through a USB-UART
+adapter.
 
 | Item | UART (required) | USB CDC-ACM (optional) |
 |---|---|---|
 | Signalling | 1 000 000 baud, 8N1, no flow control, 3.3 V logic. A port may offer 115 200, 230 400, 460 800 or 921 600 as a build option; host and co-processor are then set to the same rate, which the protocol cannot negotiate. A host that receives with `ieee802154_oqpsk_250k` and leaves `rx_min_psdu` at 0 uses 460 800 baud or more: another transmitter's strobe (§5) can put a frame on the air every millisecond, each reaches the host as a `rx_start` and an `rx_frame`, and a slower link cannot carry them, so the event queue overflows. A host that sets `rx_min_psdu` to its smallest frame is not sent the short frames of a foreign strobe, and the strobe costs the link nothing. | USB full speed; the line coding is ignored, except the 1200-baud rule below |
-| Reset | Host GPIO to the co-processor's reset input, active low, one pulse of 10 ms. The host never pulses twice within 1 s: several bootloaders treat a double reset as "stay in bootloader". A reset also clears the host link claim (below). | No reset line: the host uses `soft_reset`, which also clears the claim. Its `ack` can be lost here, because the host's operating system may discard unread input when the port drops at the reboot. The host says `hello` first, because only a `hello` takes a claim another host released or let expire. The host never sets the line coding to 1200 baud, because UF2 bootloaders treat that as "enter bootloader". |
-| After boot | The co-processor sends an unsolicited `ready` | The unsolicited `ready` is usually lost while the USB port enumerates, so the host sends `hello` after opening the port |
+| Reset | Host GPIO to the co-processor's reset input, active low, one pulse of 10 ms. The host never pulses twice within 1 s: several bootloaders treat a double reset as "stay in bootloader". A reset also clears the host link claim (below). The line is optional (above). Without it the host starts with `hello` (§8.1) and recovers with `soft_reset` while the firmware still reads commands; it cannot recover a co-processor that has hung. | No reset line: the host uses `soft_reset`, which also clears the claim. Its `ack` can be lost here, because the host's operating system may discard unread input when the port drops at the reboot. The host says `hello` first, because only a `hello` takes a claim another host released or let expire. The host never sets the line coding to 1200 baud, because UF2 bootloaders treat that as "enter bootloader". |
+| After boot | The co-processor sends an unsolicited `ready`, which a host that did not reset it may have missed: it sends `hello` (§8.1) | The unsolicited `ready` is usually lost while the USB port enumerates, so the host sends `hello` after opening the port |
 | Closing | No signal: the co-processor cannot tell that the host is gone | The host closing the port drops DTR and RTS together, a signal the co-processor sees. DTR low with RTS high is a host that keeps the port open but does not read; it is not a close |
 | Latency | The wire time of the bytes | Up to 1 ms per direction (USB frame timing). Nothing in this protocol depends on it: strobe timing, turnaround and scanning run on the co-processor. |
 
@@ -675,7 +677,7 @@ nRF52840's own radio has `chip` nrf52840:
 **Radio descriptor.** The value of the `radio` info TLV, one per radio:
 
 <!-- generated from bridle.ksy by bridle gen-docs: radio_descriptor -->
-| Field | Type | Meaning (the descriptor is 24 bytes) |
+| Field | Type | Meaning (the descriptor is 26 bytes) |
 |---|---|---|
 | `radio` | u8 | The index every command for this radio names. |
 | `chip` | u16 (`chip`) | The radio's own chip. |
@@ -686,8 +688,9 @@ nRF52840's own radio has `chip` nrf52840:
 | `tx_power_max_dbm` | s8 | Highest TX power step, in dBm. |
 | `max_payload_bytes` | u8 | Longest `tx` payload in bytes, at most 186, so the largest `tx` (with `at_time`, `cca` and a 32-byte strobe template) fits one message. |
 | `max_preamble_bytes` | u16 | The longest `tx.preamble_bytes` on a profile with a per-packet preamble, at least the profile's standard preamble; 0 on a radio without one. |
-| `strobe_jitter_us` | u16 | The worst-case strobe slot error; 0 without radio cap `strobe`. |
+| `strobe_jitter_us` | u16 | The worst-case strobe slot error, for every period the radio accepts (`strobe_min_gap_us`); 0 without radio cap `strobe`. |
 | `caps` | u32 bitmask | Radio capabilities, bit n = the nth capability of the table in section 3.2. |
+| `strobe_min_gap_us` | u16 | The shortest gap, in µs, between the end of one strobe frame and the start of the next that the radio keeps on time (§5): a `tx` whose `strobe.period_ns` leaves a smaller gap is answered `error(out_of_range)`. 0 is no limit beyond the radio's ramp-up, and is what a radio without radio cap `strobe` states. |
 <!-- /generated -->
 
 `max_preamble_bytes` of a radio on a per-packet-preamble profile is at least the profile's standard
@@ -772,7 +775,10 @@ Parameter limits (`out_of_range` otherwise):
 - `count` 1–1024;
 - `len_frame_template` 1–32;
 - the counter must lie inside the template;
-- `period_ns` ≥ the strobe frame's airtime plus the radio's ramp-up;
+- `period_ns` ≥ the strobe frame's airtime plus the larger of the radio's ramp-up and its `strobe_min_gap_us`
+  (descriptor, §4): the gap between the end of one strobe frame and the start of the next is at least that long. A
+  radio keeps `strobe_jitter_us` only at such a gap, so a period that leaves less is answered `out_of_range` naming
+  `strobe` and nothing is sent, instead of a train whose slots come late;
 - `main_gap_ns` ≥ the last strobe frame's airtime plus the radio's ramp-up;
 - `count · period_ns` ≤ 1.1 s;
 - with `at_time`, the main frame must start between 1 ms and 1.1 s after the command arrives, and
@@ -833,7 +839,9 @@ takes the place of an `rx_frame`.
 - On a lost link, a missing `tx_done` or `ack` (a command unanswered for 2 s; a `soft_reset` is excepted, which a boot
   `ready` with `reset_cause` `soft` confirms, §3.1), an `error(radio_fault)` (unsolicited or answering a command), `error(not_configured)` to a command that follows a configuration, or repeated message-counter gaps, the host resets the
   co-processor (reset line on UART, `soft_reset` on USB CDC-ACM, §2.1) and repeats the handshake. A reset takes the
-  claim back at once; a host without a reset line keeps retrying its `hello` (every 60 s, say) until the link is free.
+  claim back at once; a host without a reset line sends `soft_reset`, which also takes the claim back, and keeps
+  retrying its `hello` (every 60 s, say) until the link is free. Such a host cannot restart a co-processor that no
+  longer reads its commands: it reports the lost link and goes on retrying `hello`.
 - An unsolicited `ready` means the co-processor rebooted. Its `reset_cause` says why, and the host
   reconfigures every radio it uses. The same holds for the `ready` that answers a `hello` with
   `reset_cause` `link_takeover`: the radios are unconfigured.
@@ -865,6 +873,28 @@ sequenceDiagram
 On USB CDC-ACM the host starts with `soft_reset` or `hello` instead of the reset pulse (§2.1).
 With no `ready` within 2 s, the host sends `hello`. If that also fails, it waits over 1 s and resets
 once more.
+
+**A host without a reset line** (UART, §2.1) has no pulse to start with, and the co-processor may have booted
+before the host did, so the unsolicited `ready` may be gone. The host sends `hello` after its own start and
+repeats it until a `ready` answers, then goes on as above:
+
+```mermaid
+sequenceDiagram
+  participant H as Host
+  participant C as Co-processor
+  Note over H: starts, no reset line
+  H->>C: hello(seq=1)
+  Note over C: running since before the host
+  C-->>H: ready(cmd_seq=1, reset_cause, ...)
+  H->>H: version accepted (§10)? a radio with the profile and caps it needs?
+  H->>C: set_params(0xFF: event_mask) and the radio setup as above
+```
+
+- With no `ready` within 2 s the host sends `hello` again; each `hello` is answered with a `ready` (§3.1).
+- A `hello` answered `error(link_in_use)` means another link holds the claim (§2.1); the host retries every 60 s, say,
+  until the claim expires.
+- The `ready` that answers a `hello` has the content of a boot `ready`, with the `reset_cause` of the co-processor's
+  last start, and the host sets up every radio it uses, as after any `ready` (§7).
 
 ### 8.2 Request and reply
 
@@ -1254,7 +1284,7 @@ build.
 | C6 | Codec | Every valid vector in `vectors.yaml` decodes to its fields and encodes to its bytes; every invalid vector is rejected |
 | C7 | USB CDC-ACM binding and host link (only with device cap `usb_cdc`) | After the port opens, `hello` is answered with `ready`; `soft_reset` reboots and a following `hello` is answered; with a command first received on UART, a command on USB gets `error(link_in_use)` and no events arrive there, and vice versa. Closing the USB port releases the claim and idles the radios at once. After 60 s without a command, a non-`hello` command on the other link is still refused; its `hello` takes over and is answered with `ready` (`reset_cause` `link_takeover`, counter 0), the radios are unconfigured, and the old link gets `link_in_use`. A host link silent for more than 60 s keeps working while the other link stays quiet |
 | C8 | Debug text | With `log` enabled and the host not draining: `log` events are dropped before any `rx_frame`, `stats.log_dropped` counts them, and every reply still arrives; a release build sends no `info` or `debug` level |
-| C9 | Command errors | Each answered with exactly the error §2.2 names: an undefined `msg_type` at the top of the command range → `unknown_type`; an `rx_on` two bytes short → `malformed`; type `0x0B` → `unknown_type`; an `enter_bootloader` with a wrong magic → `malformed` and no reboot; `rx_on` and `get_rssi` to an unconfigured radio → `not_configured`; `get_rssi` to a configured radio that is idle → `not_receiving`; an `ack` for `idle`, `rx_on` and `rx_scan`; `unsupported` naming the missing capability's bit (reported as not run when the radio has every capability the check can ask for); on a configured radio, a `tx` one byte over `max_payload_bytes` → `payload_too_long` with nothing sent, and (radio cap `rx_scan`) an `rx_scan` with a 100 µs dwell → `out_of_range`; and (802.15.4 with caps `strobe` and `at_time`) a `set_params` during a strobe → `radio_busy`, nothing applied, and the `tx` still gets its `tx_done`, and a `tx` with `at_time` and a strobe whose first frame would lie before the command → `out_of_range` naming `t_main_start_us`; and (scenario `tx_while_transmitting_is_busy`) a `tx` during a transmission → `radio_busy`, with the first `tx` still getting its `tx_done`; and a refused command changes nothing (§2.2): on a radio receiving since an `rx_on`, after the unsupported, `payload_too_long` and `out_of_range` refusals above a `get_rssi` is answered `rssi`, not `not_receiving` |
+| C9 | Command errors | Each answered with exactly the error §2.2 names: an undefined `msg_type` at the top of the command range → `unknown_type`; an `rx_on` two bytes short → `malformed`; type `0x0B` → `unknown_type`; an `enter_bootloader` with a wrong magic → `malformed` and no reboot; `rx_on` and `get_rssi` to an unconfigured radio → `not_configured`; `get_rssi` to a configured radio that is idle → `not_receiving`; an `ack` for `idle`, `rx_on` and `rx_scan`; `unsupported` naming the missing capability's bit (reported as not run when the radio has every capability the check can ask for); on a configured radio, a `tx` one byte over `max_payload_bytes` → `payload_too_long` with nothing sent, and (radio cap `rx_scan`) an `rx_scan` with a 100 µs dwell → `out_of_range`; and (802.15.4 with caps `strobe` and `at_time`) a `set_params` during a strobe → `radio_busy`, nothing applied, and the `tx` still gets its `tx_done`, and a `tx` with `at_time` and a strobe whose first frame would lie before the command → `out_of_range` naming `t_main_start_us`; and, when the radio states `strobe_min_gap_us`, a `tx` whose strobe leaves a gap one µs below it → `out_of_range` naming `strobe`, nothing sent; and (scenario `tx_while_transmitting_is_busy`) a `tx` during a transmission → `radio_busy`, with the first `tx` still getting its `tx_done`; and a refused command changes nothing (§2.2): on a radio receiving since an `rx_on`, after the unsupported, `payload_too_long` and `out_of_range` refusals above a `get_rssi` is answered `rssi`, not `not_receiving` |
 | C10 | Single-radio activity (only with two radios and no device cap `concurrent_radios`) | Scenario `single_radio_activity`: after `rx_on` to radio 1, radio 0 reports no frame; after `rx_on` to radio 0, radio 1 reports none; the radio addressed last receives |
 <!-- /generated -->
 
@@ -1266,7 +1296,7 @@ build.
 | Q1† | Custom SFD (every 802.15.4 radio) | Receives frames sent with SFD `0x56`; does **not** report frames sent with `0xA7` |
 | Q2 | FCS (every 802.15.4 radio) | A corrupted FCS never yields FCS state `ok` |
 | Q3† | TX | The reference receiver sees exactly the payload + a correct FCS and PHR |
-| Q4† | Strobe | Vector `tx_io2g4_wake_strobe`: 510 frames, start-to-start 1 000 µs ± `strobe_jitter_us` (≤ 50 µs) with no accumulated drift (frame 509 within `strobe_jitter_us` of its nominal time), counters 509 … 0, main frame `main_gap_ns` after the last strobe frame's start, `strobe_late = 0` |
+| Q4† | Strobe | Vector `tx_io2g4_wake_strobe`: 510 frames, start-to-start 1 000 µs ± `strobe_jitter_us` (≤ 50 µs) with no accumulated drift (frame 509 within `strobe_jitter_us` of its nominal time), counters 509 … 0, main frame `main_gap_ns` after the last strobe frame's start, `strobe_late = 0`. A radio that states `strobe_min_gap_us` also sends an 8-frame train whose strobe frames leave exactly that gap with every slot within `strobe_jitter_us` of its nominal start and `strobe_late = 0`, and `strobe_min_gap_us` is at most the gap of the vector's train |
 | Q5 | Turnaround | With `then_rx`, a reply that starts the profile's turnaround bound (§4 table) after the main frame ends is received |
 | Q6 | Retune guard and command timing | `rx_on` to another frequency during a reception is acked at once and applied after the frame; a newer `rx_on` replaces the waiting retune and one to the current frequency cancels it; an `rx_on` with `force` to the frequency the radio is on drops nothing (no `rx_abort`, the frame in progress is received) and cancels a waiting retune, and one to another frequency replaces it (scenarios `forced_rx_on_to_the_current_frequency_keeps_the_frame`, `forced_rx_on_to_the_current_frequency_cancels_a_waiting_retune` and `forced_rx_on_replaces_a_waiting_retune`); with `force` the retune is immediate and the frame is `rx_abort(forced_retune)`; `idle` during a reception is acked and drops the frame with neither `rx_frame` nor `rx_abort`; `rx_on`, `idle` and `rx_scan` during a transmission are acked at once and applied after it; a later command replaces one that waits and a refused one does not (§2.2, scenarios `a_later_command_replaces_one_that_waits` and `a_refused_command_leaves_a_waiting_one_waiting`); a frame that starts just after the profile's `rx_on` start latency is received |
 | Q7 | Scan | Vector `rx_scan_io2g4_idle`. A reference radio sends an 8-frame train (vector `tx_io2g4_short_wake_strobe`) and its main frame, on each listed frequency in turn, 30 times at random phase. Every main frame is received, no strobe frame after the first received one is missed, and scanning resumes after `hold_us` |

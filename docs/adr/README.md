@@ -19,3 +19,4 @@ latest release.
 - [0013: A check a port has no capability for is not applicable](0013-a-check-a-port-has-no-capability-for-is-not-applicable.md)
 - [0014: The conformance list counts the runs of a check](0014-the-conformance-list-counts-the-runs-of-a-check.md)
 - [0015: Names follow a few rules](0015-names-follow-a-few-rules.md)
+- [0016: The link framing has no length field](0016-the-link-framing-has-no-length-field.md)

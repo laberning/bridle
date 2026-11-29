@@ -3,7 +3,7 @@
 # and the .ksy. Each scenario is a timeline on one clock (µs): what the host sends, what peers put
 # on the air, and exactly which events and transmissions a conforming co-processor produces.
 ---
-protocol: '0.9'
+protocol: '0.10'
 scenarios:
   - name: boot_handshake
     description: >-
@@ -1483,9 +1483,6 @@ scenarios:
         expect:
           msg_type: rx_frame
           fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
-  # For the next protocol version: the frame that follows the `idle` is on 2475 MHz, where the radio would not
-  # receive it after `then_rx` either, so the steps do not tell an applied `idle` from `then_rx`. A frame on
-  # 2450 MHz would. A changed step is a wire change (tools/wire_guard.py), so it waits for that version.
   - name: commands_during_a_transmission_are_acked_at_once_and_applied_after_it
     description: >-
       An `rx_on`, an `idle` and an `rx_scan`, each sent while the radio transmits. Each is acked at once and takes
@@ -1548,7 +1545,7 @@ scenarios:
           fields: {radio: 0}
       - t_us: 11000
         air:
-          freq_hz: 2475000000
+          freq_hz: 2450000000
           psdu_hex: 01696f0a00fedcba123456000106
           fcs: good
           sync_us: 11160

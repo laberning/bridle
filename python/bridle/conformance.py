@@ -604,6 +604,7 @@ class RefRadioAirDriver(air.AirDriver):
         self._frame_level_dbm = frame_level_dbm
         self.radio = 0
         self.tx_power_range = (-40, 8)
+        self.strobe_min_gap_us = 0  # the reference radio's `strobe_min_gap_us`: the least gap its strobe slots keep
         self._offsets: collections.deque[tuple[float, float]] = collections.deque(maxlen=64)  # (host s, t_us - host µs)
         self._uptime_to_t_us = 0.0  # reference t_us minus its `uptime_ms` * 1000, found at configure()
         self._stats_seq: int | None = None  # a `get_stats` sent for the clock and not yet answered
@@ -782,6 +783,7 @@ class RefRadioAirDriver(air.AirDriver):
         if radio is None or not (radio["caps"].get("strobe") and radio["caps"].get("at_time")):
             raise AirLimit("the reference radio needs an 802.15.4 radio with caps strobe and at_time")
         self.radio, self.tx_power_range = radio["radio"], (radio["tx_power_min_dbm"], radio["tx_power_max_dbm"])
+        self.strobe_min_gap_us = radio["strobe_min_gap_us"]
         self._sfd, self._power_want, self._fcs_corruption, self._fcs_armed = air.IO_SFD, None, None, False
         for params, scope in ((_vector("set_params_io2g4")["params"], self.radio),
                               ([{"id": "event_mask", "value": {"rx_fcs_bad": True}}], bridle.DEVICE_SCOPE)):
@@ -943,6 +945,10 @@ class RefRadioAirDriver(air.AirDriver):
         frame like the payloads' counter, which fixes `counter_adjust`; the first payload is the template."""
         frames = shot.psdus[:-1]
         offset, width = self._counter_window(frames)
+        gap_us = shot.spacing_us - air.frame_times(0, len(frames[0]))[2]
+        if len(frames) > 1 and gap_us < self.strobe_min_gap_us:
+            raise AirLimit(f"frames {shot.spacing_us:g} µs apart leave a gap of {gap_us:g} µs, less than the "
+                           f"{self.strobe_min_gap_us} µs the reference radio keeps (`strobe_min_gap_us`)")
         period_ns = round(shot.spacing_us * 1000)
         gap_ns = round(shot.main_gap_us * 1000)
         strobe = {"count": len(frames), "period_ns": period_ns, "main_gap_ns": gap_ns, "counter_unit_ns": period_ns,
@@ -1011,14 +1017,15 @@ class RefRadioAirDriver(air.AirDriver):
             raise AirLimit("these frames cannot be a strobe: the varying bytes are not a counter that falls by one")
 
     @classmethod
-    def carrier_period_us(cls) -> float:
-        """The period of the carrier's strobe: a 32-byte frame's airtime and the ramp between two frames."""
-        return air.frame_times(0, len(cls.CARRIER_TEMPLATE))[2] + cls.CARRIER_RAMP_US
+    def carrier_period_us(cls, min_gap_us: int = 0) -> float:
+        """The period of the carrier's strobe: a 32-byte frame's airtime and the gap between two frames, the usual
+        ramp or the least gap the reference radio keeps (`strobe_min_gap_us`), whichever is longer."""
+        return air.frame_times(0, len(cls.CARRIER_TEMPLATE))[2] + max(cls.CARRIER_RAMP_US, min_gap_us)
 
     def carrier(self, freq_hz, level_dbm, duration_us):
         """Back-to-back 32-byte frames on `freq_hz` for about `duration_us`; returns once the first is
         on the air, so a command sent next finds the channel busy."""
-        period_us = self.carrier_period_us()
+        period_us = self.carrier_period_us(self.strobe_min_gap_us)
         duration_us += self.CARRIER_START_MARGIN_US
         count = max(1, min(self.STROBE_FRAMES_MAX, math.ceil(duration_us / period_us)))
         start = self.soonest_us(level_dbm)
@@ -1345,6 +1352,8 @@ def _ready_ok(ready: Message | None, what: str) -> list[dict]:
         _require(r["caps"].get("strobe", False) == (r["strobe_jitter_us"] > 0),
                  f"radio {r['radio']}: strobe_jitter_us {r['strobe_jitter_us']} with cap strobe "
                  f"{r['caps'].get('strobe', False)} (nonzero exactly when the radio has cap strobe)")
+        _require(r["caps"].get("strobe", False) or r["strobe_min_gap_us"] == 0,
+                 f"radio {r['radio']}: strobe_min_gap_us {r['strobe_min_gap_us']} without cap strobe (0 without it)")
         per_packet = [p for p in r["profiles"] if profile_entry(p)["-preamble"]["per_packet"]]
         _require(bool(per_packet) == (r["max_preamble_bytes"] > 0),
                  f"radio {r['radio']}: max_preamble_bytes {r['max_preamble_bytes']} "
@@ -1580,14 +1589,22 @@ def check_c9(peer: Peer) -> str:
     _only_reply(peer, command("idle", {"radio": index}), "ack", "idle")
     done += "ack for rx_on, rx_scan and idle, "
     if profile == IEEE_154 and radio["caps"].get("strobe") and radio["caps"].get("at_time"):
-        done += _c9_transmit_rules(peer, index, freq)
+        done += _c9_transmit_rules(peer, index, freq, radio["strobe_min_gap_us"])
     return f"unknown_type, malformed (short rx_on, wrong magic), {done}each alone"
 
 
-def _c9_transmit_rules(peer: Peer, index: int, freq: int) -> str:
-    """Two rules about a strobe (§2.2, §5): a radio param while the radio transmits is `radio_busy`, nothing
-    of the `set_params` applies, and the transmission goes on to its `tx_done`; an `at_time` whose first strobe frame lies before the
-    command is `out_of_range` naming `t_main_start_us`."""
+def strobe_with_gap(gap_us: float, count: int = 8) -> dict:
+    """The short io-homecontrol wake-up train of the vectors with its period set so that a strobe frame ends `gap_us`
+    before the next one starts (SPECIFICATION.md §5)."""
+    airtime_us = air.frame_times(0, len(bytes.fromhex(bridle.IO_WAKE_SHORT["frame_template"])))[2]
+    return {**bridle.IO_WAKE_SHORT, "count": count, "period_ns": round((airtime_us + gap_us) * 1000)}
+
+
+def _c9_transmit_rules(peer: Peer, index: int, freq: int, min_gap_us: int) -> str:
+    """Three rules about a strobe (§2.2, §5): a radio param while the radio transmits is `radio_busy`, nothing
+    of the `set_params` applies, and the transmission goes on to its `tx_done`; an `at_time` whose first strobe frame
+    lies before the command is `out_of_range` naming `t_main_start_us`; a strobe that leaves a gap shorter than the
+    radio's `strobe_min_gap_us` is `out_of_range` naming `strobe` (a radio that states none keeps every period)."""
     strobe = {**bridle.IO_WAKE_LONG, "count": 64}  # about 62 ms of strobe
     tx = {"radio": index, "freq_hz": freq, "then_rx": False, "strobe": strobe, "payload": bridle.EXAMPLE_PSDU}
     seq = peer.send("tx", tx)
@@ -1610,7 +1627,16 @@ def _c9_transmit_rules(peer: Peer, index: int, freq: int) -> str:
     _require(reply is None and [(e.fields["code"], e.fields["detail"]) for e in errors] == [("out_of_range", field)],
              f"an at_time strobe that could not begin on time: expected error(out_of_range, {field}), got "
              f"{[e.fields for e in errors] or 'a tx_done'}")
-    return "radio_busy for a param during a transmission, out_of_range for a strobe that starts late, "
+    refused = "radio_busy for a param during a transmission, out_of_range for a strobe that starts late, "
+    if min_gap_us:
+        tight = {**tx, "strobe": strobe_with_gap(min_gap_us - 1)}
+        field = bridle.field_index("tx", "strobe")
+        reply, errors = peer.request("tx", tight, "tx_done")
+        _require(reply is None and [(e.fields["code"], e.fields["detail"]) for e in errors] == [("out_of_range", field)],
+                 f"a strobe with a gap of {min_gap_us - 1} µs, one below the radio's strobe_min_gap_us: expected "
+                 f"error(out_of_range, {field}) and no transmission, got {[e.fields for e in errors] or 'a tx_done'}")
+        refused += f"out_of_range for a strobe with a gap below the {min_gap_us} µs the radio keeps, "
+    return refused
 
 
 def check_c6(_peer: Peer | None) -> str:
@@ -1837,8 +1863,12 @@ def check_q4(bench: Bench) -> str:
     jitter = radio.descriptor["strobe_jitter_us"]
     _require(0 < jitter <= MAX_STROBE_JITTER_US,
              f"strobe_jitter_us is {jitter}, not between 1 and {MAX_STROBE_JITTER_US}")
+    min_gap = radio.descriptor["strobe_min_gap_us"]
     tx = {**_vector("tx_io2g4_wake_strobe"), "radio": radio.index}
     strobe = tx["strobe"]
+    vector_gap = air.strobe_gap_us(strobe)
+    _require(min_gap <= vector_gap,
+             f"strobe_min_gap_us is {min_gap}, more than the {vector_gap:g} µs gap of vector tx_io2g4_wake_strobe")
     since = bench.air.now_us()
     done, _ = _transmit(bench, radio, **{k: v for k, v in tx.items() if k not in ("radio", "freq_hz")})
     frames = bench.air.transmissions(since)
@@ -1863,7 +1893,26 @@ def check_q4(bench: Bench) -> str:
     _require(main.payload.hex() == tx["payload"], "the main frame carries another payload")
     _require((done.fields["strobe_sent"], done.fields["strobe_late"]) == (count, 0),
              f"tx_done reports {done.fields['strobe_sent']} sent and {done.fields['strobe_late']} late")
-    return f"{count} frames every {period_us:.1f} µs, drift {drift:.1f} µs, main frame after {gap:.1f} µs"
+    least = _q4_least_gap(bench, radio, jitter, min_gap) if min_gap else ""
+    return f"{count} frames every {period_us:.1f} µs, drift {drift:.1f} µs, main frame after {gap:.1f} µs{least}"
+
+
+def _q4_least_gap(bench: Bench, radio: Radio154, jitter: int, min_gap_us: int) -> str:
+    """A short train whose strobe frames follow each other at the radio's `strobe_min_gap_us` goes out on its
+    schedule: every slot within `strobe_jitter_us` of its nominal start, none late (SPECIFICATION.md §5)."""
+    strobe = strobe_with_gap(min_gap_us)
+    count, period_us = strobe["count"], strobe["period_ns"] / 1000
+    since = bench.air.now_us()
+    done, _ = _transmit(bench, radio, strobe=strobe, payload=EXAMPLE_PSDU.hex())
+    frames = bench.air.transmissions(since)
+    _require(len(frames) == count + 1, f"at the least gap: {len(frames)} frames on the air, expected {count} and the main")
+    for k in range(1, count):
+        step = frames[k].start_us - frames[k - 1].start_us
+        _require(abs(step - period_us) <= jitter, f"at the least gap ({min_gap_us} µs): frames {k - 1} and {k} start "
+                                                  f"{step:.1f} µs apart, not {period_us:.1f} ± {jitter}")
+    _require(done.fields["strobe_late"] == 0, f"at the least gap ({min_gap_us} µs): tx_done reports "
+                                              f"{done.fields['strobe_late']} late")
+    return f"; {count} frames at the least gap of {min_gap_us} µs on time"
 
 
 def check_q5(bench: Bench) -> str:

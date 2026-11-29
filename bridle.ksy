@@ -5,9 +5,8 @@ meta:
   endian: le
   bit-endian: le
   ks-version: '0.11'
-  -protocol-version: '0.9'
-  -migration-from: '0.8'
-  -names-only: true
+  -protocol-version: '0.10'
+  -migration-from: '0.9'
   -ranges:
     command: [0x01, 0x7f]
     reply: [0x80, 0xbf]
@@ -451,10 +450,16 @@ types:
         doc: The longest `tx.preamble_bytes` on a profile with a per-packet preamble, at least the profile's standard preamble; 0 on a radio without one.
       - id: strobe_jitter_us
         type: u2
-        doc: The worst-case strobe slot error; 0 without radio cap `strobe`.
+        doc: The worst-case strobe slot error, for every period the radio accepts (`strobe_min_gap_us`); 0 without radio cap `strobe`.
       - id: caps
         type: radio_caps
         doc: Radio capabilities, bit n = the nth capability of the table in section 3.2.
+      - id: strobe_min_gap_us
+        type: u2
+        doc: >-
+          The shortest gap, in µs, between the end of one strobe frame and the start of the next that the radio keeps
+          on time (§5): a `tx` whose `strobe.period_ns` leaves a smaller gap is answered `error(out_of_range)`. 0 is no
+          limit beyond the radio's ramp-up, and is what a radio without radio cap `strobe` states.
 
   info_tlv:
     doc: "One fact about the co-processor in a `ready` (SPECIFICATION.md §4)."
