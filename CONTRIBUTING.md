@@ -90,4 +90,4 @@ check run more than once it gives the runs that passed and the runs made (`9/14`
 the failed ones; a row run once leaves it empty. A `hardware` row needs at least one passed run (ADR 0014). The file
 names nothing about the bench beyond the setup line.
 
-The site is published from `main` by its own workflow once the repository is public and Pages is on.
+The site is published from `main` by its own workflow (`.github/workflows/pages.yml`).
