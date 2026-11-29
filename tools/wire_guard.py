@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail when the wire or the required behaviour changed without a new protocol version.
 
-The release version is major.minor.patch; the protocol version is its major.minor (README section 10.5). A
+The release version is major.minor.patch; the protocol version is its major.minor (SPECIFICATION.md section 10.5). A
 patch release carries tooling, conformance-runner, generator and editorial changes only. This guard compares the
 working tree with the nearest release tag (`git describe --tags --abbrev=0 --match 'bridle-v*'`):
 
@@ -19,7 +19,7 @@ working tree with the nearest release tag (`git describe --tags --abbrev=0 --mat
   Any difference fails and names what changed. The working tree is compared, not HEAD, so that `make check`
   catches the change before it is committed; in CI they are the same.
 
-It does not see normative prose: a change to the text of README.md that changes what a co-processor must do is the
+It does not see normative prose: a change to the text of SPECIFICATION.md that changes what a co-processor must do is the
 next protocol minor all the same (CONTRIBUTING.md).
 
 Usage: wire_guard.py [--repo DIR]      (default: the repository this file is in)
@@ -82,7 +82,22 @@ def normalize_ksy(text: str) -> dict:
     """bridle.ksy as data without its free text: `doc`/`doc-ref` at any depth, the descriptive `meta` keys."""
     data = strip_keys(yaml.safe_load(text), KSY_FREE_TEXT)
     data["meta"] = {k: v for k, v in data.get("meta", {}).items() if k not in KSY_META_FREE}
+    data["enums"] = short_enum_entries(data.get("enums", {}))
     return data
+
+
+def short_enum_entries(enums: dict) -> dict:
+    """`enums` (free text already stripped) with every entry in the form short_enum_entry() gives it."""
+    return {name: {value: short_enum_entry(entry) for value, entry in entries.items()} for name, entries in enums.items()}
+
+
+def short_enum_entry(entry):
+    """An enum entry in its short form where it says no more than its name: `0: {id: none}` (what is left of an
+    entry once its `doc` is stripped) and `0: none` are two spellings of one entry, so giving a value a description
+    is not a wire change. An entry with any other key keeps its long form."""
+    if isinstance(entry, dict) and set(entry) == {"id"}:
+        return entry["id"]
+    return entry
 
 
 def strip_keys(node, keys: tuple[str, ...]):

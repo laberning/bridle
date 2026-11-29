@@ -40,7 +40,7 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   listening, and never from a value measured earlier: not from a cache, not from the previous frequency or state. The
   co-processor holds the reply until then. This holds right after a retune, right after a transmission and on a channel
   listened on for a long time alike, on every profile.
-- **A reading behind a command that waits is refused.** One rule in README §2.2 covers every command that waits behind a
+- **A reading behind a command that waits is refused.** One rule in SPECIFICATION.md §2.2 covers every command that waits behind a
   frame in progress or a transmission (today an `rx_on` that retunes and an `rx_scan` behind a frame, and an `rx_on`,
   `rx_scan` or `idle` during a transmission): until it takes effect the radio is not in the state the host asked for,
   and a later `rx_on`, `rx_scan`, `idle` or `tx` replaces it unless it is refused (a `tx` answered `channel_busy` has
@@ -50,11 +50,11 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   check it.
 - **No value stands for "unknown".** `rssi_dbm` is a measurement. A radio that cannot take a reading answers
   `error(radio_fault)`.
-- **Each profile states a `get_rssi` reply bound**, in the table of README §4: the time from the arrival of the command's
+- **Each profile states a `get_rssi` reply bound**, in the table of SPECIFICATION.md §4: the time from the arrival of the command's
   last byte at the co-processor to the first byte of the reply being queued. The transit over the link and the host's
   processing are outside it. It is measured on the co-processor's own clock, on every port of the profile, and covers the
   wait for a receiver that is starting. The bound has no exception.
-- **A conformance check holds a port to it** (Q10 for 802.15.4, F10 for `gfsk_raw`; the external transmitter of README §11,
+- **A conformance check holds a port to it** (Q10 for 802.15.4, F10 for `gfsk_raw`; the external transmitter of SPECIFICATION.md §11,
   `--ref-cmd`, supplies the carrier where the reference radio cannot send one): with the reference radio sending a
   carrier on the frequency from the moment the command arrives, a reading right after a retune, right after a send and on a
   channel listened on for a long time must all see it, and each reply must come within the bound. A further case holds
@@ -108,10 +108,10 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
 - A host reading during an `rx_scan` gets the level of the frequency the scan is on at that moment, and `rssi` does not name
   it, so the host cannot attribute the reading to a channel and does not use it as the level of one; a host that needs a
   given frequency sends `rx_on` first. A dwell shorter than a reading takes may be extended once per requested reading,
-  by no more than the reading needs, and the reply stays within the bound (README §3.1, `rx_scan` details); otherwise the
+  by no more than the reading needs, and the reply stays within the bound (SPECIFICATION.md §3.1, `rx_scan` details); otherwise the
   shortest allowed dwell would keep a reading from ever being fresh. The scenario `gfsk_get_rssi_during_the_shortest_scan_dwell`
   and its 802.15.4 counterpart check it, with two frequencies so that a hop falls due during a reading that outlasts the
-  dwell. A hop to the frequency the radio is already on does not restart the receiver (README §3.1), which the
+  dwell. A hop to the frequency the radio is already on does not restart the receiver (SPECIFICATION.md §3.1), which the
   scenarios `scan_on_one_frequency_keeps_a_frame_in_progress` and `gfsk_scan_on_one_frequency_keeps_a_frame_in_progress`
   check. Q10 and F10 check that a reading during a scan over one frequency is still fresh.
 - The reading rule of Q10 and F10: the first of five readings, 40 ms apart, and at least four of the five are at or above
@@ -160,7 +160,7 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   does not report it: it lies before the start of the transmission by the port's own measurement window and
   turnaround, which the runner does not know and which, at 128 µs for an 802.15.4 energy detection (8 symbol periods
   in IEEE 802.15.4), is longer than the gap of about 60 µs. The start itself does not help either: `t_main_start_us` may be
-  the port's calibrated estimate and no check holds it to the air (README §3.2), and the two boards' clocks are tied
+  the port's calibrated estimate and no check holds it to the air (SPECIFICATION.md §3.2), and the two boards' clocks are tied
   only by a calibration frame at the start of the check and part from then on at a rate no part of this specification
   bounds. With a simulator the clocks are one clock and the carrier has no gaps, so the clause says that the port
   transmitted into the carrier.

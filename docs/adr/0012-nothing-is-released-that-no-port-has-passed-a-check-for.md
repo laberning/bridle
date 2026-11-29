@@ -11,7 +11,7 @@ release before then is carried to 1.0 and beyond, so a feature that no port has 
 
 ## Options considered
 
-- **Release the specification as written and fix it later.** Before 1.0 a change may break compatibility (README §10.1),
+- **Release the specification as written and fix it later.** Before 1.0 a change may break compatibility (SPECIFICATION.md §10.1),
   but every host and port built on the release pays for it, and the first port to implement the feature finds what the
   text left open.
 - **A flag in the `.ksy` marking a code as experimental.** It makes the release carry an unchecked promise, and a host
@@ -25,9 +25,9 @@ release before then is carried to 1.0 and beyond, so a feature that no port has 
   not on the bench the release was checked on, may rest on the simulator pass, and the release's conformance list says
   so for each such check with the reason. A skip is never written as a pass. A feature with no pass of either kind is
   not in the release. A code, a capability, a param or a required behaviour enters the specification together with the
-  check of README §11 that holds a port to it.
+  check of SPECIFICATION.md §11 that holds a port to it.
 - **A check passes only when every part its criterion judges was observed and held.** This holds as well when external
-  hooks (`--ref-cmd`, `--watch-cmd`) stand in for a reference radio; which parts a hook can observe is stated in README
+  hooks (`--ref-cmd`, `--watch-cmd`) stand in for a reference radio; which parts a hook can observe is stated in SPECIFICATION
   §11. A hook that failed, timed out or gave an unusable report did not observe its part: the check is reported as
   skipped. A part that nothing on the bench could observe was not judged, and the result line
   names it; a part that was not judged has not been passed.
@@ -48,13 +48,13 @@ release before then is carried to 1.0 and beyond, so a feature that no port has 
 - A new feature costs its check; in a development version it can be in `main` without being released.
 - The first release after a placeholder is added is the one that carries the measured figure.
 - A check that no available setup can run is a gap in the evidence; the runner's external-transmitter hook
-  (`--ref-cmd`, README §11) exists so that a check such as F10 can run on a board without a reference radio of its own band.
+  (`--ref-cmd`, SPECIFICATION.md §11) exists so that a check such as F10 can run on a board without a reference radio of its own band.
 - Renaming things before the protocol is published does not cost a full bench round, so a wrong name is not kept
   because the release that fixes it would be expensive.
 - The rule is a statement of what a release contains; no tool can decide that a port has passed a check, so a release
   review verifies it and writes the release's conformance list.
 - The conformance list is `release/CONFORMANCE.md`. It names the release it belongs to, then has one table per port: the
-  port's public name, the exact version or commit and the date of the runs, and for each check of README §11 its level
+  port's public name, the exact version or commit and the date of the runs, and for each check of SPECIFICATION.md §11 its level
   (`hardware`, `simulator` with the reason, or `not passed` with the reason). `make release-check` refuses a missing
   file, a list of another release, a check without a row and a level without its reason; it does not judge whether the
   pass is true.

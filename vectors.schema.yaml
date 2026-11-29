@@ -40,30 +40,37 @@ properties:
           additionalProperties: false
           properties:
             name:
+              description: The vector's name, unique in the file.
               type: string
               pattern: ^[a-z0-9_]+$
             direction:
+              description: Who sends the message.
               enum:
                 - host_to_coproc
                 - coproc_to_host
             valid:
               const: true
             msg_type:
+              description: The .ksy `msg_type` name.
               type: string
             seq:
+              description: The message's `seq`.
               type: integer
               minimum: 0
               maximum: 255
             fields:
+              description: The decoded body, by the .ksy field names.
               type: object
             decoded_hex:
+              description: The message (msg_type · seq · body · crc) in hex, without COBS and delimiter.
               type: string
               pattern: ^([0-9a-f]{2}){4,255}$
             wire_hex:
+              description: The link frame in hex, COBS encoded and ended by its 0x00 delimiter.
               type: string
               pattern: ^([0-9a-f]{2})+00$
         - type: object
-          description: An invalid wire frame every deframer must reject (and count as a UART error).
+          description: An invalid link frame every deframer must reject, and a co-processor counts in `stats.link_err`.
           required:
             - name
             - direction
@@ -73,6 +80,7 @@ properties:
           additionalProperties: false
           properties:
             name:
+              description: The vector's name, unique in the file.
               type: string
               pattern: ^[a-z0-9_]+$
             direction:
@@ -80,7 +88,9 @@ properties:
             valid:
               const: false
             wire_hex:
+              description: The bytes as received, in hex.
               type: string
               pattern: ^([0-9a-f]{2})+$
             reject_reason:
+              description: Free text for readers, saying why the frame is invalid.
               type: string

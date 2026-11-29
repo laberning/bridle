@@ -1,7 +1,7 @@
-# The conformance checks of README.md section 11: what a co-processor implementation must pass. This file is
+# The conformance checks of SPECIFICATION.md section 11: what a co-processor implementation must pass. This file is
 # the single source of the check list: `bridle gen-docs` renders the three tables of section 11 from it, and the
 # conformance runner (python/bridle/conformance.py) runs exactly these ids. A check whose `independent_confirmation`
-# is true must, for the first port of a profile, also be confirmed with an independent receiver (README.md
+# is true must, for the first port of a profile, also be confirmed with an independent receiver (SPECIFICATION.md
 # section 11). Order is the order of the tables.
 checks:
   - id: C1

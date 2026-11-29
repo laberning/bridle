@@ -37,7 +37,7 @@ specification itself.
 - **A release attaches** `bridle-cpp-<version>.zip` (the three headers and `BRIDLE_VERSION`, naming the tag, the
   protocol version and the SHA-256 of each header), `bridle_protocol-<version>-py3-none-any.whl` (distribution
   `bridle-protocol`, import name `bridle`) and `SHA256SUMS`. The wheel carries the code and the data files the
-  tools read; the README is not among them.
+  tools read; the specification is not among them.
 - **The files are byte-reproducible**: nothing in them depends on the commit, the clock, the machine or
   the zlib version. The sums are committed in `release/SHA256SUMS` before the tag, and the release job
   fails unless its build equals them. The files on GitHub are therefore the files consumers pinned. Between

@@ -4,7 +4,7 @@ Every scenario lists what the host sends and what the co-processor emits, but on
 rule depends on. `render()` fills in the rest so each message encodes: a boot `ready` from a
 reference co-processor, the replies to the setup commands, times from the scenario's air frames,
 and neutral values (RSSI, LQI, counters) where nothing is specified. The result is a trace in the
-README.md §12.1 format that a conforming co-processor could have produced, so the session linter
+SPECIFICATION.md §12.1 format that a conforming co-processor could have produced, so the session linter
 must pass every one. It is a second view of the scenarios, not a second copy: nothing here is
 hand-written per scenario.
 """
@@ -132,7 +132,7 @@ def _event_fields(expect: dict, step: dict, commands: dict, air_frames: list, co
         payload = len(bytes.fromhex(tx["fields"]["payload"]))
         strobe = tx["fields"].get("strobe")
         # The main frame starts where the scenario's expect_air puts it, else right after the
-        # command, or after its strobe (README.md §5).
+        # command, or after its strobe (SPECIFICATION.md §5).
         start = main_frames.get(tx["fields"]["payload"], t_cmd + (
             ((strobe["count"] - 1) * strobe["period_ns"] + strobe["main_gap_ns"]) // 1000 if strobe else 0))
         return {"radio": tx["fields"]["radio"], "t_main_start_us": start,

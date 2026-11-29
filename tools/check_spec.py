@@ -12,7 +12,7 @@ Proves that the three machine-readable parts agree with each other:
    the parsed message matches the vector's ``msg_type``, ``seq`` and ``fields``. When the parser
    was generated read-write (``--read-write``, the default here), writing the parsed message back
    gives the same bytes.
-5. The ``.ksy`` is the single source of every enum: the code tables in ``README.md`` are exactly
+5. The ``.ksy`` is the single source of every enum: the code tables in ``SPECIFICATION.md`` are exactly
    what ``bridle gen-docs`` (``make gen``) renders from it, no tool module (the codec, the C++ header
    generators, the runners) holds a hand-written enum table,
    and every error code, rx_abort reason and capability the prose names exists in it.
@@ -22,11 +22,11 @@ Proves that the three machine-readable parts agree with each other:
    frame's PSDU plus its correct FCS; an expected ``gfsk_raw`` transmission carries the sync word,
    payload and preamble of the ``tx`` that causes it and is not due to end before its airtime;
    every covered conformance check exists in conformance.yaml, which validates against its schema.
-7. Versioning (README.md §10): the handshake every version keeps is unchanged; the version is written
+7. Versioning (SPECIFICATION.md §10): the handshake every version keeps is unchanged; the version is written
    once (the ``.ksy`` meta) and the scenarios agree with it, and the release version of ``pyproject.toml``
    (major.minor.patch) starts with it; a development version
    (0.y) carries no ``-since``/``-deprecated`` markers, and no ``-since`` is newer than the protocol.
-8. Recordings across versions (README.md §10.5, §12.1): the ``.ksy`` meta either names the version a migration
+8. Recordings across versions (SPECIFICATION.md §10.5, §12.1): the ``.ksy`` meta either names the version a migration
    step comes from (``-migration-from``) and ``python/bridle/migrate.py`` registers exactly that step into the
    current version, or says ``-migration: none`` with a ``-migration-reason`` and no step into it exists; no
    linter rule is newer than the protocol.
@@ -161,7 +161,7 @@ def hand_written_tables(path: Path) -> list[str]:
 
 def single_source_modules() -> list[Path]:
     """Every tool module that must derive its codes from the .ksy. This checker is the exception:
-    its FROZEN_* tables restate the codes README.md §10.3 freezes, on purpose, so that a change to
+    its FROZEN_* tables restate the codes SPECIFICATION.md §10.3 freezes, on purpose, so that a change to
     them in the .ksy fails here.
     """
     return [module for module in sorted((SPEC / "python" / "bridle").glob("*.py"))
@@ -174,21 +174,21 @@ def check_single_source(errors: list[str]) -> None:
         for name in hand_written_tables(module):
             errors.append(f"{module.name}: {name} restates a .ksy enum by hand; derive it from bridle.KSY "
                           "(bridle._enum() / bridle._bit_fields())")
-    text = (SPEC / "README.md").read_text()
+    text = (SPEC / "SPECIFICATION.md").read_text()
     try:
-        if bridle.render_readme(text) != text:
-            errors.append("README.md generated tables differ from the .ksy / conformance.yaml: edit those, then run `make gen`")
+        if bridle.render_spec(text) != text:
+            errors.append("SPECIFICATION.md generated tables differ from the .ksy / conformance.yaml: edit those, then run `make gen`")
     except (ValueError, KeyError) as exc:
-        errors.append(f"README.md generated tables: {exc}")
+        errors.append(f"SPECIFICATION.md generated tables: {exc}")
     for what, (pattern, known) in PROSE_REFS.items():
         for ref in sorted(set(pattern.findall(text)) - set(known())):
-            errors.append(f"README.md names unknown {what} `{ref}`")
+            errors.append(f"SPECIFICATION.md names unknown {what} `{ref}`")
 
 
-# === Versioning (README.md §10) ===
+# === Versioning (SPECIFICATION.md §10) ===
 
 # What every version keeps, development versions included, so any host can read any co-processor's
-# version (README.md §10.3): message ids, and the leading fields of the messages that carry it.
+# version (SPECIFICATION.md §10.3): message ids, and the leading fields of the messages that carry it.
 FROZEN_MSG_TYPES = {"hello": 0x01, "ready": 0x80, "error": 0x88}
 FROZEN_EMPTY_BODY = ("hello",)
 FROZEN_LEADING_FIELDS = {
@@ -246,7 +246,7 @@ def check_versioning(errors: list[str]) -> None:
 
 
 def check_migration(errors: list[str]) -> None:
-    """Every protocol release ships the step into it, or declares that none is possible (README.md §10.5)."""
+    """Every protocol release ships the step into it, or declares that none is possible (SPECIFICATION.md §10.5)."""
     from bridle import migrate, session
 
     meta, version = bridle.KSY["meta"], bridle.PROTO_VERSION
@@ -278,7 +278,7 @@ def check_migration(errors: list[str]) -> None:
 
 
 # `ready` carries one radio descriptor per radio; the size bound below is checked for a board with this many
-# (README.md §4 "Radio descriptor").
+# (SPECIFICATION.md §4 "Radio descriptor").
 LARGEST_BOARD_RADIOS = 2
 
 
@@ -361,7 +361,7 @@ def check_ready_bound(errors: list[str]) -> None:
     for name in ("fw_version", "board"):
         limits[name] = info[name].get("-max-bytes")
         if not isinstance(limits[name], int) or limits[name] <= 0:
-            errors.append(f"info {name} must state its -max-bytes (README.md §4)")
+            errors.append(f"info {name} must state its -max-bytes (SPECIFICATION.md §4)")
     if not all(isinstance(v, int) for v in limits.values()):
         return
     tlv_header = 2  # id u8 · len u8
@@ -370,7 +370,7 @@ def check_ready_bound(errors: list[str]) -> None:
                + 2 * (tlv_header + 1))  # event_queue_depth and reset_cause, one byte each
     if largest > bridle.MAX_DECODED - 4:
         errors.append(f"a `ready` with {LARGEST_BOARD_RADIOS} radios and strings at their -max-bytes is {largest} "
-                      f"bytes, over the {bridle.MAX_DECODED - 4}-byte body (README.md §2.2)")
+                      f"bytes, over the {bridle.MAX_DECODED - 4}-byte body (SPECIFICATION.md §2.2)")
 
 
 def _all_entries():
@@ -468,7 +468,7 @@ def _check_gfsk_transmissions(sc: dict, errors: list[str]) -> None:
 
 
 def _check_out_of_range_details(sc: dict, errors: list[str]) -> None:
-    """An expected `out_of_range` to a command other than set_params names a field the command has (README.md
+    """An expected `out_of_range` to a command other than set_params names a field the command has (SPECIFICATION.md
     section 2.2), by index in the .ksy: a hand-written literal cannot drift from the layout."""
     hosts = {st["host"]["seq"]: st["host"]["msg_type"] for st in sc["steps"] if "host" in st}
     for i, st in enumerate(sc["steps"]):
@@ -499,7 +499,7 @@ def _check_start_bound(sc: dict, errors: list[str]) -> None:
 
 def _check_rssi_deadlines(sc: dict, errors: list[str]) -> None:
     """A scenario's deadline for an `rssi` reply is what the example allows, never shorter than the profile's stated
-    `get_rssi` reply bound (README.md §4 and §12): a scenario must not ask for a faster reply than the bound promises.
+    `get_rssi` reply bound (SPECIFICATION.md §4 and §12): a scenario must not ask for a faster reply than the bound promises.
     A bound that is still pending constrains nothing; a scenario for `any` profile or for two is held to the largest."""
     names = {sc["profile"], *sc.get("requires_profiles", [])} - {"any"}
     bounds = []

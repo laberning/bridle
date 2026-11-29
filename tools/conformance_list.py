@@ -21,9 +21,9 @@ has one section per port:
     | C10 | not applicable | <the capability the port lacks, e.g. "the port has one radio"> | |
 
 The Release line is required and must equal the project version in pyproject.toml, so a list left over from an earlier
-release cannot pass for the next one. Every check of README section 11 (conformance.yaml) has one row per port. The
+release cannot pass for the next one. Every check of SPECIFICATION.md section 11 (conformance.yaml) has one row per port. The
 level is `hardware`, `simulator`, `not passed` or `not applicable`; the last three need a reason. `not applicable` is
-only for a check that needs a capability (README section 11 names it: a radio of the check's profile, a capability in
+only for a check that needs a capability (SPECIFICATION.md section 11 names it: a radio of the check's profile, a capability in
 the check's name, or two radios; for C10 also `concurrent_radios`, whose presence excludes it), and its reason has
 to name that capability (requirements()). This tool verifies the shape only: whether a port really passed a check, or
 really lacks the capability, is for the release review to decide, and no tool can. A row that is `not passed` does

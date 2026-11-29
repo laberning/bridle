@@ -4,7 +4,7 @@
 
 ## Context
 
-The release's conformance list has one row per port for every check of README §11, with the level `hardware`,
+The release's conformance list has one row per port for every check of SPECIFICATION.md §11, with the level `hardware`,
 `simulator` or `not passed` (ADR 0012). Many checks hold only a port that has a capability: a radio of the check's
 profile (every C check but the common ones needs an 802.15.4 radio, every F check a `gfsk_raw` radio), a capability the
 check's name gives (`cca`, `usb_cdc`), or two radios (C10). A port with an 802.15.4 radio alone has eleven checks it

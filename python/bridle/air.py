@@ -1,4 +1,4 @@
-"""The world outside the co-processor, as the conformance runner drives it (README.md §11.1).
+"""The world outside the co-processor, as the conformance runner drives it (SPECIFICATION.md §11.1).
 
 Two things live here. `AirDriver` is the reference radio: it puts frames on the air, holds a
 carrier on a channel, and reports the frames the co-processor transmitted, with times on its own
@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import bridle
 
-# 802.15.4 frame layout at 32 µs per byte (README.md §12): the frame is on the air from its
+# 802.15.4 frame layout at 32 µs per byte (SPECIFICATION.md §12): the frame is on the air from its
 # preamble's first bit to its last bit, and its SFD ends 160 µs in.
 BYTE_US = 32
 SYNC_US = (4 + 1) * BYTE_US
@@ -32,10 +32,10 @@ FCS_BYTES = 2
 IO_SFD = 0x56
 DEFAULT_LEVEL_DBM = -60  # a typical received level; what a driver sends at unless its bench says otherwise
 U32 = 1 << 32
-# gfsk_raw has no framing of its own (README.md §4): a frame is a preamble, a sync word and the bytes
+# gfsk_raw has no framing of its own (SPECIFICATION.md §4): a frame is a preamble, a sync word and the bytes
 # after it, each byte 8 bit times at the radio's bit rate.
 GFSK_BITS_PER_BYTE = 8
-# README.md §11 F3: a transmitted preamble is within this many bytes of the one asked for.
+# SPECIFICATION.md §11 F3: a transmitted preamble is within this many bytes of the one asked for.
 GFSK_PREAMBLE_TOLERANCE_BYTES = 1
 # The resolution of the co-processor's `t_us` clock, in µs: what two of its timestamps differ by at least.
 TIMESTAMP_RESOLUTION_US = 1
@@ -105,7 +105,7 @@ class GfskAirFrame:
     def measured_preamble_bytes(self) -> float:
         """The preamble as the frame's own times show it: from its start to the end of the sync word,
         less the sync word, in bytes at its bit rate (a receiver can only time the frame, not read the
-        count the transmitter was asked for; README.md §11 F3 allows ±1 byte)."""
+        count the transmitter was asked for; SPECIFICATION.md §11 F3 allows ±1 byte)."""
         return (self.sync_us - self.start_us) * self.bitrate_bps / (GFSK_BITS_PER_BYTE * 1e6) - len(self.sync)
 
     def preamble_within(self, requested_bytes: int, tolerance_bytes: int = GFSK_PREAMBLE_TOLERANCE_BYTES) -> bool:
@@ -116,14 +116,14 @@ class GfskAirFrame:
 
 
 # A port does not report when its clear-channel check sampled the channel, and its `t_main_start_us` is not held to the
-# air (README.md §3.2), so no driver of a carrier with gaps can place the check in a gap or on a frame (ADR 0009).
+# air (SPECIFICATION.md §3.2), so no driver of a carrier with gaps can place the check in a gap or on a frame (ADR 0009).
 CARRIER_POSITION_UNKNOWN = ("(the runner cannot tell whether its clear-channel check fell in a gap between the carrier's "
                             "frames or on a frame)")
 
 
 class AirDriver:
     """A reference radio. Times are µs on the driver's own clock; `to_air_us` maps a co-processor
-    `t_us` onto it, since the two clocks are not synchronized (README.md §5)."""
+    `t_us` onto it, since the two clocks are not synchronized (SPECIFICATION.md §5)."""
 
     lockstep = False  # True when time moves only through sleep_us (a simulator)
     # How far ahead of now_us() a frame, or a co-processor command with `t_main_start_us`, has to be placed
@@ -203,7 +203,7 @@ class AirDriver:
                     ) -> list[tuple[float, float, float]]:
         """Send `psdus` as a train: frame k starts at `at_us + k * spacing_us`, except the last, the
         main frame, which starts `main_gap_us` (default `spacing_us`) after the one before it. This is
-        the shape of a strobe (README.md §5), so a driver whose reference radio cannot place frames
+        the shape of a strobe (SPECIFICATION.md §5), so a driver whose reference radio cannot place frames
         that close one by one can send it as one. A train that spaced the frames closer than the
         driver can place needs the payloads before the last to be a counter that falls by one per
         frame, in a window of one or two bytes, and nothing else varying. Returns every frame's
@@ -244,7 +244,7 @@ class SimError(Exception):
 
 
 class SimSession:
-    """A simulated co-processor process driven over the control channel (README.md §11.1).
+    """A simulated co-processor process driven over the control channel (SPECIFICATION.md §11.1).
 
     Everything is lockstep: the simulator's time stands still between commands. Bridle bytes to the
     co-processor go to its stdin (link 0) and to `--link2-fd-in` (link 1); what it writes to a link

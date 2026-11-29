@@ -1,31 +1,31 @@
 # Contributing
 
-The specification is `README.md` (prose), `bridle.ksy` (byte layout and every code), `vectors.yaml` and
-`scenarios.yaml` (examples). The Python package in `python/bridle/` is the reference codec, the session
-tools and the conformance runner; the decisions behind the design are in [`docs/adr/`](docs/adr/README.md).
+The specification is `SPECIFICATION.md` (prose), `bridle.ksy` (byte layout and every code), `vectors.yaml` and
+`scenarios.yaml` (examples). `README.md` is the first page and holds no normative text. The Python package in `python/bridle/` is the reference codec, the session
+tools and the conformance runner; the decisions behind the design are in the [Architecture Decision Records](docs/adr/README.md).
 
 ## Checking a change
 
 `make check` runs everything: the Kaitai compile and a compile of the C++ parser it gives (needs `g++`), `tools/check_spec.py` (the `.ksy`, vectors, scenarios,
-conformance checks, schemas, codec and README tables agree), the Python tests, the wire guard and the names guard (both need the release
+conformance checks, schemas, codec and specification tables agree), the Python tests, the wire guard and the names guard (both need the release
 tags: `git fetch --tags`) and `yamllint`. It needs `java` (8 or later),
 Python 3.11 or later and `curl`; the pinned Kaitai compiler and a Python environment are installed under
 `build/tools/` on first use.
 
 Codes are edited only in `bridle.ksy`. After a change there or in `conformance.yaml`, `make gen` re-renders the derived files: the code tables and the conformance tables in
-`README.md`, and `vectors.yaml`. The list of conformance checks is `conformance.yaml`.
+`SPECIFICATION.md`, and `vectors.yaml`. The list of conformance checks is `conformance.yaml`.
 
 `make site` renders the specification to `build/site/` (needs Graphviz).
 
 ## What needs a release
 
 A documentation edit, a tooling change and a change to the conformance runner or the generators need nothing: commit
-and push. The version rules are in the README (section 10): the **protocol version** (`major.minor`, in
+and push. The version rules are in the specification (section 10): the **protocol version** (`major.minor`, in
 `bridle.ksy`) changes with the wire or the required behaviour, the **release version** (`major.minor.patch`, in
 `pyproject.toml`) is what a tag names. `make check` includes the wire guard (`tools/wire_guard.py`): within one
 protocol version the generated headers, the vectors and the scenarios must equal the nearest release tag's, free text
 aside. A change that makes it fail needs the next protocol minor. The guard does not read normative prose: a change to
-the text of the README that changes what a co-processor must do is the next protocol minor as well, even though no
+the text of the specification that changes what a co-processor must do is the next protocol minor as well, even though no
 check catches it.
 
 A protocol version that only renames things or corrects descriptions says so in the `.ksy` meta (`-names-only: true`)

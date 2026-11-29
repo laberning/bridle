@@ -3,7 +3,8 @@
 
 Usage: build_site.py OUTDIR
 
-OUTDIR gets index.html (README.md, the specification), adr/<name>.html for every ADR in docs/adr/,
+OUTDIR gets index.html (README.md, the first page), specification.html (SPECIFICATION.md, the specification),
+adr/<name>.html for every ADR in docs/adr/,
 diagrams.html with the per-message layout diagrams (docs/ksy_diagrams.py, needs Graphviz and the
 pinned Kaitai compiler), and the data files the specification links to (bridle.ksy, vectors.yaml,
 scenarios.yaml, conformance.yaml, the schemas). Markdown links between pages are rewritten to the pages' HTML names;
@@ -42,8 +43,11 @@ pre { padding: .7rem; overflow-x: auto; }
   a, nav a { color: #58a6ff; }
 }
 """
-NAV = '<nav><a href="{root}index.html">Specification</a><a href="{root}diagrams.html">Message diagrams</a>' \
-      '<a href="{root}adr/index.html">Decisions</a><a href="https://github.com/laberning/bridle">Source</a></nav>'
+# The Markdown pages of the repository root and the page each becomes.
+PAGES = {"README.md": "index.html", "SPECIFICATION.md": "specification.html"}
+NAV = '<nav><a href="{root}index.html">Bridle</a><a href="{root}specification.html">Specification</a>' \
+      '<a href="{root}diagrams.html">Message diagrams</a><a href="{root}adr/index.html">Architecture Decision Records</a>' \
+      '<a href="https://github.com/laberning/bridle">Source</a></nav>'
 
 
 def render(text: str) -> str:
@@ -53,19 +57,18 @@ def render(text: str) -> str:
 
 
 def rewrite_links(body: str, adr: bool) -> str:
-    """`foo.md` -> `foo.html`; from the specification `docs/adr/` -> `adr/`; from an ADR `../../x` -> `../x`."""
+    """`foo.md` -> `foo.html`, the root pages to their names in PAGES; from a root page `docs/adr/` -> `adr/` and the
+    ADR overview `docs/adr/README.md` -> `adr/index.html`; from an ADR `../../x` -> `../x`."""
     def fix(m: re.Match) -> str:
         target = m.group(1)
         if re.match(r"[a-z]+:", target) or target.startswith("#"):
             return m.group(0)
         if adr:
             target = target.replace("../../", "../")
-            if target == "../README.md" or target.endswith("/README.md") and target.count("../") == 1:
-                target = "../index.html"
         else:
             target = target.replace("docs/adr/", "adr/")
-            if target.startswith("README.md"):
-                target = target.replace("README.md", "index.html")
+            target = re.sub(r"^adr/README\.md(?=#|$)", "adr/index.html", target)
+        target = re.sub(r"^((?:\.\./)*)(README\.md|SPECIFICATION\.md)(?=#|$)", lambda p: p[1] + PAGES[p[2]], target)
         target = re.sub(r"\.md(#|$)", r".html\1", target)
         return f'href="{target}"'
     return re.sub(r'href="([^"]+)"', fix, body)
@@ -93,8 +96,9 @@ def main(argv: list[str]) -> int:
     for name in DATA_FILES:
         shutil.copy(ROOT / name, out / name)
 
-    readme = (ROOT / "README.md").read_text()
-    (out / "index.html").write_text(page(title_of(readme, "Bridle"), rewrite_links(render(readme), adr=False), ""))
+    for source, name in PAGES.items():
+        text = (ROOT / source).read_text()
+        (out / name).write_text(page(title_of(text, "Bridle"), rewrite_links(render(text), adr=False), ""))
 
     entries = []
     for path in sorted((ROOT / "docs" / "adr").glob("[0-9]*.md")):
@@ -102,8 +106,8 @@ def main(argv: list[str]) -> int:
         title = title_of(text, path.stem)
         entries.append((path.stem + ".html", title))
         (out / "adr" / f"{path.stem}.html").write_text(page(title, rewrite_links(render(text), adr=True), "../"))
-    listing = "<h1>Decisions</h1><ul>" + "".join(f'<li><a href="{n}">{html.escape(t)}</a></li>' for n, t in entries) + "</ul>"
-    (out / "adr" / "index.html").write_text(page("Decisions", listing, "../"))
+    listing = "<h1>Architecture Decision Records</h1><ul>" + "".join(f'<li><a href="{n}">{html.escape(t)}</a></li>' for n, t in entries) + "</ul>"
+    (out / "adr" / "index.html").write_text(page("Architecture Decision Records", listing, "../"))
 
     subprocess.run([sys.executable, str(ROOT / "docs" / "ksy_diagrams.py"), str(out / "diagrams")], check=True)
     svgs = sorted(p.stem for p in (out / "diagrams").glob("*.svg") if p.stem != "overview")

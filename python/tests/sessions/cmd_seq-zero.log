@@ -1,4 +1,4 @@
 # Negative session fixture for rule `cmd_seq` (bridle-session check): an `ack` with cmd_seq 0, which only the boot
-# `ready` and error(radio_fault) may carry (README.md section 2.2).
+# `ready` and error(radio_fault) may carry (SPECIFICATION.md section 2.2).
 [bridle] < 0 8000000005010001000000010e302e312e302b673161326233633402126974737962697473792d6e726635323834300318000100010000180d8fe0330794d8087d000002000f000000040110050101a335
 [bridle] < 5 8201008ca0

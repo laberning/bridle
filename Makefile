@@ -1,6 +1,6 @@
 # Bridle: the specification, its reference tools and the release artefacts.
 #
-#   make gen            re-render the README tables and vectors.yaml after an edit of bridle.ksy or conformance.yaml
+#   make gen            re-render the specification tables and vectors.yaml after an edit of bridle.ksy or conformance.yaml
 #   make check          everything that checks the repository (the Kaitai compile and the compile of the C++ parser
 #                       it gives, the spec checker, the Python tests, the wire guard, the names guard, yamllint)
 #   make release        build dist/ (the C++ headers zip, the wheel, SHA256SUMS), byte-reproducibly
@@ -26,7 +26,7 @@ KSC_TARGETS := python cpp_stl javascript
 
 check: ksc-compile spec-check python-test wire-guard names-guard yamllint
 
-# Re-render what bridle.ksy, conformance.yaml and the reference codec derive: the README tables and vectors.yaml.
+# Re-render what bridle.ksy, conformance.yaml and the reference codec derive: the specification tables and vectors.yaml.
 gen:
 	@$(TOOLS) setup
 	@$(PY) -m bridle.bridle gen-docs
@@ -46,7 +46,7 @@ ksc-compile:
 	@$(TOOLS) cxx-check $(KSC_BUILD)/cpp_stl
 
 # The read-write Python parser lets check_spec.py prove that the .ksy, vectors, scenarios, schemas,
-# reference codec and README tables agree.
+# reference codec and specification tables agree.
 spec-check: ksc-compile
 	@$(PY) tools/check_spec.py --ksy-python $(KSC_BUILD)/python
 

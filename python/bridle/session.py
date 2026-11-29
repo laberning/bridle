@@ -3,7 +3,7 @@
 
     bridle-session from-log LOG [-o OUT] [--host-version V] [--source-origin O --source-recorded-by W
                             --source-description D]
-        Read the trace lines (README.md §12.1) of a log, join split messages, check each message's
+        Read the trace lines (SPECIFICATION.md §12.1) of a log, join split messages, check each message's
         CRC and decode it with the reference codec, and write a session recording
         (session.schema.yaml) to OUT or stdout. A host command whose body does not decode is kept
         by its type number, without fields. The three --source-* options, given together, record
@@ -14,12 +14,12 @@
         Render recordings as a constexpr C++ table (cpp_gen.py) for a host's playback tests.
     bridle-session check FILE
         The session linter: test a recording, or a trace log directly, against every rule of the
-        spec a trace can show (README.md §12.1). A migrated recording is tested against the rules
+        spec a trace can show (SPECIFICATION.md §12.1). A migrated recording is tested against the rules
         of the version it was recorded at. Prints one line per violation; exit 0 when there is
         none, 1 otherwise.
     bridle-session migrate IN [-o OUT] [--to X.Y]
         Rewrite a recording for a later protocol version, one version at a time (migrate.py,
-        README.md §12.1), and validate the result.
+        SPECIFICATION.md §12.1), and validate the result.
 
 Everything about the bytes (framing, CRC, field layout, codes) and the replies each command needs
 (bridle.command_replies(), from the .ksy) comes from bridle.py, so this module holds only the trace
@@ -42,11 +42,11 @@ from ._data import data_path
 TRACE_MARK = "[bridle]"
 _TRACE_RE = re.compile(r"\[bridle\] (?P<dir>[<>]) (?P<ms>\d+) (?:(?P<part>\d+)/(?P<parts>\d+) )?(?P<hex>[0-9A-Fa-f]+)\s*$")
 _DIRS = {">": "host_to_coproc", "<": "coproc_to_host"}
-PART_HEX_DIGITS = 256  # README.md §12.1: a part carries at most 128 bytes
+PART_HEX_DIGITS = 256  # SPECIFICATION.md §12.1: a part carries at most 128 bytes
 REPLY_DEADLINE_MS = 2000  # the longest a command may wait for its reply (a boot `ready`, check C1)
-HEARTBEAT_MS = 30_000 + 2_000  # README.md §7: a host sends a command at least every 30 s; the margin is host jitter
+HEARTBEAT_MS = 30_000 + 2_000  # SPECIFICATION.md §7: a host sends a command at least every 30 s; the margin is host jitter
 
-# The first protocol version each linter rule applies to (README.md §12.1). A recording migrated from an
+# The first protocol version each linter rule applies to (SPECIFICATION.md §12.1). A recording migrated from an
 # earlier version is checked only against the rules that existed then: its host could not have known the later ones.
 RULE_SINCE = {"counter": "0.5", "unanswered": "0.5", "cmd_seq": "0.5", "ordering": "0.5", "t_us": "0.5",
               "strobe": "0.5", "retune": "0.5", "heartbeat": "0.6"}
@@ -121,7 +121,7 @@ def from_log(text: str, host_version: str | None = None, source: dict | None = N
             if direction != "host_to_coproc":
                 raise TraceError(f"line {line_no}: message {decoded.hex()} does not decode: {exc}") from exc
             # A command whose body does not match its layout is one the co-processor answers
-            # `malformed` (README.md §2.2). It stays in the conversation by its type number, like a
+            # `malformed` (SPECIFICATION.md §2.2). It stays in the conversation by its type number, like a
             # type the spec does not define, so that the answer has something to answer.
             try:
                 msg_type, seq, _ = bridle.parse_message(decoded)
@@ -375,7 +375,7 @@ class _NoAliasDumper(yaml.SafeDumper):
 def hex_problems(recording: dict) -> list[str]:
     """What is wrong with the `hex` of a recording's messages: a hex string that does not frame (a CRC that
     does not match, as after an edit by hand) or that decodes to something other than the recorded type, seq and
-    fields. A host command kept without fields because its body does not decode (README.md §12.1) must still frame."""
+    fields. A host command kept without fields because its body does not decode (SPECIFICATION.md §12.1) must still frame."""
     from . import migrate  # here, not at the top: migrate reads recordings through this module's schema
 
     problems = []

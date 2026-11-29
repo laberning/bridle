@@ -1,4 +1,4 @@
-"""The reference-radio air driver (README.md §11, §12): a second co-processor as the air of the
+"""The reference-radio air driver (SPECIFICATION.md §11, §12): a second co-processor as the air of the
 runner's air-side checks. A fake bench (bridle/testing/fake_world.py) stands in for the boards: the driver
 and the unchanged checks run against it on a fake clock, in no real time."""
 
@@ -245,7 +245,7 @@ class Carrier(unittest.TestCase):
 
 class CarrierPosition(unittest.TestCase):
     """The reference radio's carrier has gaps, and the runner cannot tell whether a port's clear-channel check fell in
-    one (README.md §11, ADR 0009): the clause says so and claims no more."""
+    one (SPECIFICATION.md §11, ADR 0009): the clause says so and claims no more."""
 
     def test_a_transmission_during_the_reference_carrier_is_not_placed_in_a_gap_or_a_frame(self):
         _, driver, bench = _bench()
@@ -258,7 +258,7 @@ class CarrierPosition(unittest.TestCase):
 
 class StepsBeforeTheTx(unittest.TestCase):
     """The steps before a `tx` (power) take as long as the link: the lead of a frame asked for "as soon as
-    possible" starts after them, not before (README.md §5, the radio refuses a first frame already due)."""
+    possible" starts after them, not before (SPECIFICATION.md §5, the radio refuses a first frame already due)."""
 
     SLOW_REPLY_S = 0.038  # a set_params over the USB link, as measured on a bench
 
@@ -333,7 +333,7 @@ class StepsBeforeTheTx(unittest.TestCase):
 
 class LongTrains(unittest.TestCase):
     """A train's first frame, not its main frame, decides when the `tx` is sent: the radio refuses a train that could
-    not begin on time (README.md §5)."""
+    not begin on time (SPECIFICATION.md §5)."""
 
     def test_the_carrier_of_five_signal_readings_is_sent_in_time_for_its_first_frame(self):
         world, driver, bench = _bench()

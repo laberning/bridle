@@ -82,6 +82,18 @@ class Ksy(unittest.TestCase):
                          ["bridle.ksy: `enums.error_code` differs in more than its names",
                           "bridle.ksy: `enums.phy_profile` differs in more than its names"])
 
+    def test_a_value_that_gained_a_description_is_no_difference(self):
+        """`0: {id: not_checked, doc: ...}` and `0: not_checked` are one entry."""
+        new = renamed_by_hand()
+        new["enums"]["fcs_state"][0] = {"id": "not_checked", "doc": "the profile has no radio FCS"}
+        self.assertEqual(names_guard.ksy_differences(OLD_KSY, new, TABLE), [])
+
+    def test_a_described_value_with_a_new_name_is_named(self):
+        new = renamed_by_hand()
+        new["enums"]["fcs_state"][0] = {"id": "unchecked", "doc": "the profile has no radio FCS"}
+        self.assertEqual(names_guard.ksy_differences(OLD_KSY, new, TABLE),
+                         ["bridle.ksy: `enums.fcs_state` differs in more than its names"])
+
     def test_a_field_that_keeps_its_old_name_is_named(self):
         new = renamed_by_hand()
         new["types"]["strobe"]["seq"][1]["id"] = "template"

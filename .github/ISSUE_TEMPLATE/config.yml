@@ -1,0 +1,8 @@
+---
+# Problems with the devices belong in Home IO Control, whichever part causes them; this repository takes only
+# errors and gaps in the specification.
+blank_issues_enabled: true
+contact_links:
+  - name: A device does not work, or a question about using the 2.4 GHz support
+    url: https://github.com/laberning/home_io_control/issues/new/choose
+    about: Open it in Home IO Control, whichever part causes the problem. Open an issue here only for an error or a gap in the specification.

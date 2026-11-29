@@ -4,7 +4,7 @@ $schema: https://json-schema.org/draft/2020-12/schema
 $id: https://laberning.github.io/bridle/session.schema.yaml
 title: Bridle session recording
 description: One recorded host <-> co-processor conversation, as bridle-session from-log builds it
-  from a trace (README.md §12.1). `hex` is what was on the link; `msg_type`, `seq` and `fields` are
+  from a trace (SPECIFICATION.md §12.1). `hex` is what was on the link; `msg_type`, `seq` and `fields` are
   decoded from it with the reference codec, field and enum names as in bridle.ksy.
 type: object
 required: [protocol, header, messages]
@@ -63,7 +63,7 @@ properties:
         type: string
   migrated:
     description: Present when `bridle-session migrate` rewrote the recording for a later protocol version
-      (README.md §12.1). The original file stays in version control; its SHA-256 identifies it.
+      (SPECIFICATION.md §12.1). The original file stays in version control; its SHA-256 identifies it.
     type: object
     required: [from, steps, tool, original_sha256]
     additionalProperties: false

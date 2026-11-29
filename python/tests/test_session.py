@@ -1,4 +1,4 @@
-"""Session recordings and the session linter (python/bridle/session.py, README.md §12.1).
+"""Session recordings and the session linter (python/bridle/session.py, SPECIFICATION.md §12.1).
 
 Positive cases are the spec's own scenarios rendered as traces (scenario_traces.py): a conforming
 co-processor's conversation must lint clean. Negative cases are the fixtures in sessions/, one per
@@ -24,15 +24,15 @@ from . import scenario_traces
 
 SESSIONS = Path(__file__).resolve().parent / "sessions"
 SCHEMA = yaml.safe_load((bridle.KSY_PATH.parent / "session.schema.yaml").read_text())
-README = bridle.README_PATH.read_text()
+SPEC_TEXT = bridle.SPEC_PATH.read_text()
 
 
-def _readme_section_12_1() -> str:
-    return README[README.index("### 12.1"):]
+def _spec_section_12_1() -> str:
+    return SPEC_TEXT[SPEC_TEXT.index("### 12.1"):]
 
 
-def _readme_rules() -> set[str]:
-    return set(re.findall(r"^\| `([a-z_]+)` \| ", _readme_section_12_1(), re.M)) - {"[bridle]"}
+def _spec_rules() -> set[str]:
+    return set(re.findall(r"^\| `([a-z_]+)` \| ", _spec_section_12_1(), re.M)) - {"[bridle]"}
 
 
 SOURCE = {"origin": "synthetic-bootstrap", "recorded_by": "a test", "description": "boot and one tx"}
@@ -179,7 +179,7 @@ class NegativeFixtures(unittest.TestCase):
 
     def test_every_documented_rule_has_a_fixture(self):
         # `<rule>.log`, and `<rule>-<variant>.log` for a rule with more than one way to be broken
-        self.assertEqual(_readme_rules(), {p.stem.split("-")[0] for p in SESSIONS.glob("*.log")})
+        self.assertEqual(_spec_rules(), {p.stem.split("-")[0] for p in SESSIONS.glob("*.log")})
 
     def test_a_second_reply_and_a_reply_of_the_wrong_type_are_each_reported(self):
         for name, wanted in (("cmd_seq-second-reply", "second reply"), ("cmd_seq-wrong-reply", "answers rx_on")):
@@ -193,8 +193,8 @@ class NegativeFixtures(unittest.TestCase):
 
 
 class TraceFormat(unittest.TestCase):
-    def test_readme_examples_parse(self):
-        blocks = re.findall(r"```\n(\[bridle\].*?)```", _readme_section_12_1(), re.S)
+    def test_spec_examples_parse(self):
+        blocks = re.findall(r"```\n(\[bridle\].*?)```", _spec_section_12_1(), re.S)
         recording = session.from_log("".join(blocks))
         self.assertEqual([m["msg_type"] for m in recording["messages"]], ["get_rssi", "rssi", "log"])
         self.assertEqual(len(bytes.fromhex(recording["messages"][2]["hex"])), 145)
@@ -290,7 +290,7 @@ def _get_stats(ms: int, seq: int) -> str:
 
 
 class Heartbeat(unittest.TestCase):
-    """The host sends a command at least every 30 s (README.md §7); 2 s of margin."""
+    """The host sends a command at least every 30 s (SPECIFICATION.md §7); 2 s of margin."""
 
     def _rules(self, *lines: str) -> list[str]:
         return [v.rule for v in session.check(session.from_log("\n".join(lines) + "\n"))]
@@ -326,7 +326,7 @@ class Heartbeat(unittest.TestCase):
 
 
 class Takeover(unittest.TestCase):
-    """The `ready` that answers a taking `hello` restarts the message counter at 0 and is not a boot (README.md §2.1)."""
+    """The `ready` that answers a taking `hello` restarts the message counter at 0 and is not a boot (SPECIFICATION.md §2.1)."""
 
     def _lines(self, counter: int) -> list[str]:
         return [_ready(0, 0, 0, "pin"), _get_stats(100, 1), _stats(105, 1, 1),
@@ -379,8 +379,8 @@ class SinceFilter(unittest.TestCase):
         recording["migrated"] = {"from": "0.5", "steps": ["0.5->0.6"], "tool": "t", "original_sha256": "0" * 64}
         self.assertEqual({v.rule for v in session.check(recording)}, {"strobe"})
 
-    def test_the_readme_table_states_the_same_since_as_the_linter(self):
-        rows = dict(re.findall(r"^\| `([a-z_]+)` \| ([0-9.]+) \| ", _readme_section_12_1(), re.M))
+    def test_the_spec_table_states_the_same_since_as_the_linter(self):
+        rows = dict(re.findall(r"^\| `([a-z_]+)` \| ([0-9.]+) \| ", _spec_section_12_1(), re.M))
         self.assertEqual(rows, session.RULE_SINCE)
 
 

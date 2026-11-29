@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bridle conformance runner (README.md §11 and §12).
+"""Bridle conformance runner (SPECIFICATION.md §11 and §12).
 
     bridle-conformance --port /dev/ttyACM0 [--baud 1000000]   a co-processor on a serial port
     bridle-conformance --port DUT --ref-port REF [--port2 DUT2]
@@ -10,7 +10,7 @@
     bridle-conformance --exec CMD [ARG...]                    a co-processor as a subprocess speaking
                                                           Bridle on its stdin/stdout (a simulator)
     bridle-conformance --sim CMD [ARG...]                     a simulated co-processor run in lockstep over
-                                                          its control channel (README.md §11.1): it
+                                                          its control channel (SPECIFICATION.md §11.1): it
                                                           drives the air too, so every check and
                                                           scenario that needs air runs
     bridle-conformance --offline                              only the checks that need no co-processor
@@ -34,7 +34,7 @@ latency allowed on top of every scenario deadline, default 20; 0 under --sim), -
 (the co-processor is a release build: check C8 also requires that it sends no `info` or `debug`
 log).
 
-Runs every check of conformance.yaml (README.md §11) and every scenario of scenarios.yaml that the link can
+Runs every check of conformance.yaml (SPECIFICATION.md §11) and every scenario of scenarios.yaml that the link can
 drive, and prints one line per check and scenario: PASS, FAIL with the reason, or SKIP with the
 reason (most often: the check needs a reference radio on the air, which --sim and --ref-port provide;
 the scenarios with air traffic need frames placed to the µs, which only --sim does).
@@ -295,7 +295,7 @@ class SimLink(Link):
 
     @property
     def can_close_port(self) -> bool:
-        return self.index == 1  # the simulator's link 1 is USB-like (README.md §11.1)
+        return self.index == 1  # the simulator's link 1 is USB-like (SPECIFICATION.md §11.1)
 
     def close_port(self) -> None:
         self.sim.link_close(self.index)
@@ -325,7 +325,7 @@ class Peer:
         self.recording: list[dict] = []
         self.next_seq = 1
         self.bad_frames = 0
-        self.last_command_at: float | None = None  # the link's clock when the last command went out (README.md §7)
+        self.last_command_at: float | None = None  # the link's clock when the last command went out (SPECIFICATION.md §7)
 
     def _record(self, direction: str, decoded: bytes, msg: str | int, seq: int, fields: dict, at: float) -> None:
         if isinstance(msg, str):
@@ -491,7 +491,7 @@ def _link_answers(peer: Peer) -> bool:
     return False
 
 
-# === Checks (README.md §11) ===
+# === Checks (SPECIFICATION.md §11) ===
 
 class CheckFailed(Exception):
     pass
@@ -542,7 +542,7 @@ class _Shot:
 
 
 class RefRadioAirDriver(air.AirDriver):
-    """The air of a bench with a second co-processor as the reference radio (README.md §11, §12).
+    """The air of a bench with a second co-processor as the reference radio (SPECIFICATION.md §11, §12).
 
     The reference radio is any Bridle co-processor with an 802.15.4 radio that offers `strobe` and
     `at_time`, on its own link (`ref`). The driver runs its radio at the I/O SFD, listening on
@@ -834,7 +834,7 @@ class RefRadioAirDriver(air.AirDriver):
     # === Frames ===
 
     def _check_room(self, shot: _Shot) -> None:
-        """Refuse a shot the reference radio could not place, before it is sent (README.md §5, "Parameter
+        """Refuse a shot the reference radio could not place, before it is sent (SPECIFICATION.md §5, "Parameter
         limits"): its first frame must start after the command can reach it, and the train must fit the limits
         of `count · period_ns` and of `t_main_start_us` with room to send the `tx` in time for the first frame."""
         now = self.now_us()
@@ -958,7 +958,7 @@ class RefRadioAirDriver(air.AirDriver):
     @staticmethod
     def _require_robust_counter(frames, offset, width, period_ns, gap_ns, adjust) -> None:
         """A strobe's counter is read off the slot's start time, which the co-processor rounds to a whole µs
-        (README.md §5), so one whose slot sits exactly on a multiple of the counter's unit may come out one
+        (SPECIFICATION.md §5), so one whose slot sits exactly on a multiple of the counter's unit may come out one
         short. Counts what the counter would say when the start is rounded either way: it must be the
         payloads' counter."""
         for k, frame in enumerate(frames):
@@ -1080,7 +1080,7 @@ class CarrierHook:
     """A transmitter the runner does not know, driven by a command line (`--ref-cmd`): the runner appends the
     frequency in Hz and `start` or `stop` to it. `start` returns once a carrier is on the air on that frequency
     and the carrier stays until `stop` with the same frequency. The runner names no board, script or project;
-    the level at the co-processor is the operator's to set (README.md §11)."""
+    the level at the co-processor is the operator's to set (SPECIFICATION.md §11)."""
 
     TIMEOUT_S = 30.0
 
@@ -1112,7 +1112,7 @@ class CarrierHook:
 
 @dataclass(frozen=True)
 class Sighting:
-    """One transmission on the channel that an external watcher reported (README.md §11)."""
+    """One transmission on the channel that an external watcher reported (SPECIFICATION.md §11)."""
     t_s: float  # seconds after the watcher's `start` returned, on the watcher's clock
     level_dbm: float
 
@@ -1121,7 +1121,7 @@ class WatchHook:
     """A receiver the runner does not know, driven by a command line (`--watch-cmd`): the runner appends the
     frequency in Hz and `start` or `stop` to it. `start` returns once the watcher listens on that frequency; `stop`
     returns once it has stopped and prints its report, one JSON object per transmission on the channel, then a last
-    line `{"transmissions": N}` (README.md §11). The runner names no device, script or project and trusts the
+    line `{"transmissions": N}` (SPECIFICATION.md §11). The runner names no device, script or project and trusts the
     watcher's times to `TOLERANCE_S` only: it counts the sightings inside the window between the two calls, widened
     by that, and never places one."""
 
@@ -1206,9 +1206,9 @@ class ExternalAirDriver(air.AirDriver):
 
     carrier_attempts = 3  # an external transmitter's carrier may have gaps
     sends_gfsk = hears_gfsk = False  # a carrier is all it gives
-    carrier_is_receivable = False  # it may be unmodulated, which no 802.15.4 receiver takes for a frame (README.md §11)
+    carrier_is_receivable = False  # it may be unmodulated, which no 802.15.4 receiver takes for a frame (SPECIFICATION.md §11)
     latency_slack_us = 20_000  # what a serial link adds to a reply time the runner measures
-    power_overshoot_db = 10  # the carrier may be this much stronger than the check asks (README.md §11)
+    power_overshoot_db = 10  # the carrier may be this much stronger than the check asks (SPECIFICATION.md §11)
 
     def __init__(self, hook: CarrierHook, clock=time.monotonic, sleep=time.sleep):
         self.hook, self.clock, self.sleep = hook, clock, sleep
@@ -1413,7 +1413,7 @@ def check_c5(peer: Peer) -> str:
     setup = next(v for v in _vectors() if v["name"] == PROFILE_SETUP_VECTOR[profile])["fields"]["params"]
     ack, errors = peer.request("set_params", {"radio": index, "params": setup}, "params_ack")
     _require(ack is not None and not errors, f"radio {index} refuses the {profile} setup of its vector")
-    unknown_id = 0x7F  # reserved for this spec (README.md §4), so no co-processor may know it
+    unknown_id = 0x7F  # reserved for this spec (SPECIFICATION.md §4), so no co-processor may know it
     # The profile TLV comes first, as the spec asks; when the unknown TLV refuses the whole set_params, the profile
     # reset that would have applied is not: the radio stays configured and `rx_on` is accepted.
     refused = [{"id": "phy_profile", "value": profile}, {"id": unknown_id, "raw": "00"},
@@ -1621,7 +1621,7 @@ def check_c6(_peer: Peer | None) -> str:
     return f"{len(_vectors())} vectors"
 
 
-# === Checks that need the air (README.md §11, §11.1) ===
+# === Checks that need the air (SPECIFICATION.md §11, §11.1) ===
 
 CH20, CH25, CH15 = bridle.CH20, bridle.CH25, bridle.CH15
 OTHER_SFD = 0xA7  # the standard 802.15.4 SFD, which a radio set to 0x56 must ignore
@@ -1630,10 +1630,10 @@ DRAIN_QUIET_US = 20_000
 DRAIN_MAX_US = 2_000_000
 FLOOD_MIN_FRAMES = 64  # C4 and C8 send at least this many frames, and four queues' worth
 FLOOD_SPACING_US = 1_000
-FLOOD_LATE_COMMANDS = 8  # C4 and C8 send this many commands behind the flood: more replies than any reserve holds (README.md §6)
-DEFAULT_QUEUE_DEPTH = 16  # `event_queue_depth` when `ready` does not say (README.md §4)
+FLOOD_LATE_COMMANDS = 8  # C4 and C8 send this many commands behind the flood: more replies than any reserve holds (SPECIFICATION.md §6)
+DEFAULT_QUEUE_DEPTH = 16  # `event_queue_depth` when `ready` does not say (SPECIFICATION.md §4)
 MAX_STROBE_JITTER_US = 50  # Q4: the largest `strobe_jitter_us` a radio may advertise (in its radio descriptor)
-START_LATENCY_US = 1_000  # README.md §5
+START_LATENCY_US = 1_000  # SPECIFICATION.md §5
 THEN_RX_TURNAROUND_US = profile_entry(IEEE_154)["-then-rx-turnaround-us"]  # Q5: the reply's start after the main frame's end
 SCAN_TRIALS = 30  # Q7
 RANDOM_PHASE_SEED = 0x5EED  # the seed of every check that places its frames at random phase (Q7, F7, C3, the forced retune of Q10 and F10)
@@ -1642,7 +1642,7 @@ CCA_FREQ_HZ = 2_440_000_000  # channel 18, not among the scan's frequencies
 F868_CH2 = bridle.F868_CH2  # the io 868 MHz command channel, where the gfsk_raw checks work
 F5_SYNC_TIMEOUT_US = 20_000  # F5: short, so the check does not wait for a long one
 F5_PREAMBLE_BYTES = 40  # F5: 8.3 ms at 38.4 kb/s: over before the timeout, so one abort follows
-F7_PREAMBLE_BYTES = 1024  # F7 and F4's wake-up: the long preamble of README.md §5
+F7_PREAMBLE_BYTES = 1024  # F7 and F4's wake-up: the long preamble of SPECIFICATION.md §5
 F7_SYNC_TIMEOUT_US = 250_000  # F7: a 1024-byte preamble lasts 213 ms; a shorter timeout restarts the receiver inside it and may miss the sync word, which is not what the check is about
 F8_THRESHOLD_DBM = -90  # F8: the 868 MHz threshold of an io-homecontrol host (`lbt_rssi_threshold_dbm`)
 
@@ -1715,7 +1715,7 @@ def _vector(name: str) -> dict:
 
 
 # How long a radio gets to be listening after the `ack` of an `rx_on` or `rx_scan`: the largest `-rx-on-latency-us` of a
-# profile (README.md §4) plus the link margin. The ack comes when the command passed its checks; a frame that starts
+# profile (SPECIFICATION.md §4) plus the link margin. The ack comes when the command passed its checks; a frame that starts
 # before the receiver has ramped up is not heard.
 LINK_MARGIN_S = 0.02  # what a real link and a reference radio add to the profile's own bound
 LISTEN_SETTLE_S = max(e["-rx-on-latency-us"] for e in bridle._enum_entries("phy_profile").values()) / 1e6 + LINK_MARGIN_S
@@ -1914,7 +1914,7 @@ def _flood(bench: Bench, radio: Radio154) -> tuple[int, list[Message], int, list
     """Stop the host draining, send a hello and a get_stats, put more frames on the air than the queue holds, send
     `FLOOD_LATE_COMMANDS` more get_stats behind them, and resume: (frames sent, everything received, hello's seq, the
     seqs of the get_stats). The late commands find the queue full of events and more replies waiting than a
-    co-processor reserves, so each reply needs a slot the events must give up (README.md §6)."""
+    co-processor reserves, so each reply needs a slot the events must give up (SPECIFICATION.md §6)."""
     frames = min(max(FLOOD_MIN_FRAMES, 4 * radio.queue_depth), 255)  # one counter byte per frame
     bench.peer.link.hold(True)
     hello = bench.peer.send("hello", {})
@@ -2057,13 +2057,13 @@ def _rssi_carrier_us(air_driver: air.AirDriver) -> int:
     return SETTLE_US + (RSSI_READINGS - 1) * (RSSI_SPACING_US + RSSI_REPLY_ALLOWANCE_US + int(air_driver.latency_slack_us))
 
 
-# The lower-edge rule (README.md §11, Q10 and F10) in one number: how many of a case's readings, the first excepted, may
+# The lower-edge rule (SPECIFICATION.md §11, Q10 and F10) in one number: how many of a case's readings, the first excepted, may
 # fall below the window's lower edge. The reference carrier is a strobe of frames with a gap of about 60 µs between two,
 # so a reading that lands in a gap reads quiet however fresh it is (ADR 0009): one of five may.
 RSSI_LATER_READINGS_BELOW_ALLOWED = 1
 
 
-# The forced retune case of Q10 and F10 (README.md §11): how often it is taken when the forced `rx_on` found no reception
+# The forced retune case of Q10 and F10 (SPECIFICATION.md §11): how often it is taken when the forced `rx_on` found no reception
 # in progress to abort. The reference radio's carrier is a strobe of 32-byte frames: 1280 µs of airtime (SHR 160 µs, PHR,
 # PSDU and FCS) in a 1340 µs period. A reception is in progress from the SFD's end to the last bit, 1120 µs of each
 # period, so a command at a random instant finds none in 220 / 1340 = 16.4 % of attempts, and a correct port fails 5 such
@@ -2097,7 +2097,7 @@ def forced_retune_fault(events: list[Message], radio: int, freq_hz: int, ack_seq
 
 
 def lower_edge_fault(levels: list[int], lower_dbm: int) -> str | None:
-    """The lower-edge half of the reading rule (README.md §11), or None when it holds: the first reading, taken right
+    """The lower-edge half of the reading rule (SPECIFICATION.md §11), or None when it holds: the first reading, taken right
     after the event under test, is at or above the window's lower edge, and so are all later ones but
     `RSSI_LATER_READINGS_BELOW_ALLOWED`. The first shows the reading is fresh; a port whose later readings go stale
     has more than one below, while a gap in the carrier costs one."""
@@ -2111,7 +2111,7 @@ def lower_edge_fault(levels: list[int], lower_dbm: int) -> str | None:
 
 
 def signal_reading_fault(levels: list[int], lower_dbm: int, upper_dbm: int) -> str | None:
-    """The rule for a series of `get_rssi` levels taken one after the other against a carrier (README.md §11, Q10 and
+    """The rule for a series of `get_rssi` levels taken one after the other against a carrier (SPECIFICATION.md §11, Q10 and
     F10), or None when it holds. The lower edge: `lower_edge_fault()`. The median of all levels (an odd number) must
     be at or below the upper edge: a foreign signal that lifts a few readings cannot fail a correct port, one that
     returns nonsense does."""
@@ -2127,7 +2127,7 @@ def signal_reading_fault(levels: list[int], lower_dbm: int, upper_dbm: int) -> s
 
 
 def quiet_reading_fault(levels: list[int], threshold_dbm: int) -> str | None:
-    """The rule for a series of `get_rssi` levels taken on a quiet channel (README.md §11, Q10 and F10), or None when
+    """The rule for a series of `get_rssi` levels taken on a quiet channel (SPECIFICATION.md §11, Q10 and F10), or None when
     it holds: the median of the levels (an odd number) is below the threshold, so a foreign signal that lifts a
     reading or two cannot fail a correct port, while a port that reads loud on a quiet channel does."""
     if len(levels) % 2 == 0:
@@ -2148,7 +2148,7 @@ def _attempts_clause(what: str, failed: list[str], allowed: int) -> str:
 
 
 class _Attempts:
-    """The attempts of one case that a carrier's gaps may make retry (README.md §11): Q8, F8, Q10 and F10 each give a
+    """The attempts of one case that a carrier's gaps may make retry (SPECIFICATION.md §11): Q8, F8, Q10 and F10 each give a
     case `allowed` tries (the driver's `carrier_attempts`) and report how many it took and why each earlier one failed.
     A retry is not a failure of the port, so the report is part of the result, passing or failing."""
 
@@ -2232,7 +2232,7 @@ def _quiet_air_record(bench: Bench, radio: Radio154 | RadioGfsk, freqs: list[int
 
 def _get_rssi(bench: Bench, radio: Radio154, prelude=None, seen: list[Message] | None = None) -> tuple[int, float]:
     """Send `get_rssi` (right after what `prelude` sends, without waiting for it): the level in the reply, and
-    the µs from the command to the reply as the host sees them (the bound of README.md §4 adds the link's own transit).
+    the µs from the command to the reply as the host sees them (the bound of SPECIFICATION.md §4 adds the link's own transit).
     Every message that arrives before the reply is appended to `seen` when it is given."""
     peer = bench.peer
     if prelude is not None:
@@ -2253,7 +2253,7 @@ def _get_rssi(bench: Bench, radio: Radio154, prelude=None, seen: list[Message] |
 
 def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other: int, threshold_dbm: int, *,
                    carrier, transmit) -> str:
-    """Conformance of `get_rssi` (README.md §3.1) on one radio: with the reference radio holding a carrier on the
+    """Conformance of `get_rssi` (SPECIFICATION.md §3.1) on one radio: with the reference radio holding a carrier on the
     frequency, the readings taken right after a retune, right after a send and on a channel listened on for a long time
     must hold signal_reading_fault()'s rule, a quiet channel quiet_reading_fault()'s, and each reply must come within the profile's bound. The carrier is on when the command arrives,
     so a level taken before the command (a cache, or "no reading yet") shows as quiet or as a level that is no level.
@@ -2325,7 +2325,7 @@ def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other
 
     def during_scan() -> list[tuple[int, float]]:
         # A scan over the one frequency: the reading is of the frequency the scan is on, which a scan over several
-        # could not tell the host (README.md §3.1), and it must still be a reading of the carrier. The scan starts
+        # could not tell the host (SPECIFICATION.md §3.1), and it must still be a reading of the carrier. The scan starts
         # from the other, quiet frequency and before the carrier, so it waits for no frame (an `rx_scan` that
         # arrives during one starts after it, §3.1): neither a frame left over from the previous case on `freq` nor
         # the carrier, which an external transmitter has on the air before the command, holds it back.
@@ -2368,7 +2368,7 @@ def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other
         fault = forced_retune_fault(seen, radio.index, freq, sent[0])
         if fault is None or fault == NOTHING_IN_PROGRESS:
             return fault  # judged and held, or not judged and taken again
-        raise CheckFailed(f"{fault} (README.md §3.1)")  # a fault of the port fails the case at once, never retried
+        raise CheckFailed(f"{fault} (SPECIFICATION.md §3.1)")  # a fault of the port fails the case at once, never retried
 
     # The forced case runs first, with the events its verdict needs on (`rx_start`, every `rx_frame`, a bad one included,
     # and `rx_abort`), and off again after it, as after the boot, so that the other cases see no event traffic. A case
@@ -2384,7 +2384,7 @@ def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other
     _set_event_mask(bench.peer, ())
     forced.require(len(forced.failed) < forced.allowed,
                    f"a forced rx_on during a reception: none of {forced.allowed} attempts found a reception in progress "
-                   f"to abort (README.md §3.1)")
+                   f"to abort (SPECIFICATION.md §3.1)")
     if bound_us is not None:
         for reply_us in forced_replies_us:
             _require(reply_us <= bound_us + bench.air.latency_slack_us,
@@ -2440,7 +2440,7 @@ def _rssi_readings(bench: Bench, radio: Radio154, profile: str, freq: int, other
 
 
 def check_q10(bench: Bench) -> str:
-    """Signal reading: `get_rssi` is a fresh reading (README.md §3.1), taken after the command arrives, with the
+    """Signal reading: `get_rssi` is a fresh reading (SPECIFICATION.md §3.1), taken after the command arrives, with the
     receiver listening, on an 802.15.4 radio."""
     radio = _boot_154(bench)
     threshold = _vector("tx_cca")["cca_threshold_dbm"]
@@ -2468,7 +2468,7 @@ def _link_in_use(bench: Bench, host: Peer, other: Peer, radio: Radio154) -> None
     _require(not other.take(), "events arrived on the link that is not the host link")
 
 
-CLAIM_EXPIRY_S = 60  # README.md §2.1: a host link expires after 60 s without a valid command
+CLAIM_EXPIRY_S = 60  # SPECIFICATION.md §2.1: a host link expires after 60 s without a valid command
 RELEASE_SETTLE_US = 50_000  # what a close may still take to stop a transmission, plus the links' latency
 FIRST_HALF_S = CLAIM_EXPIRY_S // 2  # silence after which a `hello` on the other link must still be refused
 
@@ -2501,7 +2501,7 @@ def _take_over(bench: Bench, taker: Peer, old: Peer | None, radio: Radio154) -> 
 
 
 def _soft_reset_and_wait_for_boot(bench: Bench, resetter: Peer, speaker: Peer) -> None:
-    """`resetter` sends `soft_reset`, and nothing more is sent until the co-processor has booted (README.md §2.2):
+    """`resetter` sends `soft_reset`, and nothing more is sent until the co-processor has booted (SPECIFICATION.md §2.2):
     the boot `ready` on a UART, and on USB the `ready` of the reopened port with its `hello` answered, both of which
     wait_boot_ready() waits for on `speaker`, the link that speaks next. What arrived meanwhile is then discarded."""
     resetter.send("soft_reset", {})
@@ -2668,7 +2668,7 @@ def check_c8(bench: Bench) -> str:
     return f"{dropped} log(s) dropped and counted, {delivered} rx_frame kept, replies intact"
 
 
-# === gfsk_raw checks (README.md §11, F2 to F8) ===
+# === gfsk_raw checks (SPECIFICATION.md §11, F2 to F8) ===
 
 @dataclass
 class RadioGfsk(Radio154):
@@ -2871,10 +2871,10 @@ def check_f7(bench: Bench) -> str:
 def check_f8(bench: Bench) -> str:
     """Clear-channel check: as Q8, with a `gfsk_raw` carrier (a preamble with no sync word) from the reference
     radio or the external transmitter. At or above the threshold `error(channel_busy)` with a plausible level and
-    nothing on the air; on a quiet channel the frame is sent. The start latency is recorded, not judged (README.md §5
+    nothing on the air; on a quiet channel the frame is sent. The start latency is recorded, not judged (SPECIFICATION.md §5
     and its scenario `gfsk_cca_busy_and_clear` bound it for a simulator; a chip's own value is a measurement). A
     reference radio that receives `gfsk_raw` watches the air; without one, the external watcher (`--watch-cmd`)
-    does, and judges the counts of README.md §11 (no transmission while busy, exactly one on the quiet channel, by
+    does, and judges the counts of SPECIFICATION.md §11 (no transmission while busy, exactly one on the quiet channel, by
     count and not decoded): not observed is never a pass."""
     radio = _boot_gfsk(bench)
     _require(radio.caps.get("cca"), "the radio does not offer cap cca")
@@ -2986,7 +2986,7 @@ def _vectors() -> list[dict]:
     return yaml.safe_load(data_path("vectors.yaml").read_text())["vectors"]
 
 
-# === Scenario player (README.md §12) ===
+# === Scenario player (SPECIFICATION.md §12) ===
 
 def scenario_skip_reason(scenario: dict, air_driver: air.AirDriver | None) -> str | None:
     """Why this runner cannot play a scenario, or None. A scenario with air frames or expected
@@ -3135,7 +3135,7 @@ def play_lockstep(peer: Peer, air_driver: air.AirDriver, scenario: dict) -> str:
 
 def _put_on_air(air_driver: air.AirDriver, scenario: dict, step: dict, start_us: float) -> None:
     """The `air` step of a scenario on the simulated air, after checking that the step's own `sync_us` and
-    `end_us` are what the profile's timing makes of the frame (README.md §12)."""
+    `end_us` are what the profile's timing makes of the frame (SPECIFICATION.md §12)."""
     frame, t = step["air"], step["t_us"]
     if "psdu_hex" in frame:
         air_driver.send(frame["freq_hz"], bytes.fromhex(frame["psdu_hex"]), at_us=start_us + t,
@@ -3402,12 +3402,12 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--ref-cmd", type=shlex.split, metavar="COMMAND",
                         help="an external transmitter that holds a carrier, with --port (alone, or besides --ref-port, "
                              "which then keeps the 802.15.4 frames): the runner calls COMMAND FREQ_HZ start, which "
-                             "returns once the carrier is on the air, and COMMAND FREQ_HZ stop; README.md section 11")
+                             "returns once the carrier is on the air, and COMMAND FREQ_HZ stop; SPECIFICATION.md section 11")
     parser.add_argument("--watch-cmd", type=shlex.split, metavar="COMMAND",
                         help="an external watcher of the co-processor's transmissions, with --port: the runner calls "
                              "COMMAND FREQ_HZ start, which returns once it listens, and COMMAND FREQ_HZ stop, which "
                              "prints one JSON object per transmission it saw and a last line with their count; it "
-                             "stands in for a reference radio that receives gfsk_raw in check F8; README.md section 11")
+                             "stands in for a reference radio that receives gfsk_raw in check F8; SPECIFICATION.md section 11")
     parser.add_argument("--checks", type=lambda s: s.split(","))
     parser.add_argument("--scenarios", type=lambda s: s.split(","))
     parser.add_argument("--slack-ms", type=float, default=None,

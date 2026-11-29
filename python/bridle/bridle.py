@@ -10,7 +10,7 @@ as a known-good peer.
 Usage:
     bridle gen-vectors [OUT]   write vectors.yaml (default: the one next to the .ksy, the repository root in a checkout)
     bridle gen-json OUT        write the same vectors as JSON
-    bridle gen-docs            rewrite the generated tables in README.md from the .ksy and conformance.yaml
+    bridle gen-docs            rewrite the generated tables in SPECIFICATION.md from the .ksy and conformance.yaml
     bridle gen-cpp-protocol OUT
                                   write the C++ enum header (cpp_gen.py)
     bridle gen-cpp-vectors OUT
@@ -42,8 +42,8 @@ MAX_DECODED = 255  # msg_type + seq + body + crc
 # === Enumerations: read from bridle.ksy, never written here ===
 #
 # The .ksy is the only place an enum value, a bit position or a code table's text is written.
-# This module derives its tables from it at import, `gen-docs` renders the README tables from it,
-# and check_spec.py fails if either is hand-edited (see README.md "Single source of truth").
+# This module derives its tables from it at import, `gen-docs` renders the specification tables from it,
+# and check_spec.py fails if either is hand-edited (see SPECIFICATION.md "Single source of truth").
 
 KSY_PATH = data_path("bridle.ksy")
 KSY = yaml.safe_load(KSY_PATH.read_text())
@@ -53,7 +53,7 @@ PROTO_MAJOR, PROTO_MINOR = (int(part) for part in PROTO_VERSION.split("."))
 
 def version_accepted(host: tuple[int, int], coproc: tuple[int, int]) -> bool:
     """True when a host speaking protocol `host` ("major", "minor") accepts a co-processor that reports `coproc`
-    in its `ready` (README.md §10.2). While the major version is 0 both numbers must be equal; from 1 on the
+    in its `ready` (SPECIFICATION.md §10.2). While the major version is 0 both numbers must be equal; from 1 on the
     majors must be equal and any minor, older or newer, is accepted. Pure: the versions are passed in, so the
     1.x rule is testable before a 1.0 exists."""
     if host[0] != coproc[0]:
@@ -63,7 +63,7 @@ def version_accepted(host: tuple[int, int], coproc: tuple[int, int]) -> bool:
 
 def coproc_supports(coproc: tuple[int, int], since: tuple[int, int]) -> bool:
     """True when a co-processor reporting `coproc` defines what was added in `since` (a `-since` of the .ksy,
-    README.md §10.2): the same major and a minor that is not older. A host asks this before it sends a param or a
+    SPECIFICATION.md §10.2): the same major and a minor that is not older. A host asks this before it sends a param or a
     message that has a `-since`."""
     return coproc[0] == since[0] and coproc[1] >= since[1]
 
@@ -114,7 +114,7 @@ DEVICE_SCOPE = 0xFF  # set_params radio value for device-scope params (event_mas
 
 # === Message directions and field indices: derived from the .ksy ===
 
-RANGES = {kind: (int(lo), int(hi)) for kind, (lo, hi) in KSY["meta"]["-ranges"].items()}  # README.md §2.2
+RANGES = {kind: (int(lo), int(hi)) for kind, (lo, hi) in KSY["meta"]["-ranges"].items()}  # SPECIFICATION.md §2.2
 REPLY_FIRST, EVENT_FIRST = RANGES["reply"][0], RANGES["event"][0]
 _RETIRED = KSY["meta"].get("-retired", {})
 RETIRED_MSG_TYPES = {int(v) for v in _RETIRED.get("msg_type", [])}
@@ -151,14 +151,14 @@ def body_types() -> dict[str, str]:
 
 
 def field_index(msg: str, field: str) -> int:
-    """The `out_of_range` detail of a command field (README.md §2.2): its 0-based position in the
+    """The `out_of_range` detail of a command field (SPECIFICATION.md §2.2): its 0-based position in the
     command's `seq`, counting every entry (bit-fields and `reserved` included, a nested type or a
     `repeat` field as one entry, conditional fields at their place)."""
     seq = KSY["types"][body_types()[msg]]["seq"]
     return next(i for i, f in enumerate(seq) if f["id"] == field)
 
 
-# === Timing limits of a `tx` (README.md §5, "Parameter limits") ===
+# === Timing limits of a `tx` (SPECIFICATION.md §5, "Parameter limits") ===
 
 AT_TIME_MIN_US = 1_000  # an `at_time` main frame starts at least this long after its command arrives
 AT_TIME_MAX_US = 1_100_000  # and at most this long; also the longest strobe, `count · period_ns`
@@ -605,7 +605,7 @@ POSITIVE = [
         {"id": "sync_timeout_us", "value": 250000},
         {"id": "tx_power_dbm", "value": 14}]}),
     # A receiver that reports only frames of at least 6 bytes PHR length (a host whose smallest frame is 6 bytes);
-    # after `phy_profile`, which resets every profile param (README.md §4).
+    # after `phy_profile`, which resets every profile param (SPECIFICATION.md §4).
     ("set_params_io2g4_min_psdu", "host_to_coproc", "set_params", 8, {"radio": 0, "params": [
         {"id": "phy_profile", "value": "ieee802154_oqpsk_250k"},
         {"id": "sfd", "value": 0x56},
@@ -657,7 +657,7 @@ POSITIVE = [
                  {"id": "reset_cause", "value": "power_on"}]}),
     ("params_ack_clamped", "coproc_to_host", "params_ack", 1, {"cmd_seq": 3, "radio": 0, "applied": [
         {"id": "sfd", "value": 0x56}, {"id": "tx_power_dbm", "value": 8}]}),
-    # The reply to `set_params_io868`: every value, `rx_bw_hz` as the chip applies it (README.md §4, F1).
+    # The reply to `set_params_io868`: every value, `rx_bw_hz` as the chip applies it (SPECIFICATION.md §4, F1).
     ("params_ack_io868", "coproc_to_host", "params_ack", 2, {"cmd_seq": 4, "radio": 1, "applied": [
         {"id": "phy_profile", "value": "gfsk_raw"}, {"id": "bitrate_bps", "value": 38400},
         {"id": "fdev_hz", "value": 19200}, {"id": "rx_bw_hz", "value": 117300},
@@ -693,7 +693,7 @@ POSITIVE = [
     ("error_channel_busy", "coproc_to_host", "error", 18, {"cmd_seq": 22, "code": "channel_busy", "detail": 0xFFBA}),
     ("error_malformed", "coproc_to_host", "error", 19, {"cmd_seq": 6, "code": "malformed", "detail": 0}),
     ("error_not_receiving", "coproc_to_host", "error", 22, {"cmd_seq": 17, "code": "not_receiving", "detail": 0}),
-    # `detail` of out_of_range for a command is the field's index in the .ksy (README.md §2.2).
+    # `detail` of out_of_range for a command is the field's index in the .ksy (SPECIFICATION.md §2.2).
     ("error_out_of_range_field", "coproc_to_host", "error", 23,
      {"cmd_seq": 10, "code": "out_of_range", "detail": field_index("tx", "preamble_bytes")}),
     # `detail` of unsupported for a command is the bit of the missing capability (radio cap rx_scan).
@@ -844,9 +844,9 @@ def vectors_yaml() -> str:
     return YAML_HEADER + body
 
 
-# === README tables, rendered from the .ksy and conformance.yaml ===
+# === Specification tables, rendered from the .ksy and conformance.yaml ===
 
-README_PATH = CHECKOUT_ROOT / "README.md"  # gen-docs rewrites it; the installed package carries none
+SPEC_PATH = CHECKOUT_ROOT / "SPECIFICATION.md"  # gen-docs rewrites it; the installed package carries none
 _GEN_BEGIN = "<!-- generated from {source} by bridle gen-docs: {name} -->"
 _GEN_END = "<!-- /generated -->"
 
@@ -856,12 +856,12 @@ def _hex(value: int) -> str:
 
 
 def _name_cell(entry: dict) -> str:
-    """The name column; a deprecated code says so (README.md §10.2)."""
+    """The name column; a deprecated code says so (SPECIFICATION.md §10.2)."""
     return f"`{entry['id']}`" + (" (deprecated)" if entry.get("-deprecated") else "")
 
 
 def _table(header: list[str], rows: list[tuple[list[str], dict]]) -> list[str]:
-    """Render rows; a "Since" column appears once any row carries `-since` (README.md §10.2)."""
+    """Render rows; a "Since" column appears once any row carries `-since` (SPECIFICATION.md §10.2)."""
     since = any("-since" in entry for _, entry in rows)
     header = header + (["Since"] if since else [])
     out = [f"| {' | '.join(header)} |", "|" + "---|" * len(header)]
@@ -912,7 +912,7 @@ def _msg_type_table(keep) -> list[str]:
 
 
 def _field_indices_table() -> list[str]:
-    """One row per command: the index of each of its fields (the `out_of_range` detail, README.md §2.2)."""
+    """One row per command: the index of each of its fields (the `out_of_range` detail, SPECIFICATION.md §2.2)."""
     rows = []
     for k, e in sorted(_enum_entries("msg_type").items()):
         if not is_command(k):
@@ -945,7 +945,7 @@ RSSI_REPLY_PENDING = "pending"  # the value of `-get-rssi-reply-us` until the bo
 
 
 def rssi_reply_bound_us(entry: dict) -> int | None:
-    """The `get_rssi` reply bound of a phy_profile entry in µs, or None while it is still `pending` (README.md §4)."""
+    """The `get_rssi` reply bound of a phy_profile entry in µs, or None while it is still `pending` (SPECIFICATION.md §4)."""
     value = entry["-get-rssi-reply-us"]
     if value == RSSI_REPLY_PENDING:
         return None
@@ -956,7 +956,7 @@ def rssi_reply_bound_us(entry: dict) -> int | None:
 
 
 def _phy_start_table() -> list[str]:
-    """The start latencies and the `get_rssi` reply bound of each profile (README.md §3.1, §4 and §5)."""
+    """The start latencies and the `get_rssi` reply bound of each profile (SPECIFICATION.md §3.1, §4 and §5)."""
     rows = []
     for _, e in sorted(_enum_entries("phy_profile").items()):
         tx, bound = e["-tx-latency-us"], rssi_reply_bound_us(e)
@@ -996,7 +996,7 @@ def _radio_descriptor_table() -> list[str]:
 
 
 def example_trace_lines() -> tuple[list[str], list[str]]:
-    """The two trace examples of README.md §12.1, encoded from vectors so their hex cannot go stale:
+    """The two trace examples of SPECIFICATION.md §12.1, encoded from vectors so their hex cannot go stale:
     a `get_rssi` with its `rssi` reply, and a 145-byte `log` split in two parts."""
     by_name = {v["name"]: v for v in build_vectors()["vectors"]}
     rssi = [f"[bridle] > 1234 {by_name['get_rssi']['decoded_hex']}",
@@ -1018,7 +1018,7 @@ CONFORMANCE_GROUPS = ("common", "ieee802154_oqpsk_250k", "gfsk_raw")
 
 
 def conformance_checks() -> list[dict]:
-    """The checks of README.md section 11, in table order: `id`, `group`, `name`, `criterion` and
+    """The checks of SPECIFICATION.md section 11, in table order: `id`, `group`, `name`, `criterion` and
     `independent_confirmation` (the dagger). The conformance runner runs exactly these ids."""
     return yaml.safe_load(data_path("conformance.yaml").read_text(encoding="utf-8"))["checks"]
 
@@ -1035,18 +1035,21 @@ def _version_line() -> list[str]:
             "tag `bridle-vX.Y.Z`."]
 
 
-README_TABLES = {
+SPEC_TABLES = {
     "msg_type_host": _msg_type_host_table,
     "msg_type_replies": lambda: _msg_type_table(is_reply),
     "msg_type_events": lambda: _msg_type_table(is_event),
     "field_indices": _field_indices_table,
     "device_caps": lambda: _bits_table("device_caps"),
     "radio_caps": lambda: _bits_table("radio_caps"),
-    "error_code": lambda: _enum_table("error_code", str, ["Code", "Name", "`detail`"], ["doc"]),
+    "error_code": lambda: _enum_table("error_code", str, ["Code", "Name", "Meaning, and what `detail` holds"], ["doc"]),
+    "rx_abort_reason": lambda: _enum_table("rx_abort_reason", str, ["Value", "Reason", "Meaning"], ["doc"]),
     "param_id": _param_id_table,
     "phy_profile": _phy_profile_table,
     "phy_start": _phy_start_table,
-    "chip": lambda: _enum_table("chip", lambda k: f"`0x{k:04X}`", ["Value", "Chip"], []),
+    "chip": lambda: _enum_table("chip", lambda k: f"`0x{k:04X}`", ["Value", "Chip", "Part"], ["doc"]),
+    "pulse_shape": lambda: _enum_table("pulse_shape", str, ["Value", "Pulse shape", "Meaning"], ["doc"]),
+    "reset_cause": lambda: _enum_table("reset_cause", str, ["Value", "Reset cause", "Meaning"], ["doc"]),
     "radio_descriptor": _radio_descriptor_table,
     "info_id": _info_id_table,
     "trace_example_rssi": lambda: _fence(example_trace_lines()[0]),
@@ -1058,14 +1061,14 @@ README_TABLES = {
 }
 
 # The file a generated block is rendered from, named in its marker; every other block comes from the .ksy.
-README_TABLE_SOURCES = {name: "conformance.yaml" for name in README_TABLES if name.startswith("conformance_")}
+SPEC_TABLE_SOURCES = {name: "conformance.yaml" for name in SPEC_TABLES if name.startswith("conformance_")}
 
 
-def render_readme(text: str) -> str:
-    """Return README text with every generated block replaced by its table from the .ksy or conformance.yaml.
+def render_spec(text: str) -> str:
+    """Return the specification text with every generated block replaced by its table from the .ksy or conformance.yaml.
 
     Raises ValueError for a marker without its end, an unknown table name, or a table in
-    README_TABLES that has no marker, so a block can neither go stale nor go missing.
+    SPEC_TABLES that has no marker, so a block can neither go stale nor go missing.
     """
     lines, out, seen, i = text.split("\n"), [], set(), 0
     begin = re.compile(r"^<!-- generated from ([a-z.]+) by bridle gen-docs: ([a-z_0-9]+) -->$")
@@ -1076,20 +1079,20 @@ def render_readme(text: str) -> str:
         if not m:
             continue
         source, name = m.groups()
-        if name not in README_TABLES:
+        if name not in SPEC_TABLES:
             raise ValueError(f"unknown generated table {name!r}")
-        if source != README_TABLE_SOURCES.get(name, "bridle.ksy"):
-            raise ValueError(f"generated table {name!r} is rendered from {README_TABLE_SOURCES.get(name, 'bridle.ksy')}, "
+        if source != SPEC_TABLE_SOURCES.get(name, "bridle.ksy"):
+            raise ValueError(f"generated table {name!r} is rendered from {SPEC_TABLE_SOURCES.get(name, 'bridle.ksy')}, "
                              f"not {source}")
         seen.add(name)
         while i < len(lines) and lines[i] != _GEN_END:
             i += 1
         if i == len(lines):
             raise ValueError(f"generated table {name!r} has no end marker")
-        out += README_TABLES[name]()
-    missing = set(README_TABLES) - seen
+        out += SPEC_TABLES[name]()
+    missing = set(SPEC_TABLES) - seen
     if missing:
-        raise ValueError(f"README.md lacks generated blocks for {sorted(missing)}")
+        raise ValueError(f"SPECIFICATION.md lacks generated blocks for {sorted(missing)}")
     return "\n".join(out)
 
 
@@ -1129,10 +1132,10 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv[1:])
 
     if args.command == "gen-docs":
-        if not (README_PATH.is_file() and (CHECKOUT_ROOT / "bridle.ksy").is_file()):
-            raise SystemExit("bridle gen-docs: no README.md and bridle.ksy at the repository root; the command works in a "
-                             "checkout of the repository (the installed package carries no README)")
-        README_PATH.write_text(render_readme(README_PATH.read_text()))
+        if not (SPEC_PATH.is_file() and (CHECKOUT_ROOT / "bridle.ksy").is_file()):
+            raise SystemExit("bridle gen-docs: no SPECIFICATION.md and bridle.ksy at the repository root; the command works in a "
+                             "checkout of the repository (the installed package carries no specification)")
+        SPEC_PATH.write_text(render_spec(SPEC_PATH.read_text()))
     elif args.command == "gen-vectors":
         args.out.write_text(vectors_yaml())
         print(f"wrote {args.out}")

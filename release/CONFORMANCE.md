@@ -1,4 +1,8 @@
-Release: 0.9.0
+Release: 0.9.1
+
+Release 0.9.1 speaks protocol 0.9, as 0.9.0 does, and changes descriptions, the layout of the documentation and tools
+only: `make check` proves with `tools/wire_guard.py` that the generated headers, the vectors and the scenarios equal
+`bridle-v0.9.0`, free text aside. No run was repeated for it; this list is the list of 0.9.0.
 
 Protocol 0.9 changes names and descriptions only (`-names-only` in `bridle.ksy`), so this list rests on the runs of
 release 0.8.0, as ADR 0012 allows: `make check` proves with `tools/names_guard.py` that the `.ksy`, the vectors, the
@@ -27,7 +31,7 @@ compiles, so the firmware sources of the Kite commit that pins this release diff
 
 A check passed on `hardware` ran on the board against a real reference; `simulator` means it passed on the port's
 simulator build and could not run on that bench, for the reason given; `not applicable` means the port lacks the
-capability the check needs, named in the reason, so the check is not part of its conformance (README §11). Runs gives
+capability the check needs, named in the reason, so the check is not part of its conformance (SPECIFICATION.md §11). Runs gives
 the runs that passed and the runs made for a check run more than once, and is empty for a check run once. A run lost
 to foreign traffic on the 2.4 GHz band (a judged frequency above the quiet limit before or after the run) was repeated
 and is counted as repeated, not as passed.

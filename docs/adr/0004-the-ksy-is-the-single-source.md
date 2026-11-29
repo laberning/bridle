@@ -30,16 +30,16 @@ a hand-written field index in one implementation and not in another.
   and the CRC value are covered by the vectors.
 - **The `.ksy` is the single source of every code**: message types, params, info ids, profiles,
   capabilities, error codes and the other enums, and the protocol version (`-protocol-version`). The
-  tables in the README are rendered from it. The reference codec, the C++ headers and the checker read
+  tables in the specification are rendered from it. The reference codec, the C++ headers and the checker read
   it as data; none restates a code by hand, and the checker fails on a hand-written table.
 - **Examples: `vectors.yaml`** with a JSON Schema written in YAML. Message ↔ byte pairs, positive and
   negative, which every codec must reproduce. The reference codec generates them.
-- **Behaviour: normative prose** (`README.md`), **behaviour scenarios** (`scenarios.yaml` with a
+- **Behaviour: normative prose** (`SPECIFICATION.md`), **behaviour scenarios** (`scenarios.yaml` with a
   schema), an **executable conformance runner** and a **session linter** that tests any recorded trace
   against the invariants a trace can show.
 - **The Kaitai compiler is pinned and only checks.** The Java release (0.11) generates a read-write
   Python parser, and `tools/check_spec.py` proves the `.ksy`, vectors, scenarios, schemas, reference
-  codec and README tables agree. Nothing runs Kaitai code at runtime, and the `.ksy` uses only
+  codec and specification tables agree. Nothing runs Kaitai code at runtime, and the `.ksy` uses only
   long-stable features, so even a stalled Kaitai leaves a readable specification.
 - **C++ codecs stay hand-written and small.** Kaitai's C++ target is parse-only and uses exceptions and
   heap allocation. A host and a firmware keep codecs proven against the vectors and the scenarios;

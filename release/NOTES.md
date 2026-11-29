@@ -1,25 +1,24 @@
-# Bridle 0.9.0
+# Bridle 0.9.1
 
-Protocol 0.9. Names and descriptions only: no byte on the wire changes and no behaviour changes. A host and a
-co-processor still have to speak the same version (§10.1), so both move to 0.9 together.
+Protocol 0.9, as in 0.9.0: no byte on the wire changes and no behaviour changes. A host or a co-processor that speaks
+0.9.0 works with one that speaks 0.9.1, and nothing has to be flashed again. The generated C++ headers differ from
+those of 0.9.0 in comments only.
 
 What changed:
 
-- Messages, fields, codes, profile keys and constants follow the naming rules of
-  [ADR 0015](../docs/adr/0015-names-follow-a-few-rules.md). Every rename is in the tables below.
-- The generated C++ header is `bridle_protocol.h` (`bridle gen-cpp-protocol`). It held more than enums before, too.
-- The conformance checks are numbered by group: `C` for the common checks, `Q` for the 802.15.4 checks, `F` for
-  `gfsk_raw`.
-- A field of 0.8 was called `template`, a C++ keyword, so the C++ parser generated from the `.ksy` did not compile.
-  It is `frame_template` now, and `make check` compiles the generated parser.
-- The specification defines what it left open: every `stats` counter, the time each reception event carries, and the
-  words device, port, message, link frame and frame.
-- `bridle-session migrate` renames a 0.8 recording; every message keeps its bytes, except the version a `ready`
-  reports.
-- `tools/names_guard.py` (in `make check`) proves against `bridle-v0.8.0` that nothing but names differs
-  ([ADR 0012](../docs/adr/0012-nothing-is-released-that-no-port-has-passed-a-check-for.md)).
+- The specification is its own file, `SPECIFICATION.md`. `README.md` is a short first page: what Bridle is, who needs
+  what from the repository, and what in the protocol is generic and what exists for io-homecontrol. Section numbers
+  and anchors are those of 0.9.0, so a link to `README.md#<section>` becomes `SPECIFICATION.md#<section>`.
+- Every type, field and enum value of `bridle.ksy` has a description. Each error code says what it means and what its
+  `detail` holds, and each parameter and info key says what it is.
+- The specification has generated tables for the receive abort reasons, the pulse shapes and the reset causes, and
+  the chip table names each part.
+- Every scenario of `scenarios.yaml` has a description, and the schema requires one.
+- The wire guard and the names guard read an enum entry the same with and without a description.
 
-## Renames
+## Renames of protocol 0.9
+
+Unchanged from 0.9.0: what 0.9 renamed against 0.8.
 
 **Messages**
 

@@ -1,7 +1,7 @@
 $schema: https://json-schema.org/draft/2020-12/schema
 $id: https://laberning.github.io/bridle/conformance.schema.yaml
 title: Bridle conformance checks
-description: The check list of README.md section 11 (conformance.yaml). `bridle gen-docs` renders the tables from it
+description: The check list of SPECIFICATION.md section 11 (conformance.yaml). `bridle gen-docs` renders the tables from it
   and the conformance runner runs these ids.
 type: object
 additionalProperties: false
@@ -18,7 +18,7 @@ properties:
         id:
           type: string
           pattern: "^[CQF][0-9]+$"
-          description: C for the common checks and the 802.15.4 profile, F for the gfsk_raw profile; unique.
+          description: C for the common checks, Q for the ieee802154_oqpsk_250k profile, F for the gfsk_raw profile; unique.
         group:
           enum: [common, ieee802154_oqpsk_250k, gfsk_raw]
           description: The table of section 11 the check belongs to.

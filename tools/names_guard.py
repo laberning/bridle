@@ -115,6 +115,7 @@ def _layout(ksy: dict) -> dict:
     data = wire_guard.strip_keys(ksy, wire_guard.KSY_FREE_TEXT)
     data["meta"] = {k: v for k, v in data.get("meta", {}).items()
                     if k not in wire_guard.KSY_META_FREE and k not in VERSION_META}
+    data["enums"] = wire_guard.short_enum_entries(data.get("enums", {}))
     return data
 
 

@@ -44,7 +44,7 @@ def release_version() -> str:
 
 def unset_bounds() -> list[str]:
     """What the .ksy still leaves open that a release must state: each profile whose `get_rssi` reply bound
-    (`-get-rssi-reply-us`, README.md §4) is `pending`. A release names a bound a port was measured against, so it is
+    (`-get-rssi-reply-us`, SPECIFICATION.md §4) is `pending`. A release names a bound a port was measured against, so it is
     never built while one is missing."""
     return [f"phy_profile {entry['id']}: -get-rssi-reply-us is '{bridle.RSSI_REPLY_PENDING}'"
             for entry in bridle._enum_entries("phy_profile").values() if bridle.rssi_reply_bound_us(entry) is None]

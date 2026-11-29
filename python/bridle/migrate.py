@@ -1,4 +1,4 @@
-"""Migrate a session recording to a later protocol version (README.md §12.1 "Recordings across versions").
+"""Migrate a session recording to a later protocol version (SPECIFICATION.md §12.1 "Recordings across versions").
 
 A recording's evidence is what a real co-processor did: its messages, their order and times, the payloads. Most
 protocol releases change only how that is encoded, so a recording is rewritten one version at a time, never
@@ -74,7 +74,7 @@ def path_of_steps(frm: str, to: str, registry: dict[tuple[str, str], Step]) -> l
         nxt = [pair for pair in registry if pair[0] == here]
         if not nxt:
             raise MigrationRefused(f"no migration step from {here} towards {to}: re-record the recording or retire it "
-                                   "with a note on what it pinned (README.md §12.1)")
+                                   "with a note on what it pinned (SPECIFICATION.md §12.1)")
         chain.append(min(nxt, key=lambda pair: tuple(map(int, pair[1].split(".")))))
         here = chain[-1][1]
     return chain
@@ -167,7 +167,7 @@ def _step_0_6_to_0_7(recording: dict) -> None:
     retarget_header(recording, "0.6", "0.7")
 
 
-RETIRED_IN_0_8_PARAMS = {"antenna": 0x05, "fem_mode": 0x06}  # the param ids README.md §10.1 retired in 0.8
+RETIRED_IN_0_8_PARAMS = {"antenna": 0x05, "fem_mode": 0x06}  # the param ids SPECIFICATION.md §10.1 retired in 0.8
 RETIRED_IN_0_8_CAPS = ("antenna_diversity", "fem_control")  # the radio capability bits 4 and 5, retired with them
 
 
@@ -183,7 +183,7 @@ def _step_0_7_to_0_8(recording: dict) -> None:
         if retired:
             raise MigrationRefused(f"the header's radio {radio['radio']} sets the capability {retired[0]}, which 0.8 "
                                    "retired; re-record the recording or retire it with a note on what it pinned "
-                                   "(README.md §12.1)")
+                                   "(SPECIFICATION.md §12.1)")
     for index, msg in enumerate(recording["messages"]):
         f = msg["fields"]
         if msg["msg_type"] in ("set_params", "params_ack"):
@@ -191,7 +191,7 @@ def _step_0_7_to_0_8(recording: dict) -> None:
                 if param["id"] in RETIRED_IN_0_8_PARAMS or param["id"] in RETIRED_IN_0_8_PARAMS.values():
                     raise MigrationRefused(f"message {index}: a {msg['msg_type']} carries the param {param['id']!r}, "
                                            "which 0.8 retired; the recording pins a 0.7 behaviour, so re-record it or "
-                                           "retire it with a note on what it pinned (README.md §12.1)")
+                                           "retire it with a note on what it pinned (SPECIFICATION.md §12.1)")
         if msg["msg_type"] != "ready":
             continue
         for info in f["info"]:
@@ -200,7 +200,7 @@ def _step_0_7_to_0_8(recording: dict) -> None:
             if retired:
                 raise MigrationRefused(f"message {index}: a radio descriptor sets the capability {retired[0]}, which 0.8 "
                                        "retired; re-record the recording or retire it with a note on what it pinned "
-                                       "(README.md §12.1)")
+                                       "(SPECIFICATION.md §12.1)")
         if (f["proto_major"], f["proto_minor"]) != (0, 7):
             raise MigrationRefused(f"message {index}: a ready reports protocol {f['proto_major']}.{f['proto_minor']}, "
                                    "not 0.7; the recording is not a 0.7 conversation")
@@ -356,7 +356,7 @@ def _step_0_8_to_0_9(recording: dict) -> None:
     recording["header"], recording["messages"] = renamed["header"], renamed["messages"]
     for index, msg in enumerate(recording["messages"]):
         # A message kept by its type number (a command whose body does not decode, or a type the spec does not
-        # define, README.md §12.1) has no name to change and keeps its bytes.
+        # define, SPECIFICATION.md §12.1) has no name to change and keeps its bytes.
         if not isinstance(msg.get("msg_type"), str) or "fields" not in msg:
             continue
         refusal = (f"message {index}: the {msg['msg_type']} does not encode to its recorded bytes under the 0.9 "

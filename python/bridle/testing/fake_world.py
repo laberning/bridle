@@ -188,7 +188,7 @@ class FakeCoproc(conformance.Link):
         return frames
 
     def _refuse_untimely(self, seq: int, f: dict, main_us: float) -> bool:
-        """Refuse a `tx` that breaks the `at_time` limits of README.md §5 (bridle.untimely_tx)."""
+        """Refuse a `tx` that breaks the `at_time` limits of SPECIFICATION.md §5 (bridle.untimely_tx)."""
         if bridle.untimely_tx(f, main_us - self.world.now_us, RAMP_US):
             self.emit("error", {"cmd_seq": seq, "code": "out_of_range", "detail": bridle.field_index("tx", "t_main_start_us")})
             return True

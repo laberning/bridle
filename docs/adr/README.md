@@ -1,4 +1,4 @@
-# Decisions
+# Architecture Decision Records
 
 Each page records one decision about the Bridle protocol or its repository: the context, the options
 considered, the decision and what follows from it. They describe the decision as it stands at the

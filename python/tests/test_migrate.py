@@ -1,4 +1,4 @@
-"""Migrating session recordings to a later protocol version (python/bridle/migrate.py, README.md §12.1)."""
+"""Migrating session recordings to a later protocol version (python/bridle/migrate.py, SPECIFICATION.md §12.1)."""
 
 from __future__ import annotations
 
@@ -286,7 +286,7 @@ class Step08To09(unittest.TestCase):
                 migrate.migrate(recording, self.raw, "0.9")
 
     def test_a_command_kept_by_its_type_number_passes_through_with_its_bytes(self):
-        # An `rx_on` two bytes short, as from_log keeps it: by its type number, without fields (README.md §12.1).
+        # An `rx_on` two bytes short, as from_log keeps it: by its type number, without fields (SPECIFICATION.md §12.1).
         body = bridle.encode_body("rx_on", {"radio": 0, "freq_hz": 2450000000})[:-2]
         short = bridle.frame(bridle.MSG_TYPE["rx_on"], 77, body)[0]
         recording = copy.deepcopy(self.recording)

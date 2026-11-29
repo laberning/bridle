@@ -4,7 +4,7 @@ $schema: https://json-schema.org/draft/2020-12/schema
 $id: https://laberning.github.io/bridle/scenarios.schema.yaml
 title: Bridle protocol behaviour scenarios
 description: Timed examples of host commands and air traffic, with the exact event stream and the
-  transmissions a conforming co-processor produces. Semantics are in README.md §12. Message field
+  transmissions a conforming co-processor produces. Semantics are in SPECIFICATION.md §12. Message field
   names and enum names follow bridle.ksy.
 type: object
 required: [protocol, scenarios]
@@ -18,18 +18,20 @@ properties:
     minItems: 1
     items:
       type: object
-      required: [name, covers, profile, setup, steps]
+      required: [name, description, covers, profile, setup, steps]
       additionalProperties: false
       properties:
         name:
           type: string
           pattern: ^[a-z0-9_]+$
         description:
-          description: Free text for readers, saying what the scenario shows. Ignored by every implementation and by
-            tools/wire_guard.py, so editing it is not a wire change.
+          description: Free text for readers, saying what the scenario shows. Required, so that no scenario is
+            only a name. Ignored by every implementation and by tools/wire_guard.py, so editing it is not a wire
+            change.
           type: string
+          minLength: 1
         covers:
-          description: Conformance checks (README.md §11) this scenario exercises.
+          description: Conformance checks (SPECIFICATION.md §11) this scenario exercises.
           type: array
           minItems: 1
           items:
@@ -64,18 +66,22 @@ $defs:
     additionalProperties: false
     properties:
       msg_type:
+        description: The .ksy `msg_type` name.
         type: string
       seq:
+        description: The command id the host chose.
         type: integer
         minimum: 0
         maximum: 255
       fields:
+        description: The body, by the .ksy field names.
         type: object
   step:
     type: object
     additionalProperties: false
     properties:
       id:
+        description: A name other steps' `at` refers to.
         type: string
       t_us:
         description: Stimulus time, or the deadline of an expectation.
@@ -88,13 +94,17 @@ $defs:
         additionalProperties: false
         properties:
           step:
+            description: The `id` of the step whose actual time is the reference.
             type: string
           offset_ns:
+            description: Nominal time relative to that step, in ns.
             type: integer
       tolerance_us:
+        description: How far an expect_air with `at` may be from its nominal time.
         type: integer
         minimum: 0
       not_before_us:
+        description: The earliest time an expected event may come.
         type: integer
         minimum: 0
       reset:
@@ -102,12 +112,16 @@ $defs:
         type: object
         maxProperties: 0
       host:
+        description: The co-processor has received this command at t_us.
         $ref: '#/$defs/host_message'
       air:
+        description: A peer sends a frame.
         $ref: '#/$defs/air_frame'
       expect:
+        description: The next event the co-processor emits, by t_us.
         $ref: '#/$defs/expected_event'
       expect_air:
+        description: A frame the co-processor transmits, starting by t_us, or at `at` within tolerance_us.
         $ref: '#/$defs/expected_air'
     oneOf:
       - required: [reset, t_us]
@@ -130,8 +144,10 @@ $defs:
     additionalProperties: false
     properties:
       msg_type:
+        description: The .ksy `msg_type` name.
         type: string
       seq:
+        description: The message counter the event carries, when the scenario pins it.
         type: integer
       count:
         description: How many consecutive matching events; default exactly 1.
@@ -140,9 +156,11 @@ $defs:
         additionalProperties: false
         properties:
           min:
+            description: The fewest matching events.
             type: integer
             minimum: 0
           max:
+            description: The most matching events.
             type: integer
             minimum: 1
       fields:
@@ -155,17 +173,21 @@ $defs:
     additionalProperties: false
     properties:
       freq_hz:
+        description: The frequency in Hz.
         type: integer
       psdu_hex:
         description: 802.15.4 PSDU without FCS; the peer appends the FCS.
         type: string
         pattern: ^([0-9a-f]{2})+$
       fcs:
+        description: 802.15.4 FCS the peer appends; `bad` corrupts it.
         enum: [good, bad]
       preamble_bytes:
+        description: gfsk_raw preamble length in bytes.
         type: integer
         minimum: 1
       sync_hex:
+        description: gfsk_raw sync word; absent for a preamble without a sync word.
         type: string
         pattern: ^([0-9a-f]{2})+$
       payload_hex:
@@ -176,6 +198,7 @@ $defs:
         description: End of the SFD or sync word; absent for a preamble without a sync word.
         type: integer
       end_us:
+        description: The frame's last bit.
         type: integer
   expected_air:
     description: A frame the co-processor transmits.
@@ -184,16 +207,19 @@ $defs:
     additionalProperties: false
     properties:
       freq_hz:
+        description: The frequency in Hz.
         type: integer
       psdu_hex:
+        description: 802.15.4 PSDU without FCS.
         type: string
         pattern: ^([0-9a-f]{2})+$
       payload_hex:
+        description: gfsk_raw bytes sent after the sync word.
         type: string
         pattern: ^([0-9a-f]{2})+$
       preamble_bytes:
         description: gfsk_raw preamble length; the frame's preamble is measured within ±1 byte of it
-          (README.md §11, F3).
+          (SPECIFICATION.md §11, F3).
         type: integer
         minimum: 1
       sync_hex:

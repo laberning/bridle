@@ -55,7 +55,7 @@ class DecodeRejects(unittest.TestCase):
 
 
 class VersionRule(unittest.TestCase):
-    """The host's rule of README.md §10.2, with the versions passed in."""
+    """The host's rule of SPECIFICATION.md §10.2, with the versions passed in."""
 
     def test_while_the_major_is_0_both_numbers_must_match(self):
         self.assertTrue(bridle.version_accepted((0, 6), (0, 6)))
@@ -80,7 +80,7 @@ class VersionRule(unittest.TestCase):
 
 
 class TxTimingLimits(unittest.TestCase):
-    """The `at_time` limits of README.md §5, "Parameter limits", that the simulators share."""
+    """The `at_time` limits of SPECIFICATION.md §5, "Parameter limits", that the simulators share."""
 
     RAMP_US = 40
     STROBE = {"count": 100, "period_ns": 1_000_000, "main_gap_ns": 1_000_000}  # first frame 100 ms before the main

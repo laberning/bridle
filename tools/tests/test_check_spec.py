@@ -1,7 +1,7 @@
 """The guards of check_spec.py fail on the edits they exist to catch.
 
 Each test applies one mutation (in memory or in a temporary file, never to the package) and checks
-that the guard names it. Together they keep the single-source and versioning rules of README.md
+that the guard names it. Together they keep the single-source and versioning rules of SPECIFICATION.md
 from passing silently after a refactoring of the checker.
 """
 
@@ -37,28 +37,28 @@ class HandWrittenTables(unittest.TestCase):
         self.assertEqual(check_spec.hand_written_tables(Path(bridle.__file__)), [])
 
 
-class GeneratedReadmeTables(unittest.TestCase):
+class GeneratedSpecTables(unittest.TestCase):
     def setUp(self):
-        self.text = bridle.README_PATH.read_text()
+        self.text = bridle.SPEC_PATH.read_text()
 
-    def test_committed_readme_is_current(self):
-        self.assertEqual(bridle.render_readme(self.text), self.text)
+    def test_committed_spec_is_current(self):
+        self.assertEqual(bridle.render_spec(self.text), self.text)
 
     def test_edited_cell_is_rewritten(self):
         edited = self.text.replace("| 1 | `unknown_type` |", "| 1 | `unknown_kind` |")
         self.assertNotEqual(edited, self.text)
-        self.assertEqual(bridle.render_readme(edited), self.text)
+        self.assertEqual(bridle.render_spec(edited), self.text)
 
     def test_removed_block_is_an_error(self):
         begin = bridle._GEN_BEGIN.format(source="bridle.ksy", name="error_code")
         start = self.text.index(begin)
         end = self.text.index(bridle._GEN_END, start) + len(bridle._GEN_END)
         with self.assertRaisesRegex(ValueError, "error_code"):
-            bridle.render_readme(self.text[:start] + self.text[end:])
+            bridle.render_spec(self.text[:start] + self.text[end:])
 
     def test_unknown_block_is_an_error(self):
         with self.assertRaisesRegex(ValueError, "no_such_table"):
-            bridle.render_readme(self.text + "\n" + bridle._GEN_BEGIN.format(source="bridle.ksy", name="no_such_table") + "\n"
+            bridle.render_spec(self.text + "\n" + bridle._GEN_BEGIN.format(source="bridle.ksy", name="no_such_table") + "\n"
                                  + bridle._GEN_END + "\n")
 
 
@@ -96,7 +96,7 @@ class Versioning(unittest.TestCase):
 
 
 class Migration(unittest.TestCase):
-    """Every protocol release ships its migration step, or declares that none is possible (README.md §10.5)."""
+    """Every protocol release ships its migration step, or declares that none is possible (SPECIFICATION.md §10.5)."""
 
     def _errors(self, meta: dict | None = None, steps: dict | None = None) -> list[str]:
         from bridle import migrate

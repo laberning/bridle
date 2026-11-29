@@ -97,6 +97,39 @@ class WireGuard(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("bridle_protocol.h", out)
 
+    def test_an_enum_entry_reads_the_same_with_and_without_its_description(self):
+        """`0: {id: none, doc: ...}` and `0: none` are one entry: adding or dropping a description changes no byte."""
+        self.tag()
+
+        def change(data):
+            for enum in data["enums"].values():
+                for key, entry in enum.items():
+                    if isinstance(entry, dict) and set(entry) <= {"id", "doc"}:
+                        enum[key] = entry["id"]
+                        self.changed = True
+                    elif isinstance(entry, str):
+                        enum[key] = {"id": entry, "doc": "a description"}
+                        self.changed = True
+
+        self.changed = False
+        self.edit("bridle.ksy", change)
+        self.assertTrue(self.changed, "the tree has an enum entry in one of the two forms")
+        code, out = self.run_guard()
+        self.assertEqual(code, 0, out)
+
+    def test_a_renamed_enum_entry_fails_in_either_form(self):
+        self.tag()
+        for form in ({"id": "renamed_for_the_test", "doc": "x"}, "renamed_for_the_test"):
+            with self.subTest(form=form):
+                def change(data):
+                    enum = data["enums"]["log_level"]
+                    enum[next(iter(enum))] = form
+
+                self.edit("bridle.ksy", change)
+                code, out = self.run_guard()
+                self.assertEqual(code, 1, out)
+                self.assertIn("enums.log_level", out)
+
     def test_an_edited_gfsk_raw_scenario_step_fails(self):
         self.tag()
 

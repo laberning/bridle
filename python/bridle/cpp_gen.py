@@ -149,7 +149,7 @@ def _direction_functions() -> list[str]:
 
 def _field_indices() -> list[str]:
     out = ["/// Index of each command field in its .ksy `seq` (0-based, every entry counted): the",
-           "/// `out_of_range` detail for a command other than set_params (README.md section 2.2).",
+           "/// `out_of_range` detail for a command other than set_params (SPECIFICATION.md section 2.2).",
            "namespace field {"]
     for value, entry in sorted(bridle._enum_entries("msg_type").items()):
         type_name = bridle.body_types().get(entry["id"])
@@ -239,9 +239,9 @@ def _byte_array(name: str, data: bytes) -> str:
 
 SCENARIO_PROFILE = "ieee802154_oqpsk_250k"
 # What a scenario's simulated air puts on a received frame when the scenario does not say (the
-# runner's `air` request defaults, README.md §11.1).
+# runner's `air` request defaults, SPECIFICATION.md §11.1).
 _AIR_LEVEL_DBM = -60
-# The start-latency bound of README.md §5 for the scenario profile: the latest a `tx` without `at_time` may start.
+# The start-latency bound of SPECIFICATION.md §5 for the scenario profile: the latest a `tx` without `at_time` may start.
 _TX_START_LATENCY_US = next(e["-tx-latency-us"]["plain"] for e in bridle._enum_entries("phy_profile").values()
                             if e["id"] == SCENARIO_PROFILE)
 _AIR_BYTE_US = 32  # 802.15.4 at 250 kb/s
@@ -384,7 +384,7 @@ def scenarios_header(scenarios_path: Path) -> str:
     data = yaml.safe_load(scenarios_path.read_text())
     out = [_BANNER.format(source=scenarios_path.name, command="gen-cpp-scenarios").rstrip("\n"),
            "#pragma once", "", "#include <cstddef>", "#include <cstdint>", ""] + _open_namespace(DEFAULT_NAMESPACE)
-    out += ["/// A command the host sends in a scenario (README.md \u00a712), in the order the scenario lists them.",
+    out += ["/// A command the host sends in a scenario (SPECIFICATION.md \u00a712), in the order the scenario lists them.",
             "struct ScenarioHostStep {",
             "  uint32_t t_us;      ///< Scenario time at which the co-processor has received it.",
             "  uint8_t msg_type;   ///< .ksy `msg_type`.",

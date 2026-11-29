@@ -1,4 +1,4 @@
-# Normative behaviour examples for the Bridle protocol (README.md §12). Hand-written, not
+# Normative behaviour examples for the Bridle protocol (SPECIFICATION.md §12). Hand-written, not
 # generated; tools/check_spec.py validates them against scenarios.schema.yaml, the reference codec
 # and the .ksy. Each scenario is a timeline on one clock (µs): what the host sends, what peers put
 # on the air, and exactly which events and transmissions a conforming co-processor produces.
@@ -6,6 +6,10 @@
 protocol: '0.9'
 scenarios:
   - name: boot_handshake
+    description: >-
+      The three ways a host gets a `ready`. After a reset the co-processor sends one unsolicited, with `cmd_seq` 0 and
+      message counter 0. A `hello` is answered with a `ready` that names it. A `soft_reset` is acked first, and the
+      boot `ready` follows.
     covers:
       - C1
     profile: any
@@ -42,6 +46,11 @@ scenarios:
           seq: 0
           fields: {cmd_seq: 0, proto_major: 0}
   - name: ordering_around_tx
+    description: >-
+      The order of events around a transmission (SPECIFICATION.md §6). A frame received before the `tx` is reported
+      before the `tx_done`. A frame that arrives while the radio transmits is not received. With `then_rx` the radio
+      receives again on the same frequency afterwards, and the frame that arrives then is reported after the
+      `tx_done`.
     covers:
       - C2
       - Q5
@@ -102,6 +111,9 @@ scenarios:
           msg_type: rx_frame
           fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00123456fedcba000404b83b}
   - name: retune_deferred_during_frame
+    description: >-
+      An `rx_on` to another frequency arrives while a frame is arriving. It is acked at once and waits: the frame in
+      progress is received on the old frequency, then the radio retunes and receives the next frame on the new one.
     covers:
       - Q6
     profile: ieee802154_oqpsk_250k
@@ -154,6 +166,9 @@ scenarios:
           msg_type: rx_frame
           fields: {radio: 0, freq_hz: 2475000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
   - name: retune_forced_during_frame
+    description: >-
+      The same retune with `force`. The frame in progress is given up with `rx_abort(forced_retune)`, the radio
+      retunes at once and receives the next frame on the new frequency.
     covers:
       - Q6
     profile: ieee802154_oqpsk_250k
@@ -206,6 +221,9 @@ scenarios:
           msg_type: rx_frame
           fields: {radio: 0, freq_hz: 2475000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
   - name: idle_drops_a_frame_in_progress
+    description: >-
+      An `idle` arrives while a frame is arriving. It is acked and takes effect at once: the frame in progress is
+      dropped without an event, and a later frame on the same frequency is not received.
     covers:
       - Q6
     profile: ieee802154_oqpsk_250k
@@ -250,10 +268,13 @@ scenarios:
         expect:
           msg_type: ack
           fields: {cmd_seq: 24}
-  # The train is the short one of vector tx_io2g4_short_wake_strobe. The dwell and the hold are this
-  # scenario's own, a mechanism test of the hold rule (short enough to see the scan resume within 26 ms),
-  # not a recommended setting; the vector rx_scan_io2g4_idle holds for 8 ms.
   - name: scan_catches_short_train_then_resumes
+    description: >-
+      A scan over three frequencies meets a wake-up train on one of them, the short train of vector
+      `tx_io2g4_short_wake_strobe`. The hold keeps the radio there for the rest of the train and its main frame;
+      afterwards the scan resumes and catches the frames that arrive on another frequency. The dwell and the hold are
+      this scenario's own, a mechanism test of the hold rule (short enough to see the scan resume within 26 ms), not a
+      recommended setting; the vector `rx_scan_io2g4_idle` holds for 8 ms.
     covers:
       - Q7
     profile: ieee802154_oqpsk_250k
@@ -449,11 +470,13 @@ scenarios:
           msg_type: rx_frame
           count: {min: 1, max: 12}
           fields: {radio: 0, freq_hz: 2475000000, fcs: ok}
-  # With rx_min_psdu 6 a frame shorter than 6 bytes (PHR length, FCS included) is dropped without a
-  # rx_start, an rx_frame or an rx_abort. The eight 5-byte strobe frames still restart the scan hold, so the radio
-  # is still on the frequency when the main frame arrives 1 ms after the strobe's last frame; with a dwell of
-  # 1 ms and no hold it would have hopped away. A frame of exactly 6 bytes is reported.
   - name: short_frames_below_rx_min_psdu_are_dropped
+    description: >-
+      With `rx_min_psdu` 6 a frame shorter than 6 bytes (PHR length, FCS included) is dropped without an `rx_start`,
+      an `rx_frame` or an `rx_abort`. The eight 5-byte strobe frames still restart the scan hold, so the radio is
+      still on the frequency when the main frame arrives 1 ms after the strobe's last frame; with a dwell of 1 ms and
+      no hold it would have hopped away. A frame of exactly 6 bytes is reported. `stats` counts the dropped frames in
+      `rx_short` and nowhere else.
     covers:
       - Q9
     profile: ieee802154_oqpsk_250k
@@ -586,9 +609,10 @@ scenarios:
         expect:
           msg_type: stats
           fields: {cmd_seq: 33, rx_ok: 2, rx_fcs_bad: 0, rx_abort: 0, rx_short: 8}
-  # A frame below rx_min_psdu is dropped whatever its FCS: with rx_fcs_bad enabled a bad-FCS frame of 5 bytes
-  # gives no event and counts only in stats.rx_short, not in rx_fcs_bad.
   - name: short_frame_with_bad_fcs_is_dropped
+    description: >-
+      A frame below `rx_min_psdu` is dropped whatever its FCS: with `rx_fcs_bad` enabled, a bad-FCS frame of 5 bytes
+      gives no event and counts only in `stats.rx_short`, not in `rx_fcs_bad`.
     covers:
       - Q9
     profile: ieee802154_oqpsk_250k
@@ -650,6 +674,10 @@ scenarios:
           msg_type: stats
           fields: {cmd_seq: 35, rx_ok: 1, rx_fcs_bad: 0, rx_abort: 0, rx_short: 1}
   - name: short_strobe_slot_times
+    description: >-
+      The timing of a strobe on the air: eight strobe frames 1 ms apart, each within 50 µs of its slot, with the
+      counter running from 7 down to 0, then the main frame `main_gap_ns` after the start of the last strobe frame.
+      `tx_done` reports eight frames sent and none late.
     covers:
       - Q4
     profile: ieee802154_oqpsk_250k
@@ -718,6 +746,9 @@ scenarios:
           msg_type: tx_done
           fields: {cmd_seq: 11, radio: 0, strobe_sent: 8, strobe_late: 0}
   - name: tx_while_transmitting_is_busy
+    description: >-
+      A second `tx` arrives while the radio is still sending the 510-frame strobe of the first. It is refused with
+      `error(radio_busy)` and changes nothing: the first transmission completes and reports all 510 strobe frames.
     covers:
       - C9
     profile: ieee802154_oqpsk_250k
@@ -767,8 +798,11 @@ scenarios:
         expect:
           msg_type: tx_done
           fields: {cmd_seq: 12, strobe_sent: 510}
-  # A peer frame on the air counts as energy above any cca threshold.
   - name: tx_cca_busy_then_clear
+    description: >-
+      A `tx` with `cca` while a peer's frame is on the air sends nothing and is answered `error(channel_busy)`: a
+      frame on the air counts as energy above any threshold. The same `tx` on the quiet channel is sent and answered
+      `tx_done`.
     covers:
       - Q8
     profile: ieee802154_oqpsk_250k
@@ -825,6 +859,9 @@ scenarios:
           msg_type: tx_done
           fields: {cmd_seq: 31, radio: 0, strobe_sent: 0}
   - name: liveness_stats_reply
+    description: >-
+      A `get_stats` is answered with `stats` within 100 ms. It is the command a host sends when it has sent none for
+      30 s, and a missing reply is a lost link (SPECIFICATION.md §7).
     covers:
       - C1
     profile: any
@@ -840,6 +877,9 @@ scenarios:
           msg_type: stats
           fields: {cmd_seq: 40}
   - name: gfsk_preamble_without_sync_times_out
+    description: >-
+      On `gfsk_raw`, a preamble that no sync word follows gives `rx_start(preamble)` and then, no sooner than
+      `sync_timeout_us` after it, `rx_abort(no_sync_after_preamble)`, and no other event.
     covers:
       - F5
     profile: gfsk_raw
@@ -878,6 +918,10 @@ scenarios:
           msg_type: rx_abort
           fields: {radio: 1, freq_hz: 868250000, reason: no_sync_after_preamble}
   - name: gfsk_retune_waits_for_frame
+    description: >-
+      On `gfsk_raw` a frame counts as arriving from its preamble. An `rx_on` to another frequency that arrives during
+      a long preamble is acked at once and waits until the frame has been received; the radio then retunes and
+      receives the next frame on the new frequency.
     covers:
       - F6
       - F4
@@ -939,6 +983,10 @@ scenarios:
           msg_type: rx_frame
           fields: {radio: 1, freq_hz: 869850000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
   - name: gfsk_tx_long_preamble
+    description: >-
+      The preamble of a `gfsk_raw` transmission is set per `tx`: with `preamble_bytes` 1024 the frame goes out behind
+      1024 preamble bytes, and without one behind the profile's standard 8. Each is followed by the sync word and the
+      payload as given.
     covers:
       - F2
       - F3
@@ -987,6 +1035,10 @@ scenarios:
           msg_type: tx_done
           fields: {cmd_seq: 61, radio: 1, strobe_sent: 0}
   - name: gfsk_scan_catches_long_preamble
+    description: >-
+      A `gfsk_raw` scan over three frequencies with no hold. A frame behind a long preamble arrives on each frequency
+      in turn; each time the scan stops on the preamble (`rx_start(preamble)`), stays until the frame has been
+      received (`rx_start(sync)`, `rx_frame`) and then goes on.
     covers:
       - F7
     profile: gfsk_raw
@@ -1077,6 +1129,10 @@ scenarios:
           msg_type: rx_frame
           fields: {radio: 1, freq_hz: 869850000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
   - name: gfsk_cca_busy_and_clear
+    description: >-
+      A `gfsk_raw` `tx` with `cca` while a carrier is on the frequency sends nothing and is answered
+      `error(channel_busy)`. After the carrier has ended the same `tx` is sent, with the standard preamble, and
+      answered `tx_done`.
     covers:
       - F8
     profile: gfsk_raw
@@ -1124,6 +1180,10 @@ scenarios:
           msg_type: tx_done
           fields: {cmd_seq: 71, radio: 1, strobe_sent: 0}
   - name: single_radio_activity
+    description: >-
+      A co-processor without device cap `concurrent_radios` runs one radio at a time. An `rx_on` for radio 1 idles
+      radio 0: the frame that then arrives on radio 0's frequency is not received, and the one on radio 1's frequency
+      is. An `rx_on` for radio 0 then idles radio 1 in the same way: only radio 0's frame is received.
     covers:
       - C10
     profile: any
@@ -1226,6 +1286,10 @@ scenarios:
           msg_type: rx_frame
           fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00123456fedcba000404b83b}
   - name: newer_rx_on_replaces_a_waiting_retune
+    description: >-
+      Two `rx_on` to different frequencies arrive while a frame is arriving. Both are acked at once; the later one
+      replaces the earlier, so after the frame the radio retunes to the second frequency only and never listens on the
+      first.
     covers:
       - Q6
     profile: ieee802154_oqpsk_250k
@@ -1294,6 +1358,9 @@ scenarios:
           msg_type: rx_frame
           fields: {radio: 0, freq_hz: 2425000000, fcs: ok, payload: 01696f0a00fedcba123456000105e986}
   - name: rx_on_to_the_current_frequency_cancels_a_waiting_retune
+    description: >-
+      A retune waits behind a frame, and an `rx_on` to the frequency the radio is already on follows. It replaces the
+      waiting retune, so the radio stays where it is and receives the next frame there.
     covers:
       - Q6
     profile: ieee802154_oqpsk_250k
@@ -1362,6 +1429,9 @@ scenarios:
           msg_type: rx_frame
           fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000105e986}
   - name: rx_scan_refused_keeps_receive_state
+    description: >-
+      A refused command changes nothing (SPECIFICATION.md §2.2). An `rx_scan` with a dwell below the minimum is
+      answered `error(out_of_range)` naming the field, and the radio goes on receiving on the frequency it was on.
     covers:
       - C9
     profile: ieee802154_oqpsk_250k
@@ -1413,7 +1483,15 @@ scenarios:
         expect:
           msg_type: rx_frame
           fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba1234560001046097}
+  # For the next protocol version: the frame that follows the `idle` is on 2475 MHz, where the radio would not
+  # receive it after `then_rx` either, so the steps do not tell an applied `idle` from `then_rx`. A frame on
+  # 2450 MHz would. A changed step is a wire change (tools/wire_guard.py), so it waits for that version.
   - name: commands_during_a_transmission_are_acked_at_once_and_applied_after_it
+    description: >-
+      An `rx_on`, an `idle` and an `rx_scan`, each sent while the radio transmits. Each is acked at once and takes
+      effect when the transmission ends: after the `rx_on` the radio receives on the new frequency and not on the
+      transmission's, after the `idle` (sent behind a `tx` with `then_rx`) no frame is reported, and after the
+      `rx_scan` the radio receives on the scan's frequency.
     covers:
       - Q6
     profile: ieee802154_oqpsk_250k
@@ -1525,6 +1603,9 @@ scenarios:
           msg_type: rx_frame
           fields: {radio: 0, freq_hz: 2425000000, fcs: ok, payload: 01696f0a00fedcba123456000105e986}
   - name: rx_on_listens_within_the_start_bound
+    description: >-
+      The receiver is listening no later than the profile's `rx_on` latency after the command has arrived
+      (SPECIFICATION.md §4): a frame that starts 1001 µs after an `rx_on` is received.
     covers:
       - Q6
     profile: ieee802154_oqpsk_250k
@@ -1564,6 +1645,9 @@ scenarios:
           msg_type: rx_frame
           fields: {radio: 0, freq_hz: 2450000000, fcs: ok, payload: 01696f0a00fedcba123456000103dfe3}
   - name: gfsk_rx_on_listens_within_the_start_bound
+    description: >-
+      The same on `gfsk_raw`, whose `rx_on` latency is 3000 µs: a frame that starts 3001 µs after an `rx_on` is
+      received.
     covers:
       - F6
     profile: gfsk_raw
@@ -1610,6 +1694,10 @@ scenarios:
           msg_type: rx_frame
           fields: {radio: 1, freq_hz: 868950000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
   - name: get_rssi_behind_a_waiting_retune_is_busy
+    description: >-
+      While a retune waits behind a frame, the radio is not yet where the host asked it to be, so a `get_rssi` is
+      answered `error(radio_busy)` at once (SPECIFICATION.md §2.2). After the retune a `get_rssi` is answered with a
+      reading.
     covers:
       - Q10
       - Q6
@@ -1681,6 +1769,9 @@ scenarios:
           msg_type: rssi
           fields: {cmd_seq: 22, radio: 0}
   - name: gfsk_get_rssi_behind_a_waiting_retune_is_busy
+    description: >-
+      As `get_rssi_behind_a_waiting_retune_is_busy`, on `gfsk_raw`, where the retune waits behind a frame from its
+      preamble on.
     covers:
       - F10
       - F6
@@ -1760,6 +1851,9 @@ scenarios:
           msg_type: rssi
           fields: {cmd_seq: 52, radio: 1}
   - name: get_rssi_behind_a_waiting_scan_is_busy
+    description: >-
+      An `rx_scan` that arrives while a frame is arriving waits like a retune, and a `get_rssi` behind it is answered
+      `error(radio_busy)` at once. Once the scan runs, a `get_rssi` is answered with a reading.
     covers:
       - Q10
       - Q7
@@ -1831,6 +1925,8 @@ scenarios:
           msg_type: rssi
           fields: {cmd_seq: 22, radio: 0}
   - name: gfsk_get_rssi_behind_a_waiting_scan_is_busy
+    description: >-
+      As `get_rssi_behind_a_waiting_scan_is_busy`, on `gfsk_raw`.
     covers:
       - F10
       - F7
@@ -1909,11 +2005,12 @@ scenarios:
         expect:
           msg_type: rssi
           fields: {cmd_seq: 52, radio: 1}
-  # A command that waits (README.md §2.2) is replaced by a later one: first a waiting retune by an `idle`,
-  # then a waiting scan by an `rx_on` to the frequency the radio receives on. Nothing waits afterwards, so
-  # `get_rssi` is answered with a reading, and neither the retune nor the scan happens later. The reading's
-  # deadline is not the reply bound (README.md §12).
   - name: a_later_command_replaces_one_that_waits
+    description: >-
+      A command that waits (SPECIFICATION.md §2.2) is replaced by a later one: first a waiting retune by an `idle`,
+      then a waiting scan by an `rx_on` to the frequency the radio receives on. Nothing waits afterwards, so
+      `get_rssi` is answered with a reading, and neither the retune nor the scan happens later. The reading's deadline
+      is not the reply bound (SPECIFICATION.md §12).
     covers:
       - Q6
       - Q10
@@ -2045,10 +2142,12 @@ scenarios:
         expect:
           msg_type: rx_frame
           fields: {radio: 0, freq_hz: 2425000000, fcs: ok, payload: 01696f0a00fedcba123456000105e986}
-  # A refused command changes nothing (README.md §2.2), so it does not replace a command that waits: an `rx_scan`
-  # refused for its dwell leaves a retune that waits for a frame in place, which applies when the frame ends; a `tx`
-  # refused `radio_busy` leaves an `rx_on` that waits for a transmission in place, which applies when the transmission ends.
   - name: a_refused_command_leaves_a_waiting_one_waiting
+    description: >-
+      A refused command changes nothing (SPECIFICATION.md §2.2), so it does not replace a command that waits: an
+      `rx_scan` refused for its dwell leaves a retune that waits for a frame in place, which applies when the frame
+      ends; a `tx` refused `radio_busy` leaves an `rx_on` that waits for a transmission in place, which applies when
+      the transmission ends.
     covers:
       - Q6
       - C9

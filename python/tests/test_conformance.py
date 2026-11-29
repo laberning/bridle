@@ -60,7 +60,7 @@ class FakeProcess:
 
 
 class CarrierHookCommand(unittest.TestCase):
-    """The external transmitter of `--ref-cmd` (README.md §11): the runner appends the frequency and start or stop."""
+    """The external transmitter of `--ref-cmd` (SPECIFICATION.md §11): the runner appends the frequency and start or stop."""
 
     def test_the_runner_appends_the_frequency_and_the_action(self):
         calls = []
@@ -192,7 +192,7 @@ class ExternalTransmitterRunsF10(unittest.TestCase):
         self.assertGreaterEqual(hook.stopped, 4)
 
     def test_the_stand_ins_carrier_ends_at_stop(self):
-        # README.md §11: the carrier stays until the `stop`, not past it, so a reading 1 ms after the `stop` is quiet.
+        # SPECIFICATION.md §11: the carrier stays until the `stop`, not past it, so a reading 1 ms after the `stop` is quiet.
         session = air.SimSession(STUB)
         self.addCleanup(session.close)
         driver = NoGfskAir(session)
@@ -260,7 +260,7 @@ class NoGfskReceiver(NoGfskAir):
 
 
 class SimWatcher:
-    """A stand-in for the external watcher's command (README.md §11): what `subprocess.run` returns for it. It reports
+    """A stand-in for the external watcher's command (SPECIFICATION.md §11): what `subprocess.run` returns for it. It reports
     the co-processor's frames with a sync word from the simulated air, as a watcher that listens on the frequency
     does, and a report per `mode`: `ok`, `silent` (a well-formed report of nothing), `nothing` (no output at all),
     `fails` (exit 2), `times-out`, `garbled`, `short` (announces one more than it lists), `extra` (a foreign transmission in the quiet-channel window), `ghost` (reports one
@@ -428,7 +428,7 @@ class Ieee154ReferenceWithExternalHooks(unittest.TestCase):
 
 
 class WatchHookCommand(unittest.TestCase):
-    """The external watcher of `--watch-cmd` (README.md §11): its command line, its report, its window."""
+    """The external watcher of `--watch-cmd` (SPECIFICATION.md §11): its command line, its report, its window."""
 
     @staticmethod
     def _hook(stdout: str, calls=None, clock=None):
@@ -939,7 +939,7 @@ class Lockstep(unittest.TestCase):
         self.assertEqual({r.status for r in results.values()}, {"PASS"})
 
     def test_c7_waits_for_the_boot_after_each_soft_reset_before_it_sends_anything(self):
-        # README.md §2.2: after a `soft_reset` a host sends nothing until the co-processor has booted.
+        # SPECIFICATION.md §2.2: after a `soft_reset` a host sends nothing until the co-processor has booted.
         log = []
         real_send, real_wait = conformance.Peer.send, conformance.wait_boot_ready
 
@@ -1632,7 +1632,7 @@ class Matching(unittest.TestCase):
 
 
 class SignalReadingRule(unittest.TestCase):
-    """The one rule of Q10 and F10 (README.md §11): the first reading and at least four of the five at or above the lower
+    """The one rule of Q10 and F10 (SPECIFICATION.md §11): the first reading and at least four of the five at or above the lower
     edge, the median of the readings at or below the upper edge."""
 
     LOWER, UPPER = -75, -53
@@ -1682,7 +1682,7 @@ class SignalReadingRule(unittest.TestCase):
 
 
 class AttemptsClause(unittest.TestCase):
-    """How a case of Q10 and F10 reports its attempts (README.md §11)."""
+    """How a case of Q10 and F10 reports its attempts (SPECIFICATION.md §11)."""
 
     def test_one_attempt(self):
         self.assertEqual(conformance._attempts_clause("right after a retune", [], 3), "case right after a retune: 1 attempt")
@@ -1697,7 +1697,7 @@ class AttemptsClause(unittest.TestCase):
 
 
 class CarrierRetryReport(unittest.TestCase):
-    """How a case of Q8 and F8 reports its attempts, with the same code as Q10 and F10 (README.md §11)."""
+    """How a case of Q8 and F8 reports its attempts, with the same code as Q10 and F10 (SPECIFICATION.md §11)."""
 
     INTO = "the port transmitted into the carrier, which has no gaps"
 
@@ -1778,7 +1778,7 @@ class CarrierRetryReport(unittest.TestCase):
 
 
 class AttemptsHelper(unittest.TestCase):
-    """The loop and the clause of `_Attempts` (README.md §11)."""
+    """The loop and the clause of `_Attempts` (SPECIFICATION.md §11)."""
 
     def test_the_attempts_stop_at_the_first_that_passes(self):
         reasons = iter(["why 1", None])
@@ -1820,7 +1820,7 @@ class AttemptsHelper(unittest.TestCase):
 
 
 class ForcedRetuneVerdict(unittest.TestCase):
-    """forced_retune_fault(): what the events around a forced `rx_on` say about the reception it cut (README.md §11)."""
+    """forced_retune_fault(): what the events around a forced `rx_on` say about the reception it cut (SPECIFICATION.md §11)."""
 
     FREQ = 2_450_000_000
 
@@ -1871,7 +1871,7 @@ class ForcedRetuneVerdict(unittest.TestCase):
 
 
 class QuietReadingRule(unittest.TestCase):
-    """The quiet-channel rule of Q10 and F10 (README.md §11): the median of the quiet readings below the threshold."""
+    """The quiet-channel rule of Q10 and F10 (SPECIFICATION.md §11): the median of the quiet readings below the threshold."""
 
     THRESHOLD = -75
 
