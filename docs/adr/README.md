@@ -20,3 +20,4 @@ latest release.
 - [0014: The conformance list counts the runs of a check](0014-the-conformance-list-counts-the-runs-of-a-check.md)
 - [0015: Names follow a few rules](0015-names-follow-a-few-rules.md)
 - [0016: The link framing has no length field](0016-the-link-framing-has-no-length-field.md)
+- [0017: A check's repeated series may be carried to the next release](0017-a-checks-repeated-series-may-be-carried-to-the-next-release.md)

@@ -1,6 +1,6 @@
 # ADR 0014: The conformance list counts the runs of a check
 
-**Status:** Accepted, amends [ADR 0012](0012-nothing-is-released-that-no-port-has-passed-a-check-for.md) (the conformance list's rows)
+**Status:** Accepted, amends [ADR 0012](0012-nothing-is-released-that-no-port-has-passed-a-check-for.md) (the conformance list's rows), amended by [ADR 0017](0017-a-checks-repeated-series-may-be-carried-to-the-next-release.md) (Runs count a carried series)
 
 ## Context
 
