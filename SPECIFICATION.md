@@ -642,8 +642,8 @@ What an io-homecontrol host requires:
 | io-homecontrol 2.4 GHz | `ieee802154_oqpsk_250k` in 2400–2483.5 MHz | `strobe`, `rx_scan` |
 | io-homecontrol 868 MHz | `gfsk_raw` in 863–870 MHz, ≥ 38.4 kb/s, `rx_capture_bytes` ≥ 48 | `rx_scan`, `max_preamble_bytes` ≥ 4096 |
 
-The 4096 bytes of `max_preamble_bytes` cover the io-homecontrol hub's default 868 MHz wake-up, 2472 bytes (515 ms at
-38.4 kb/s, [ADR 0118](https://github.com/laberning/home_io_control/blob/main/docs/adr/0118-the-wake-up-preamble-defaults-to-515-ms.md)
+The 4096 bytes of `max_preamble_bytes` cover the io-homecontrol hub's default 868 MHz wake-up, 2448 bytes (510 ms at
+38.4 kb/s, [ADR 0118](https://github.com/laberning/home_io_control/blob/main/docs/adr/0118-the-wake-up-preamble-defaults-to-510-ms.md)
 of Home IO Control), and leave room to lengthen it to 853 ms. A host that needs more checks the radio's descriptor at
 the handshake and does not start.
 
@@ -733,7 +733,7 @@ co-processor whose `ready` lacks one.
   per-packet preamble takes any value from 1 up to the radio's `max_preamble_bytes` (descriptor, §4); a
   longer one is answered `error(out_of_range)`. The field allows up to 65 535 bytes; a chip that
   counts the preamble in bits in a 16-bit field advertises 8 191. A long preamble is how 868 MHz io
-  wakes a duty-cycled receiver (2472 bytes ≈ 515 ms at 38.4 kb/s, the example below). A host checks the capacity it
+  wakes a duty-cycled receiver (2472 bytes ≈ 515 ms at 38.4 kb/s in the example below). A host checks the capacity it
   needs against `max_preamble_bytes` at the handshake.
 - **Strobe:** a timed burst of short frames before the main frame. It is the 802.15.4 equivalent
   of a long preamble, for radios that sample briefly and sleep in between.
@@ -806,8 +806,8 @@ Example (868 MHz io-homecontrol on a `gfsk_raw` radio, vectors `set_params_io868
 `tx_io868_long_preamble`): 38 400 b/s, 19 200 Hz deviation, Gaussian BT 1.0, 117.3 kHz RX
 bandwidth (above the 76.8 kHz that bit rate plus twice the deviation needs, with margin for the
 peers' carrier offset), sync word `57 FD 99`, `rx_capture_bytes` 48, preamble detection after 16 bits (a quiet bench reports no false preamble at 16 bits and several per second at 8). A wake-up is a `tx` with
-`preamble_bytes` 2472, which is 515 ms at that bit rate: the hub's default wake-up duration
-([ADR 0118](https://github.com/laberning/home_io_control/blob/main/docs/adr/0118-the-wake-up-preamble-defaults-to-515-ms.md)
+a long `preamble_bytes`, 2472 in the vector, which is 515 ms at that bit rate (the hub's default wake-up is 510 ms,
+2448 bytes, [ADR 0118](https://github.com/laberning/home_io_control/blob/main/docs/adr/0118-the-wake-up-preamble-defaults-to-510-ms.md)
 of Home IO Control), and a continuation frame uses the standard preamble.
 
 ## 6. Ordering rule
