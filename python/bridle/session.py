@@ -100,7 +100,7 @@ def _header(messages: list[dict], host_version: str | None) -> dict:
         return next((item["value"] for item in info if item["id"] == name), None)
 
     return {"host_version": host_version, "firmware_version": first("fw_version"), "board": first("board"),
-            "mcu": ready["mcu"] if ready else None,
+            "mcu": ready.get("mcu") if ready else None,
             "proto": f"{ready['proto_major']}.{ready['proto_minor']}" if ready else None,
             "reset_cause": first("reset_cause"),
             "radios": [item["value"] for item in info if item["id"] == "radio"]}

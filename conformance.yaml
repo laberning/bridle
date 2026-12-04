@@ -54,6 +54,11 @@ checks:
     name: Single-radio activity (only with two radios and no device cap `concurrent_radios`)
     criterion: 'Scenario `single_radio_activity`: after `rx_on` to radio 1, radio 0 reports no frame; after `rx_on` to radio 0, radio 1 reports none; the radio addressed last receives'
     independent_confirmation: false
+  - id: C11
+    group: common
+    name: Loader entry
+    criterion: 'An `enter_loader` with a wrong magic → `malformed` and no reboot, and the next `hello` is answered with the application''s `ready`; an application without device cap `loader_entry` answers a correct `enter_loader` with `error(unsupported)` naming the bit of `loader_entry`. The four update messages (`fw_begin`, `fw_data`, `fw_end`, `loader_exit`) are answered `error(unknown_type)` by an application (§3.3)'
+    independent_confirmation: false
   - id: Q1
     group: ieee802154_oqpsk_250k
     name: Custom SFD (every 802.15.4 radio)
@@ -153,4 +158,24 @@ checks:
     group: gfsk_raw
     name: Signal reading
     criterion: 'As Q10, with the same rule for its readings, and with a `gfsk_raw` carrier (a preamble with no sync word) of at least 10 dB above the 868 MHz threshold of F8, on the command channel, and the retune to the third channel of vector `rx_scan_io868_idle`. The reply is judged against the `gfsk_raw` bound of the §4 table. The forced retune of Q10 runs on the preamble: the carrier holds the radio in a reception from preamble detection (`rx_start` with stage `preamble`) on the command channel for `sync_timeout_us`, and the `rx_abort(forced_retune)` ends that hold; a forced retune in the moment after a hold ran out (its `rx_abort(no_sync_after_preamble)`) and before the radio detects the preamble again finds no reception in progress and is taken again, as in Q10; a preamble the radio does not report fails the case, a carrier of `--ref-cmd` included (§11 names the preamble it must be). The carrier comes from the reference radio when it sends `gfsk_raw`, otherwise from the external transmitter (`--ref-cmd`, §11); with neither the check is skipped. Scenario `gfsk_get_rssi_during_the_shortest_scan_dwell`: the same with a carrier on both frequencies from before the command, which every fresh reading sees however long the radio takes for it; a radio whose reading outlasts the dwell extends it once. Scenarios `gfsk_get_rssi_behind_a_waiting_retune_is_busy` and `gfsk_get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(radio_busy)` at once, and a reading follows once the frame is over'
+    independent_confirmation: false
+  - id: L1
+    group: loader
+    name: Loader handshake (only with device cap `loader_entry`)
+    criterion: 'After an `enter_loader` is acked, a `ready` with `proto_major` 255 and `proto_minor` 1 follows within 2 s, with `cmd_seq` 0 and message counter 0, `reset_cause` `soft`, `fw_version` and `board` within their bounds (§4), `board` the application''s when it states one, no `mcu` and no `caps`, no `radio` and no `event_queue_depth` TLV, `app_valid` 1 with `app_fw_version` and `app_proto` naming the application that entered it and its protocol version, and `max_reply_ms` from 1 to 30000; `hello` is answered with such a `ready` within `max_reply_ms`, and so is `loader_exit` with its `ack`. Scenarios `enter_loader_and_leave_it` and `a_loader_answers_only_the_update_messages`: `loader_exit` is answered `ack` and the application''s boot `ready` follows; every command of an application, `enter_loader` and `soft_reset` included, is answered `error(unknown_type)` in the loader, and a `fw_data` with no update begun `error(out_of_order)` with expected offset 0'
+    independent_confirmation: false
+  - id: L2
+    group: loader
+    name: Update (only with device cap `loader_entry`)
+    criterion: 'Scenario `an_update_replaces_the_application`: `fw_begin` with the image header, then every `fw_data` in order, then `fw_end`, each answered `ack`, and after the `ack` of `fw_end` the application''s boot `ready`. Scenario `a_repeated_chunk_is_acked_again`: the chunk sent again after its `ack` is acked again and not written twice (the update still ends with `ack` at `fw_end`). The reply to every command comes within the loader''s `max_reply_ms` (the scenarios'' deadlines are the largest it may state, 30 s)'
+    independent_confirmation: false
+  - id: L3
+    group: loader
+    name: Refused updates (only with device cap `loader_entry`)
+    criterion: 'Scenario `a_chunk_out_of_order_is_refused`: a chunk at another offset than the next, and a `fw_end` before the whole application was sent, are `error(out_of_order)` naming the expected offset, change nothing, and the update goes on; a second `fw_begin` starts it over. Scenario `a_wrong_board_is_refused`: `error(wrong_board)`, and `loader_exit` still starts the application, which `fw_begin` did not invalidate. Scenario `a_bad_header_is_refused`: a header version other than 1 and a `body_bytes` of 0 are `error(bad_image)`. Scenario `a_bad_hash_leaves_no_application`: a `fw_end` over data that does not match the header is `error(bad_hash)`; then `loader_exit` is `error(no_app)` and a `hello` is answered with a `ready` with `app_valid` 0 and without `app_fw_version`; a complete update restores the application. `error(flash_fail)` cannot be provoked by a host and is not checked'
+    independent_confirmation: false
+  - id: L4
+    group: loader
+    name: Interrupted update (only with device cap `loader_entry`)
+    criterion: 'Scenario `an_interrupted_update_is_started_again`: a reset after a chunk of an update that was begun gives a `ready` of the loader, not of the application, with `app_valid` 0 and no `app_fw_version`; the update then runs again from `fw_begin` and ends with `ack` at `fw_end` and the application''s boot `ready`'
     independent_confirmation: false

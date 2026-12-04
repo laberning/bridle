@@ -368,18 +368,69 @@ class Step09To010(unittest.TestCase):
         with self.assertRaisesRegex(migrate.MigrationRefused, r"message 0: a ready reports protocol 0\.8, not 0\.9"):
             migrate.migrate(self.recording, self.raw, "0.10")
 
-    def test_a_chain_from_0_5_records_every_step_to_the_current_version(self):
-        recording, raw = _load("recording_0_5.yaml")
-        migrated, steps = migrate.migrate(recording, raw)
-        self.assertEqual(steps[-1], "0.9->0.10")
-        self.assertEqual(session.hex_problems(migrated), [])
-
     def test_an_older_recording_is_read_with_its_descriptors_in_the_current_layout(self):
         lifted = migrate.in_current_names(self.recording)
         self.assertEqual(session.hex_problems(self.recording), [])
         self.assertTrue(all("strobe_min_gap_us" in r for r in lifted["header"]["radios"]))
         self.assertNotIn("strobe_min_gap_us", self.recording["header"]["radios"][0], "the recording itself is not changed")
 
+
+
+class Step010To011(unittest.TestCase):
+    """0.11 adds the loader (`enter_loader`, `loader_entry`, the update messages): an application's recording keeps its
+    layout, and only the version a `ready` reports moves."""
+
+    def setUp(self):
+        self.recording, self.raw = _load("expected_0_10.yaml")
+
+    def test_the_output_is_byte_exact(self):
+        with _fixed_tool():
+            migrated, steps = migrate.migrate(self.recording, self.raw, "0.11")
+        self.assertEqual(steps, ["0.10->0.11"])
+        self.assertEqual(_dump(migrated), (FIXTURES / "expected_0_11.yaml").read_text())
+
+    def test_each_ready_reports_the_new_version_and_nothing_else_changes(self):
+        migrated, _ = migrate.migrate(self.recording, self.raw, "0.11")
+        self.assertEqual((migrated["protocol"], migrated["header"]["proto"]), ("0.11", "0.11"))
+        readies = 0
+        for before, after in zip(self.recording["messages"], migrated["messages"]):
+            if before["msg_type"] != "ready":
+                self.assertEqual(before, after)
+                continue
+            readies += 1
+            self.assertEqual(after["fields"]["proto_minor"], 11)
+            self.assertEqual({k: v for k, v in after["fields"].items() if k != "proto_minor"},
+                             {k: v for k, v in before["fields"].items() if k != "proto_minor"})
+            self.assertEqual(len(after["hex"]), len(before["hex"]))
+        self.assertGreater(readies, 0)
+        self.assertEqual(session.hex_problems(migrated), [])
+        jsonschema.validate(migrated, SCHEMA)
+
+    def test_a_ready_of_another_version_is_refused_naming_the_message(self):
+        migrate.set_ready_minor(self.recording["messages"][0], 8)
+        with self.assertRaisesRegex(migrate.MigrationRefused, r"message 0: a ready reports protocol 0\.8, not 0\.10"):
+            migrate.migrate(self.recording, self.raw, "0.11")
+
+    def test_a_message_in_the_loaders_block_is_refused_naming_it(self):
+        self.recording["messages"].append({"msg_type": bridle.LOADER_BLOCK[0], "seq": 1, "dir": "host_to_coproc",
+                                           "host_ms": 1, "hex": "7001"})
+        index = len(self.recording["messages"]) - 1
+        with self.assertRaisesRegex(migrate.MigrationRefused, rf"message {index}: type 0x70 is enter_loader in 0\.11"):
+            migrate.migrate(self.recording, self.raw, "0.11")
+
+    def test_a_type_that_stays_undefined_is_carried_over(self):
+        # Check C9 sends the top of the command range, 0x7F, which lies in the loader's block and stays undefined.
+        top = bridle.RANGES["command"][1]
+        self.recording["messages"].append({"msg_type": top, "seq": 1, "dir": "host_to_coproc", "host_ms": 1,
+                                           "hex": f"{top:02x}01"})
+        migrated, _ = migrate.migrate(self.recording, self.raw, "0.11")
+        self.assertEqual(migrated["messages"][-1]["msg_type"], top)
+
+    def test_a_chain_from_0_5_records_every_step_to_the_current_version(self):
+        recording, raw = _load("recording_0_5.yaml")
+        migrated, steps = migrate.migrate(recording, raw)
+        self.assertEqual(steps[-2:], ["0.9->0.10", "0.10->0.11"])
+        self.assertEqual(session.hex_problems(migrated), [])
 
 class ReleaseNotes(unittest.TestCase):
     def test_the_rename_table_is_complete_and_the_notes_of_a_renaming_release_carry_it(self):

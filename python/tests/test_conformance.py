@@ -514,9 +514,14 @@ class Registry(unittest.TestCase):
 class AgainstTheStub(unittest.TestCase):
     def test_a_conforming_stub_passes(self):
         results = _run()
-        for check in ("C1", "C3", "C5", "C6", "C9", "F1", "scenario liveness_stats_reply"):
+        for check in ("C1", "C3", "C5", "C6", "C9", "C11", "F1", "scenario liveness_stats_reply"):
             self.assertEqual(results[check].status, "PASS", str(results[check]))
+        self.assertEqual(results["L1"].status, "SKIP")  # the stub has no loader entry
         self.assertNotIn("FAIL", {r.status for r in results.values()})
+
+    def test_an_application_that_takes_the_update_messages_fails_c11(self):
+        results = _run("app-takes-update-messages", checks=["C11"])
+        self.assertEqual(results["C11"].status, "FAIL", str(results["C11"]))
 
     def test_each_bug_fails_its_check(self):
         cases = {"no-link-err": "C3", "set-params-partial": "C5",
@@ -537,7 +542,7 @@ class Lockstep(unittest.TestCase):
 
     def test_a_conforming_simulator_passes_everything_that_applies(self):
         air_side = set(conformance.AIR_CHECKS) | conformance.SCENARIO_CHECKS
-        for check in sorted(air_side | {"C1", "C3", "C5", "C6", "C9"}):
+        for check in sorted(air_side | {"C1", "C3", "C5", "C6", "C9", "C11", "L1"}):
             self.assertEqual(self.good[check].status, "PASS", str(self.good[check]))
         scenarios = [r for n, r in self.good.items() if n.startswith("scenario ")]
         for result in scenarios:
@@ -560,11 +565,31 @@ class Lockstep(unittest.TestCase):
                  "tx-drops-commands": "Q6", "slow-listen": "Q6", "gfsk-slow-listen": "F6",
                  "no-release-on-close": "C7", "takeover-by-any": "C7", "takeover-keeps-radios": "C7",
                  "no-expiry": "C7", "rssi-cached": "Q10", "rssi-no-reading": "Q10", "rssi-not-held": "Q10",
-                 "refused-tx-idles": "C9"}
+                 "refused-tx-idles": "C9", "enter-loader-ignores-magic": "C11",
+                 "loader-keeps-app-valid": "L3", "loader-hash-unchecked": "L3", "loader-repeat-refused": "L2",
+                 "loader-board-unchecked": "L3", "loader-gap-accepted": "L3",
+                 "loader-answers-application-commands": "scenario a_loader_answers_only_the_update_messages",
+                 "loader-restart-ignored": "L3", "loader-ready-hides-app": "L1", "loader-reply-limit-unstated": "L1",
+                 "loader-reply-limit-over-cap": "L1"}
         for bug, check in cases.items():
             with self.subTest(bug):
                 results = _sim(bug, checks=[check])
                 self.assertEqual(results[check].status, "FAIL", str(results[check]))
+
+    def test_a_loader_failure_leaves_the_checks_after_it_their_own_results(self):
+        # Each bug leaves the simulator in its loader where it fails: without a valid application (the wrong board is
+        # taken, which invalidates it) or with one (C11's wrong magic reboots into the loader). The runner brings the
+        # application back, so the scenario after it and the checks after it pass.
+        scenarios = ["a_wrong_board_is_refused", "a_bad_header_is_refused"]
+        for bug, failing, checks in (("loader-board-unchecked", "scenario a_wrong_board_is_refused", ["C9", "L1"]),
+                                     ("enter-loader-ignores-magic", "C11", ["C11", "L1"])):
+            with self.subTest(bug):
+                results = _sim(bug, checks=checks, scenarios=scenarios)
+                self.assertEqual(results[failing].status, "FAIL", str(results[failing]))
+                self.assertNotIn("afterwards", results[failing].detail)
+                for name in [f"scenario {s}" for s in scenarios] + checks:
+                    if name != failing:
+                        self.assertEqual(results[name].status, "PASS", str(results[name]))
 
     def test_each_signal_reading_bug_fails_the_check_of_each_profile(self):
         for bug in ("rssi-cached", "rssi-no-reading", "rssi-not-held"):

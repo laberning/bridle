@@ -120,6 +120,7 @@ def _fixed_body_bytes(type_name: str) -> int:
 def _direction_functions() -> list[str]:
     (cmd_lo, cmd_hi), (rep_lo, rep_hi), (evt_lo, evt_hi) = (bridle.RANGES[k] for k in ("command", "reply", "event"))
     known = sorted(v for v in bridle.MSG_TYPE.values() if bridle.is_known_command(v))
+    loader = sorted(v for v in bridle.MSG_TYPE.values() if bridle.is_loader_command(v))
     out = ["/// The largest decoded message: msg_type, seq, body and CRC.",
            f"static constexpr size_t MAX_DECODED_BYTES = {bridle.MAX_DECODED};", "",
            f"/// A command: host to co-processor (0x{cmd_lo:02X}-0x{cmd_hi:02X}).",
@@ -136,6 +137,11 @@ def _direction_functions() -> list[str]:
            "constexpr bool is_known_command(uint8_t type) {",
            "  switch (type) {"]
     out += [f"    case 0x{v:02X}:" for v in known]
+    out += ["      return true;", "    default:", "      return false;", "  }", "}",
+            "/// A command a loader answers (`hello` and the update messages); anything else in the command range is",
+            "/// `unknown_type` there (SPECIFICATION.md section 3.3).",
+            "constexpr bool is_loader_command(uint8_t type) {", "  switch (type) {"]
+    out += [f"    case 0x{v:02X}:" for v in loader]
     out += ["      return true;", "    default:", "      return false;", "  }", "}", "",
             "/// The specific reply a command draws besides `error`; 0 for a type that is not a command.",
             "constexpr uint8_t reply_type_of(uint8_t command) {", "  switch (command) {"]
@@ -194,6 +200,13 @@ def _body_sizes() -> list[str]:
                        f"{_fixed_body_bytes(type_name)};")
     out.append(f"/// Bytes of a `radio` info TLV value (.ksy type `radio_descriptor`).")
     out.append(f"static constexpr size_t RADIO_DESCRIPTOR_BYTES = {_fixed_body_bytes('radio_descriptor')};")
+    out += ["/// Bytes of a firmware image header, the body of `fw_begin` (SPECIFICATION.md section 3.3).",
+            f"static constexpr size_t IMAGE_HEADER_BYTES = {bridle.IMAGE_HEADER_BYTES};",
+            "/// Most data bytes one `fw_data` carries.",
+            f"static constexpr size_t FW_DATA_MAX_BYTES = {bridle.FW_DATA_MAX_BYTES};",
+            "/// A loader's `ready` carries this `proto_major`, and `proto_minor` is the loader protocol's revision.",
+            f"static constexpr uint8_t LOADER_PROTO_MAJOR = {bridle.LOADER_PROTO_MAJOR};",
+            f"static constexpr uint8_t LOADER_REVISION = {bridle.LOADER_REVISION};"]
     for _, entry in sorted(bridle._enum_entries("info_id").items()):
         if "-max-bytes" in entry:
             out.append(f"/// Longest `{entry['id']}` info string the spec allows.")
@@ -312,6 +325,8 @@ def complete_event(msg: str, fields: dict, when_us: int, host: dict | None, air:
     elif msg == "error":
         f.setdefault("detail", host_fields.get("cca_threshold_dbm", 0) & 0xFFFF
                      if f.get("code") == "channel_busy" else 0)
+        if f.get("code") == "out_of_order":
+            f.setdefault("expected_offset", 0)
     elif msg == "ack":
         pass
     elif msg == "params_ack":

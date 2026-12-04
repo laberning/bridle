@@ -25,8 +25,22 @@ A `--bug` breaks one rule, so the tests can show the runner reports it:
 - `extra-log`: every reply is followed by an unrequested `log` (every scenario)
 - `lax-errors`: a command with a bad body is dropped instead of answered `malformed` (check C9)
 - `ignore-magic`: `enter_bootloader` reboots whatever its magic (check C9)
+- `app-takes-update-messages`: the application answers the update messages `ack`, not `unknown_type` (check C11)
 
-The lockstep form has one bug per air-side check:
+The lockstep form has one bug per air-side check, and one per rule of the loader it holds (SPECIFICATION.md §3.3):
+
+- `enter-loader-ignores-magic` (C11): `enter_loader` reboots into the loader whatever its magic
+- `loader-keeps-app-valid` (scenarios `a_bad_hash_leaves_no_application`, `an_interrupted_update_is_started_again`): `fw_begin`
+  does not make the stored application invalid
+- `loader-hash-unchecked` (scenario `a_bad_hash_leaves_no_application`): `fw_end` acks data whose SHA-256 is not the header's
+- `loader-repeat-refused` (scenario `a_repeated_chunk_is_acked_again`): a chunk sent twice is refused `out_of_order`
+- `loader-board-unchecked` (scenario `a_wrong_board_is_refused`): `fw_begin` takes an image for another board
+- `loader-gap-accepted` (scenario `a_chunk_out_of_order_is_refused`): a chunk that skips ahead is written and acked
+- `loader-answers-application-commands` (scenario `a_loader_answers_only_the_update_messages`): a loader answers `get_stats`
+- `loader-restart-ignored` (scenario `a_chunk_out_of_order_is_refused`): a second `fw_begin` does not start the update over
+- `loader-reply-limit-unstated` (L1): the loader's `ready` has no `max_reply_ms`
+- `loader-reply-limit-over-cap` (L1): the loader's `max_reply_ms` is past the largest the specification allows
+- `loader-ready-hides-app` (L1): the loader's `ready` names no application although a valid one is stored
 
 - `sfd-ignored` (Q1): a frame is received whatever its SFD
 - `crc-always-ok` (Q2): a corrupted FCS is reported as crc `ok`
@@ -131,6 +145,7 @@ The lockstep form has one bug per air-side check:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import heapq
 import json
 import os
@@ -180,7 +195,11 @@ class Stub:
         """One command, checked in the order of spec §2.2 (type and layout are checked by serve())."""
         radio = f.get("radio")
         cap = missing_cap(RADIO, msg, f)
-        if radio is not None and radio not in (0, bridle.DEVICE_SCOPE):
+        if msg == "enter_loader":
+            self.error(seq, "unsupported", bridle.DEVICE_CAPS_BITS.index("loader_entry"))  # the stub holds no loader
+        elif msg in ("fw_begin", "fw_data", "fw_end", "loader_exit"):  # bug `app-takes-update-messages`
+            self.emit("ack", {"cmd_seq": seq})
+        elif radio is not None and radio not in (0, bridle.DEVICE_SCOPE):
             self.error(seq, "no_such_radio", radio)
         elif cap is not None:
             self.error(seq, "unsupported", cap)
@@ -250,7 +269,8 @@ class Stub:
                     self.link_err += self.bug != "no-link-err"
                     continue
                 msg = bridle._name(bridle.MSG_TYPE, msg_type)
-                if not bridle.is_known_command(msg_type):
+                takes = self.bug == "app-takes-update-messages" and bridle.is_loader_command(msg_type)
+                if not bridle.is_known_command(msg_type) and not takes:
                     self.error(seq, "unknown_type")
                     continue
                 if msg == "enter_bootloader" and self.bug == "ignore-magic":
@@ -274,9 +294,11 @@ RADIO_154 = {**bridle.RADIO_2G4, "radio": 0}
 # Radio 1 is the `gfsk_raw` radio of vector `ready_dual_band`.
 RADIO_GFSK = bridle.RADIO_868
 RADIO_154 = {**RADIO_154, "strobe_jitter_us": 5}
+SIM_BOARD = "stub-sim-board"
 SIM_READY = {**next(v for v in bridle.POSITIVE if v[0] == "ready_nrf52840_boot")[4],
-             "caps": {"bootloader": False, "usb_cdc": True},
-             "info": [{"id": "fw_version", "value": "stub-sim"}, {"id": "radio", "value": RADIO_154},
+             "caps": {"bootloader": False, "usb_cdc": True, "loader_entry": True},
+             "info": [{"id": "fw_version", "value": "stub-sim"}, {"id": "board", "value": SIM_BOARD},
+                      {"id": "radio", "value": RADIO_154},
                       {"id": "radio", "value": RADIO_GFSK},
                       {"id": "event_queue_depth", "value": QUEUE_DEPTH},
                       {"id": "reset_cause", "value": "pin"}]}
@@ -286,6 +308,25 @@ def sim_ready(cause: str, cmd_seq: int = 0) -> dict:
     """The lockstep stub's `ready` after a boot with this `reset_cause`."""
     info = [item for item in SIM_READY["info"] if item["id"] != "reset_cause"]
     return {**SIM_READY, "info": [*info, {"id": "reset_cause", "value": cause}], "cmd_seq": cmd_seq}
+
+
+SIM_LOADER_VERSION = "stub-loader"
+SIM_REPLY_LIMIT_MS = 1000  # the `max_reply_ms` the simulated loader states
+SIM_LOADER_ROOM_BYTES = 1 << 20  # the largest application the simulated loader has room for
+
+
+def sim_loader_ready(cause: str, cmd_seq: int, app: bool, max_reply_ms: int | None = SIM_REPLY_LIMIT_MS) -> dict:
+    """The simulated loader's `ready` (SPECIFICATION.md §3.3): `proto_major` 255, no `mcu` and no `caps`, the loader's own
+    info set and the application it holds when it is valid."""
+    info = [{"id": "fw_version", "value": SIM_LOADER_VERSION}, {"id": "board", "value": SIM_BOARD},
+            {"id": "reset_cause", "value": cause}, {"id": "app_valid", "value": int(app)}]
+    if max_reply_ms is not None:
+        info.append({"id": "max_reply_ms", "value": max_reply_ms})
+    if app:
+        info += [{"id": "app_fw_version", "value": "stub-sim"},
+                 {"id": "app_proto", "value": {"major": bridle.PROTO_MAJOR, "minor": bridle.PROTO_MINOR}}]
+    return {"cmd_seq": cmd_seq, "proto_major": bridle.LOADER_PROTO_MAJOR, "proto_minor": bridle.LOADER_REVISION,
+            "info": info}
 
 
 CLAIM_EXPIRY_US = 60_000_000  # SPECIFICATION.md §2.1: a host link expires after 60 s without a valid command
@@ -742,6 +783,8 @@ class SimStub:
         self.device_frames: list[dict] = []           # what this co-processor transmitted
         self.inbuf = [b"", b""]
         self.g = GfskUnit(self)
+        self.app_valid = True        # the flash holds a valid application; survives every reboot
+        self.enter_loader = False    # `enter_loader` was acked: the next boot is the loader's
         self.boot("pin")
 
     # === Engine ===
@@ -770,9 +813,20 @@ class SimStub:
         self.held = [False, False]
         self.stats = {"rx_ok": 0, "rx_fcs_bad": 0, "rx_overflow": 0, "tx_ok": 0, "link_err": 0, "log_dropped": 0,
                       "rx_short": 0}
+        self.loader = self.enter_loader or not self.app_valid  # SPECIFICATION.md §3.3: a loader starts by itself without an application
+        self.enter_loader = False
+        self.update: dict | None = None  # the update begun: {"header", "body", "last"}
         self.reset_protocol_state()
         for link in (0, 1):
-            self.write(link, "ready", sim_ready(cause))
+            self.write(link, "ready", self.ready_fields(cause))
+
+    def ready_fields(self, cause: str, cmd_seq: int = 0) -> dict:
+        """The `ready` of what runs now: the application, or the loader."""
+        if self.loader:
+            limit = {"loader-reply-limit-unstated": None,
+                     "loader-reply-limit-over-cap": bridle.LOADER_MAX_REPLY_MS[1] + 1}.get(self.bug, SIM_REPLY_LIMIT_MS)
+            return sim_loader_ready(cause, cmd_seq, self.app_valid and self.bug != "loader-ready-hides-app", limit)
+        return sim_ready(cause, cmd_seq)
 
     def reset_protocol_state(self) -> None:
         """What a boot, a takeover and a USB close share (SPECIFICATION.md §2.1): a transmission stopped without `tx_done`,
@@ -811,7 +865,7 @@ class SimStub:
             self.reset_protocol_state()
         self.host, self.released, self.cause, self.last_command = link, False, "link_takeover", self.now
         self.seq[link] = 0
-        self.reply(link, "ready", sim_ready(self.cause, seq))
+        self.reply(link, "ready", self.ready_fields(self.cause, seq))
 
     def close_link(self, link: int) -> None:
         """The host closes the port of `link` (DTR low): only link 1 has a DTR. The claim of a closed host link is
@@ -829,7 +883,7 @@ class SimStub:
             raise ValueError("link 0 is UART-like and has no DTR")
         self.dtr[1] = True
         if self.host is None and not self.released:
-            self.write(1, "ready", sim_ready(self.cause))
+            self.write(1, "ready", self.ready_fields(self.cause))
 
     def write(self, link: int, msg: str, fields: dict) -> None:
         if not self.dtr[link]:
@@ -927,8 +981,16 @@ class SimStub:
             self.stats["link_err"] += 1
             return
         msg = bridle._name(bridle.MSG_TYPE, msg_type)
-        if not bridle.is_known_command(msg_type):
+        answered = bridle.is_loader_command(msg_type) if self.loader else bridle.is_known_command(msg_type)
+        if self.loader and self.bug == "loader-answers-application-commands" and msg == "get_stats":
+            answered = True
+        if not answered:
             self.reply(link, "error", {"cmd_seq": seq, "code": "unknown_type", "detail": 0})
+            return
+        if msg == "enter_loader" and self.bug == "enter-loader-ignores-magic":
+            self.reply(link, "ack", {"cmd_seq": seq})
+            self.enter_loader = True
+            self.boot("soft")
             return
         try:
             fields = bridle.decode_body(msg, body)
@@ -955,8 +1017,73 @@ class SimStub:
     def configured(self) -> bool:
         return bool(self.profile_set and self.sfd is not None)
 
+    def loader_command(self, link: int, msg: str, seq: int, f: dict) -> None:
+        """One command to the loader (SPECIFICATION.md §3.3): `hello` and the update messages, in the order of §2.2."""
+        if msg == "hello":
+            return self.reply(link, "ready", self.ready_fields(self.cause, seq))
+        if msg == "get_stats":  # bug `loader-answers-application-commands`
+            return self.reply(link, "stats", {"cmd_seq": seq, **{n: 0 for n in bridle.STATS_FIELDS}, **self.stats})
+        if msg == "fw_begin":
+            return self.fw_begin(link, seq, f)
+        if msg == "fw_data":
+            return self.fw_data(link, seq, f)
+        if msg == "fw_end":
+            return self.fw_end(link, seq)
+        if self.app_valid:  # loader_exit
+            self.reply(link, "ack", {"cmd_seq": seq})
+            return self.boot("soft")
+        self.error(link, seq, "no_app")
+
+    def fw_begin(self, link: int, seq: int, header: dict) -> None:
+        if header["header_version"] != bridle.IMAGE_HEADER_VERSION or not 0 < header["body_bytes"] <= SIM_LOADER_ROOM_BYTES:
+            return self.error(link, seq, "bad_image")
+        if header["board"] != SIM_BOARD and self.bug != "loader-board-unchecked":
+            return self.error(link, seq, "wrong_board")
+        if self.bug != "loader-keeps-app-valid":
+            self.app_valid = False  # before anything is written: an interrupted update ends in the loader
+        if self.update is not None and self.bug == "loader-restart-ignored":
+            return self.reply(link, "ack", {"cmd_seq": seq})
+        self.update = {"header": header, "body": bytearray(), "last": None}
+        self.reply(link, "ack", {"cmd_seq": seq})
+
+    def fw_data(self, link: int, seq: int, f: dict) -> None:
+        data, field = bytes.fromhex(f["data"]), bridle.field_index("fw_data", "data")
+        if not 0 < len(data) <= bridle.FW_DATA_MAX_BYTES:
+            return self.error(link, seq, "out_of_range", field)
+        update = self.update
+        if update is None:
+            return self.out_of_order(link, seq, 0)
+        have = len(update["body"])
+        if (f["offset"], len(data)) == update["last"] and self.bug != "loader-repeat-refused":
+            return self.reply(link, "ack", {"cmd_seq": seq})  # the host lost the reply: acked again, not written again
+        if f["offset"] != have and not (self.bug == "loader-gap-accepted" and f["offset"] > have):
+            return self.out_of_order(link, seq, have)
+        if f["offset"] + len(data) > update["header"]["body_bytes"]:
+            return self.error(link, seq, "out_of_range", field)
+        update["body"] += data
+        update["last"] = (f["offset"], len(data))
+        self.reply(link, "ack", {"cmd_seq": seq})
+
+    def out_of_order(self, link: int, seq: int, expected: int) -> None:
+        """`error(out_of_order)` naming the offset the loader expects next (SPECIFICATION.md §3.3)."""
+        self.reply(link, "error", {"cmd_seq": seq, "code": "out_of_order", "detail": 0, "expected_offset": expected})
+
+    def fw_end(self, link: int, seq: int) -> None:
+        update = self.update
+        have = 0 if update is None else len(update["body"])
+        if update is None or have != update["header"]["body_bytes"]:
+            return self.out_of_order(link, seq, have)
+        self.update = None
+        if hashlib.sha256(update["body"]).hexdigest() != update["header"]["sha256"] and self.bug != "loader-hash-unchecked":
+            return self.error(link, seq, "bad_hash")
+        self.app_valid = True
+        self.reply(link, "ack", {"cmd_seq": seq})
+        self.boot("soft")  # the loader starts the application
+
     def command(self, link: int, msg: str, seq: int, f: dict) -> None:
         """One command, checked in the order of spec §2.2."""
+        if self.loader:
+            return self.loader_command(link, msg, seq, f)
         radio = f.get("radio")
         if radio is not None and radio not in (0, 1, bridle.DEVICE_SCOPE):
             return self.error(link, seq, "no_such_radio", radio)
@@ -1006,6 +1133,10 @@ class SimStub:
             self.boot("soft")
         elif msg == "enter_bootloader":
             self.error(link, seq, "unsupported", bridle.DEVICE_CAPS_BITS.index("bootloader"))
+        elif msg == "enter_loader":
+            self.reply(link, "ack", {"cmd_seq": seq})
+            self.enter_loader = True
+            self.boot("soft")
         elif msg == "get_stats":
             self.reply(link, "stats", {"cmd_seq": seq, **{n: 0 for n in bridle.STATS_FIELDS}, **self.stats,
                                        "uptime_ms": self.now // 1000})
@@ -1536,7 +1667,10 @@ if __name__ == "__main__":
             "rssi-held-over-send", "rssi-blind", "rssi-loud", "rssi-foreign-first", "rssi-foreign-later", "rssi-stale-later", "rssi-dip-later", "rssi-dip-two-later", "rssi-dip-first-once", "rssi-loud-quiet", "rssi-foreign-quiet", "rssi-held-behind-retune", "rssi-scan-early", "rssi-scan-silent", "scan-dwell-not-extended", "scan-restarts-same-frequency", "reading-immediate", "reading-213us", "scan-cuts-frame", "rssi-stays-busy",
             "waiting-outlives-idle", "refused-drops-waiting", "refused-tx-idles", "min-psdu-ignored", "min-psdu-inclusive", "short-no-hold",
             "short-not-counted", "force-ignored", "forced-retune-silent", "forced-abort-wrong-freq",
-            "forced-abort-wrong-reason", "forced-gap-once"]
+            "forced-abort-wrong-reason", "forced-gap-once", "app-takes-update-messages", "enter-loader-ignores-magic",
+            "loader-keeps-app-valid", "loader-hash-unchecked", "loader-repeat-refused", "loader-board-unchecked",
+            "loader-gap-accepted", "loader-answers-application-commands", "loader-restart-ignored",
+            "loader-ready-hides-app", "loader-reply-limit-unstated", "loader-reply-limit-over-cap"]
     parser.add_argument("--bug", choices=bugs)
     parser.add_argument("--control-fd-in", type=int)
     parser.add_argument("--control-fd-out", type=int)

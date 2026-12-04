@@ -95,6 +95,104 @@ class Versioning(unittest.TestCase):
         self.assertEqual(self._errors_with_release_version(f"{bridle.PROTO_VERSION}.7"), [])
 
 
+class Loader(unittest.TestCase):
+    """What a loader serves is frozen (SPECIFICATION.md section 10.3), and the commands of its block are its own."""
+
+    def _errors(self, ksy=None) -> list[str]:
+        errors: list[str] = []
+        with mock.patch.object(bridle, "KSY", ksy if ksy is not None else bridle.KSY):
+            check_spec.check_loader(errors)
+        return errors
+
+    def _edited(self, edit):
+        ksy = copy.deepcopy(bridle.KSY)
+        edit(ksy)
+        return ksy
+
+    def test_package_passes(self):
+        self.assertEqual(self._errors(), [])
+
+    def test_a_moved_loader_message_is_caught(self):
+        with mock.patch.dict(bridle.MSG_TYPE, {"fw_data": 0x7E}):
+            self.assertTrue(any("fw_data" in e for e in self._errors()))
+
+    def test_a_changed_loader_marker_is_caught(self):
+        ksy = self._edited(lambda k: k["meta"]["-loader"].update(proto_major=0xFE))
+        self.assertTrue(any("proto_major" in e for e in self._errors(ksy)))
+
+    def test_a_changed_block_is_caught(self):
+        ksy = self._edited(lambda k: k["meta"]["-loader"].update(block=[0x70, 0x8F]))
+        self.assertTrue(any("block" in e for e in self._errors(ksy)))
+
+    def test_a_field_added_to_the_image_header_is_caught(self):
+        ksy = self._edited(lambda k: k["types"]["image_header"]["seq"].append({"id": "extra", "type": "u1"}))
+        self.assertTrue(any("image_header must be" in e for e in self._errors(ksy)))
+
+    def test_a_resized_hash_is_caught(self):
+        def edit(k):
+            next(f for f in k["types"]["image_header"]["seq"] if f["id"] == "sha256")["size"] = 20
+        self.assertTrue(any("sha256 must stay 32" in e for e in self._errors(self._edited(edit))))
+
+    def test_a_moved_error_code_is_caught(self):
+        with mock.patch.dict(bridle.ERROR_CODE, {"bad_hash": 30}):
+            self.assertTrue(any("bad_hash" in e for e in self._errors()))
+
+    def test_a_new_command_in_the_loaders_block_is_caught(self):
+        def edit(k):
+            k["enums"]["msg_type"][0x75] = {"id": "fw_extra", "doc": "x", "-answered-by": "loader"}
+        self.assertTrue(any("fw_extra" in e for e in self._errors(self._edited(edit))))
+
+    def test_a_changed_loader_magic_is_caught(self):
+        ksy = self._edited(lambda k: k["types"]["enter_loader"]["seq"][0].update(contents=[0, 0, 0, 0]))
+        self.assertTrue(any("magic of enter_loader" in e for e in self._errors(ksy)))
+
+    def test_a_loader_ready_that_carries_mcu_or_caps_is_caught(self):
+        for field in ("mcu", "caps"):
+            def edit(k, field=field):
+                next(f for f in k["types"]["ready"]["seq"] if f["id"] == field).pop("if")
+            with self.subTest(field):
+                self.assertTrue(any(f"ready.{field} must be there" in e for e in self._errors(self._edited(edit))))
+
+    def test_the_applications_ready_after_the_marker_is_not_frozen(self):
+        def edit(k):
+            next(f for f in k["types"]["ready"]["seq"] if f["id"] == "mcu")["type"] = "u4"
+            k["types"]["device_caps"]["seq"].append({"id": "more", "type": "b8"})
+        self.assertEqual(self._errors(self._edited(edit)), [])
+
+    def test_a_changed_reply_limit_range_is_caught(self):
+        ksy = self._edited(lambda k: k["meta"]["-loader"].update(max_reply_ms=[1, 60000]))
+        self.assertTrue(any("max_reply_ms must stay" in e for e in self._errors(ksy)))
+
+    def test_a_moved_loader_info_id_is_caught(self):
+        with mock.patch.dict(bridle.INFO_ID, {"max_reply_ms": 0x20}):
+            self.assertTrue(any("max_reply_ms" in e for e in self._errors()))
+
+    def test_an_expected_offset_for_every_error_is_caught(self):
+        def edit(k):
+            next(f for f in k["types"]["error"]["seq"] if f["id"] == "expected_offset").pop("if")
+        self.assertTrue(any("expected_offset" in e for e in self._errors(self._edited(edit))))
+
+    def test_a_changed_info_value_layout_is_caught(self):
+        def edit(k):
+            value = next(f for f in k["types"]["info_tlv"]["seq"] if f["id"] == "value")
+            value["type"]["cases"]["info_id::app_proto"] = "u1_value"
+        self.assertTrue(any("info app_proto" in e for e in self._errors(self._edited(edit))))
+
+    def test_a_wider_info_length_is_caught(self):
+        def edit(k):
+            next(f for f in k["types"]["info_tlv"]["seq"] if f["id"] == "len")["type"] = "u2"
+        self.assertTrue(any("info_tlv must stay" in e for e in self._errors(self._edited(edit))))
+
+    def test_a_changed_role_is_caught(self):
+        ksy = self._edited(lambda k: k["enums"]["msg_type"][0x70].update({"-answered-by": "loader"}))
+        self.assertTrue(any("enter_loader must stay answered by application" in e for e in self._errors(ksy)))
+
+    def test_a_loader_only_command_outside_the_block_is_caught(self):
+        def edit(k):
+            k["enums"]["msg_type"][0x20] = {"id": "fw_extra", "doc": "x", "-answered-by": "loader"}
+        self.assertTrue(any("must lie in the loader's block" in e for e in self._errors(self._edited(edit))))
+
+
 class Migration(unittest.TestCase):
     """Every protocol release ships its migration step, or declares that none is possible (SPECIFICATION.md §10.5)."""
 

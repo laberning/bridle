@@ -21,3 +21,5 @@ latest release.
 - [0015: Names follow a few rules](0015-names-follow-a-few-rules.md)
 - [0016: The link framing has no length field](0016-the-link-framing-has-no-length-field.md)
 - [0017: A check's repeated series may be carried to the next release](0017-a-checks-repeated-series-may-be-carried-to-the-next-release.md)
+- [0018: The loader is part of what never changes](0018-the-loader-is-part-of-what-never-changes.md)
+- [0019: A firmware image carries no signature](0019-a-firmware-image-carries-no-signature.md)

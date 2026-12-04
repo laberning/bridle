@@ -17,10 +17,10 @@ properties:
       properties:
         id:
           type: string
-          pattern: "^[CQF][0-9]+$"
-          description: C for the common checks, Q for the ieee802154_oqpsk_250k profile, F for the gfsk_raw profile; unique.
+          pattern: "^[CQFL][0-9]+$"
+          description: C for the common checks, Q for the ieee802154_oqpsk_250k profile, F for the gfsk_raw profile, L for the loader (SPECIFICATION.md §3.3); unique.
         group:
-          enum: [common, ieee802154_oqpsk_250k, gfsk_raw]
+          enum: [common, ieee802154_oqpsk_250k, gfsk_raw, loader]
           description: The table of section 11 the check belongs to.
         name:
           type: string

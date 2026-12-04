@@ -234,6 +234,9 @@ static_assert(bridle::is_command(0x03) && !bridle::is_command(0x82), "is_command
 static_assert(bridle::is_reply(0x82) && !bridle::is_reply(0xC1), "is_reply");
 static_assert(bridle::is_event(0xC1) && !bridle::is_event(0x82), "is_event");
 static_assert(bridle::is_known_command(0x0A) && !bridle::is_known_command(0x0B), "retired 0x0B");
+static_assert(bridle::is_loader_command(0x01) && bridle::is_loader_command(0x71) && !bridle::is_loader_command(0x70),
+              "a loader answers hello and the update messages, not enter_loader");
+static_assert(bridle::IMAGE_HEADER_BYTES == 171 && bridle::FW_DATA_MAX_BYTES == 240, "image header and chunk size");
 static_assert(bridle::reply_type_of(0x03) == 0x82, "rx_on is answered ack");
 static_assert(bridle::field::tx::PREAMBLE_BYTES == {preamble_field}, "field index");
 static_assert(bridle::profile_gfsk_raw::THEN_RX_TURNAROUND_US == {turnaround}, "turnaround");

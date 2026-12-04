@@ -441,6 +441,30 @@ def _step_0_9_to_0_10(recording: dict) -> None:
     retarget_header(recording, "0.9", "0.10")
 
 
+@step("0.10", "0.11")
+def _step_0_10_to_0_11(recording: dict) -> None:
+    """0.10 -> 0.11: `ready` reports `proto_minor` 11. An application's messages are laid out as before: 0.11 adds the
+    capability bit `loader_entry` (a 0.10 co-processor does not set it, and an unset bit is what the recording shows),
+    the command `enter_loader` and the update messages of the loader. A message of a type 0.10 left undefined and 0.11
+    defines (`enter_loader` and the update messages) is refused, naming it: its bytes mean a command in 0.11 that the
+    recorded reply did not answer. A type that stays undefined, the top of the command range that check C9 sends
+    included, is carried over as it is."""
+    low, high = bridle.LOADER_BLOCK
+    for index, msg in enumerate(recording["messages"]):
+        code = msg["msg_type"]
+        if isinstance(code, int) and low <= code <= high and code in bridle.MSG_TYPE.values():
+            raise MigrationRefused(f"message {index}: type 0x{code:02X} is {bridle._name(bridle.MSG_TYPE, code)} in 0.11 "
+                                   "and undefined in 0.10; the recording cannot say how 0.11 answers it")
+        if msg["msg_type"] != "ready":
+            continue
+        f = msg["fields"]
+        if (f["proto_major"], f["proto_minor"]) != (0, 10):
+            raise MigrationRefused(f"message {index}: a ready reports protocol {f['proto_major']}.{f['proto_minor']}, "
+                                   "not 0.10; the recording is not a 0.10 conversation")
+        set_ready_minor(msg, 11)
+    retarget_header(recording, "0.10", "0.11")
+
+
 def renames_markdown(table: dict[str, dict]) -> str:
     """A rename table (`RENAMES_0_9`) as the Markdown tables of the release notes: one row per name, old and new."""
     def rows(title: str, pairs: list[tuple[str, str]]) -> list[str]:

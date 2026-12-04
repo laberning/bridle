@@ -27,6 +27,7 @@ Dependency: PyYAML.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import struct
@@ -59,6 +60,13 @@ def version_accepted(host: tuple[int, int], coproc: tuple[int, int]) -> bool:
     if host[0] != coproc[0]:
         return False
     return host[1] == coproc[1] if host[0] == 0 else True
+
+
+def loader_accepted(coproc: tuple[int, int]) -> bool:
+    """True when a host that knows loader mode accepts the co-processor that reports `coproc` in its `ready`: a loader
+    (`proto_major` 255, SPECIFICATION.md §3.3), whatever its revision. A host that does not know loader mode reads the same
+    bytes as an unknown protocol version and refuses them (§10.3)."""
+    return coproc[0] == LOADER_PROTO_MAJOR and coproc[1] >= LOADER_REVISION
 
 
 def coproc_supports(coproc: tuple[int, int], since: tuple[int, int]) -> bool:
@@ -116,6 +124,10 @@ DEVICE_SCOPE = 0xFF  # set_params radio value for device-scope params (event_mas
 
 RANGES = {kind: (int(lo), int(hi)) for kind, (lo, hi) in KSY["meta"]["-ranges"].items()}  # SPECIFICATION.md §2.2
 REPLY_FIRST, EVENT_FIRST = RANGES["reply"][0], RANGES["event"][0]
+LOADER_BLOCK = tuple(int(v) for v in KSY["meta"]["-loader"]["block"])  # SPECIFICATION.md §3.3: the command types of loader mode
+LOADER_PROTO_MAJOR = int(KSY["meta"]["-loader"]["proto_major"])  # the `proto_major` a loader reports in its `ready`
+LOADER_MAX_REPLY_MS = tuple(int(v) for v in KSY["meta"]["-loader"]["max_reply_ms"])  # the limits a loader's `max_reply_ms` may state
+LOADER_REVISION = 1  # the `proto_minor` a loader of this specification reports: the revision of the loader protocol
 _RETIRED = KSY["meta"].get("-retired", {})
 RETIRED_MSG_TYPES = {int(v) for v in _RETIRED.get("msg_type", [])}
 RETIRED_PARAM_IDS = {int(v) for v in _RETIRED.get("param_id", [])}
@@ -139,9 +151,22 @@ def is_event(msg_type: int) -> bool:
     return _in_range("event", msg_type)
 
 
+def answered_by(msg_type: int) -> str:
+    """Who answers a defined command other than with `unknown_type`: "application", "loader" or "both" (the `-answered-by`
+    key of the .ksy; `application` when it has none)."""
+    return _enum_entries("msg_type")[msg_type].get("-answered-by", "application")
+
+
 def is_known_command(msg_type: int) -> bool:
-    """A defined, non-retired command: what decides `unknown_type`."""
-    return is_command(msg_type) and msg_type in MSG_TYPE.values() and msg_type not in RETIRED_MSG_TYPES
+    """A defined, non-retired command of an application: what decides `unknown_type` there. A command only a loader
+    answers is unknown to an application (SPECIFICATION.md §3.3)."""
+    return (is_command(msg_type) and msg_type in MSG_TYPE.values() and msg_type not in RETIRED_MSG_TYPES
+            and answered_by(msg_type) != "loader")
+
+
+def is_loader_command(msg_type: int) -> bool:
+    """A command a loader answers: `hello` and the update messages; everything else is `unknown_type` there."""
+    return is_command(msg_type) and msg_type in MSG_TYPE.values() and answered_by(msg_type) in ("loader", "both")
 
 
 def body_types() -> dict[str, str]:
@@ -257,6 +282,82 @@ def parse_message(decoded: bytes) -> tuple[int, int, bytes]:
     return head[0], head[1], head[2:]
 
 
+# === Firmware images (SPECIFICATION.md §3.3): the header of a file, and the body of `fw_begin` ===
+
+def _contents(type_name: str) -> bytes:
+    """The fixed bytes (`contents`) of a .ksy type's first field."""
+    return bytes(KSY["types"][type_name]["seq"][0]["contents"])
+
+
+IMAGE_MAGIC = _contents("image_header")
+IMAGE_HEADER_VERSION = 1
+IMAGE_STRING_BYTES = 32  # `board` and `fw_version` of the header: ASCII, padded with 0 to this length (the info TLVs' bound)
+IMAGE_SIGNATURE_BYTES = 64  # the reserved field: sent as 0 (ADR 0019)
+_IMAGE_FIXED = struct.Struct("<BBBI32s")  # header_version, app_proto_major, app_proto_minor, body_bytes, sha256
+IMAGE_HEADER_BYTES = len(IMAGE_MAGIC) + _IMAGE_FIXED.size + 2 * IMAGE_STRING_BYTES + IMAGE_SIGNATURE_BYTES
+FW_DATA_MAX_BYTES = 240  # the most bytes one `fw_data` carries (SPECIFICATION.md §3.3)
+
+
+def _padded_ascii(text: str) -> bytes:
+    raw = text.encode("ascii")
+    if len(raw) > IMAGE_STRING_BYTES:
+        raise ValueError(f"{text!r} is longer than {IMAGE_STRING_BYTES} bytes")
+    return raw.ljust(IMAGE_STRING_BYTES, b"\0")
+
+
+def image_header_bytes(f: dict) -> bytes:
+    """The bytes of a firmware image header from its fields, named as in the .ksy type `image_header`
+    (`header_version` defaults to 1; the reserved `signature` is always 0)."""
+    sha256 = bytes.fromhex(f["sha256"])
+    if len(sha256) != 32:
+        raise ValueError("sha256 is 32 bytes")
+    return (IMAGE_MAGIC + _IMAGE_FIXED.pack(f.get("header_version", IMAGE_HEADER_VERSION), f["app_proto_major"],
+                                            f["app_proto_minor"], f["body_bytes"], sha256)
+            + _padded_ascii(f["board"]) + _padded_ascii(f["fw_version"]) + bytes(IMAGE_SIGNATURE_BYTES))
+
+
+def _image_header_from(raw: bytes) -> dict:
+    """The fields of an image header; the inverse of image_header_bytes(). Raises ValueError on a wrong magic or length."""
+    if len(raw) != IMAGE_HEADER_BYTES or raw[:len(IMAGE_MAGIC)] != IMAGE_MAGIC:
+        raise ValueError("not a firmware image header")
+    at = len(IMAGE_MAGIC)
+    version, major, minor, body_bytes, sha256 = _IMAGE_FIXED.unpack_from(raw, at)
+    at += _IMAGE_FIXED.size
+    board, fw_version = (raw[at + i * IMAGE_STRING_BYTES:at + (i + 1) * IMAGE_STRING_BYTES].split(b"\0")[0].decode("ascii")
+                         for i in (0, 1))
+    return {"header_version": version, "app_proto_major": major, "app_proto_minor": minor, "body_bytes": body_bytes,
+            "sha256": sha256.hex(), "board": board, "fw_version": fw_version}
+
+
+def build_image(body: bytes, board: str, fw_version: str, app_proto: tuple[int, int] = (PROTO_MAJOR, PROTO_MINOR)) -> bytes:
+    """A firmware image file: the header for `body` (its length and SHA-256) followed by `body`."""
+    header = {"app_proto_major": app_proto[0], "app_proto_minor": app_proto[1], "body_bytes": len(body),
+              "sha256": hashlib.sha256(body).hexdigest(), "board": board, "fw_version": fw_version}
+    return image_header_bytes(header) + body
+
+
+def read_image(data: bytes) -> tuple[dict, bytes]:
+    """(header fields, application body) of an image file. Raises ValueError when the file is not an image: a wrong
+    magic or header version, a length that is not the body's, or a SHA-256 that is not the body's. A host calls this
+    to refuse an image before it sends anything (SPECIFICATION.md §3.3)."""
+    header = _image_header_from(data[:IMAGE_HEADER_BYTES])
+    body = data[IMAGE_HEADER_BYTES:]
+    if header["header_version"] != IMAGE_HEADER_VERSION:
+        raise ValueError(f"image header version {header['header_version']}, this codec reads {IMAGE_HEADER_VERSION}")
+    if header["body_bytes"] != len(body):
+        raise ValueError(f"the header says {header['body_bytes']} bytes of application, the file holds {len(body)}")
+    if hashlib.sha256(body).hexdigest() != header["sha256"]:
+        raise ValueError("the SHA-256 of the application is not the header's")
+    return header, body
+
+
+def fw_data_chunks(body: bytes, chunk_bytes: int = FW_DATA_MAX_BYTES) -> list[dict]:
+    """The `fw_data` fields that send `body` in order, `chunk_bytes` at a time (at most FW_DATA_MAX_BYTES)."""
+    if not 1 <= chunk_bytes <= FW_DATA_MAX_BYTES:
+        raise ValueError(f"a chunk is 1 to {FW_DATA_MAX_BYTES} bytes")
+    return [{"offset": at, "data": body[at:at + chunk_bytes].hex()} for at in range(0, len(body), chunk_bytes)]
+
+
 # === Body encoders (field names = .ksy attribute names) ===
 
 def _bits(names: list[str], fields: dict, width: int) -> bytes:
@@ -298,10 +399,14 @@ def _radio_descriptor(v: dict) -> bytes:
 
 
 def _info_value(iid: str, value) -> bytes:
-    if iid in ("fw_version", "board"):
+    if iid in ("fw_version", "board", "app_fw_version"):
         return value.encode("ascii")
-    if iid == "event_queue_depth":
+    if iid == "app_proto":
+        return bytes([value["major"], value["minor"]])
+    if iid in ("event_queue_depth", "app_valid"):
         return bytes([value])
+    if iid == "max_reply_ms":
+        return struct.pack("<H", value)
     if iid == "radio":
         return _radio_descriptor(value)
     if iid == "reset_cause":
@@ -341,9 +446,19 @@ def encode_body(msg: str, f: dict) -> bytes:
         return bytes([1 if f.get("reset_after_read") else 0])
     if msg == "enter_bootloader":
         return struct.pack("<I", 0xB00710AD)
+    if msg == "enter_loader":
+        return _contents("enter_loader")
+    if msg == "fw_begin":
+        return image_header_bytes(f)
+    if msg == "fw_data":
+        return struct.pack("<I", f["offset"]) + bytes.fromhex(f["data"])
+    if msg in ("fw_end", "loader_exit"):
+        return b""
     if msg == "ready":
-        return (struct.pack("<BBBH", f["cmd_seq"], f["proto_major"], f["proto_minor"], CHIP[f["mcu"]])
-                + _bits(DEVICE_CAPS_BITS, f["caps"], 4) + _tlvs(f.get("info", []), INFO_ID, _info_value))
+        head = bytes([f["cmd_seq"], f["proto_major"], f["proto_minor"]])
+        if f["proto_major"] != LOADER_PROTO_MAJOR:  # a loader has no `mcu` and no `caps`
+            head += struct.pack("<H", CHIP[f["mcu"]]) + _bits(DEVICE_CAPS_BITS, f["caps"], 4)
+        return head + _tlvs(f.get("info", []), INFO_ID, _info_value)
     if msg == "ack":
         return bytes([f["cmd_seq"]])
     if msg == "params_ack":
@@ -364,7 +479,8 @@ def encode_body(msg: str, f: dict) -> bytes:
     if msg == "stats":
         return bytes([f["cmd_seq"]]) + b"".join(struct.pack("<I", f[n]) for n in STATS_FIELDS if n in f)
     if msg == "error":
-        return struct.pack("<BBH", f["cmd_seq"], ERROR_CODE[f["code"]], f["detail"])
+        body = struct.pack("<BBH", f["cmd_seq"], ERROR_CODE[f["code"]], f["detail"])
+        return body + struct.pack("<I", f["expected_offset"]) if f["code"] == "out_of_order" else body
     if msg == "log":
         return bytes([LOG_LEVEL[f["level"]]]) + f["text"].encode("ascii")
     if msg == "rx_overflow":
@@ -440,6 +556,8 @@ def _radio_descriptor_from(raw: bytes) -> dict:
 _INFO_DECODERS = {
     "fw_version": lambda b: b.decode("ascii"),
     "board": lambda b: b.decode("ascii"),
+    "app_fw_version": lambda b: b.decode("ascii"),
+    "app_proto": lambda b: {"major": b[0], "minor": b[1]},
     "radio": _radio_descriptor_from,
     "reset_cause": lambda b: _name(RESET_CAUSE, b[0]),
 }
@@ -503,10 +621,21 @@ def decode_body(msg: str, body: bytes) -> dict:
     elif msg == "enter_bootloader":
         if r.take("I") != 0xB00710AD:
             raise ValueError("bad bootloader magic")
+    elif msg == "enter_loader":
+        if r.raw(len(_contents("enter_loader"))) != _contents("enter_loader"):
+            raise ValueError("bad loader magic")
+    elif msg == "fw_begin":
+        f.update(_image_header_from(r.raw(IMAGE_HEADER_BYTES)))
+    elif msg == "fw_data":
+        f["offset"] = r.take("I")
+        f["data"] = r.rest().hex()
+    elif msg in ("fw_end", "loader_exit"):
+        pass
     elif msg == "ready":
-        f["cmd_seq"], f["proto_major"], f["proto_minor"], chip = r.take("BBBH")
-        f["mcu"] = _name(CHIP, chip)
-        f["caps"] = _unbits(DEVICE_CAPS_BITS, r.raw(4))
+        f["cmd_seq"], f["proto_major"], f["proto_minor"] = r.take("BBB")
+        if f["proto_major"] != LOADER_PROTO_MAJOR:
+            f["mcu"] = _name(CHIP, r.take("H"))
+            f["caps"] = _unbits(DEVICE_CAPS_BITS, r.raw(4))
         f["info"] = _tlvs_from(r, INFO_ID, _info_from)
     elif msg == "ack":
         f["cmd_seq"] = r.take("B")
@@ -537,6 +666,8 @@ def decode_body(msg: str, body: bytes) -> dict:
     elif msg == "error":
         f["cmd_seq"], code, f["detail"] = r.take("BBH")
         f["code"] = _name(ERROR_CODE, code)
+        if f["code"] == "out_of_order":
+            f["expected_offset"] = r.take("I")
     elif msg == "log":
         f["level"] = _name(LOG_LEVEL, r.take("B"))
         f["text"] = r.rest().decode("ascii")
@@ -585,6 +716,12 @@ RADIO_868 = {"radio": 1, "chip": "sx1262", "profiles": {"gfsk_raw": True}, "band
              "band_max_hz": 870_000_000, "tx_power_min_dbm": -9, "tx_power_max_dbm": 22, "max_payload_bytes": 147,
              "max_preamble_bytes": 8191, "strobe_jitter_us": 0, "strobe_min_gap_us": 0, "caps": {"rx_scan": True, "cca": True}}
 
+# An example firmware image: a 600-byte application for the board of vector `ready_loader_no_app` (SPECIFICATION.md §3.3).
+EXAMPLE_APP = bytes(range(256)) * 2 + bytes(88)
+EXAMPLE_IMAGE_HEADER = {"header_version": IMAGE_HEADER_VERSION, "app_proto_major": PROTO_MAJOR, "app_proto_minor": PROTO_MINOR,
+                        "body_bytes": len(EXAMPLE_APP), "sha256": hashlib.sha256(EXAMPLE_APP).hexdigest(),
+                        "board": "itsybitsy-nrf52840", "fw_version": "0.2.0"}
+
 POSITIVE = [
     ("hello", "host_to_coproc", "hello", 1, {}),
     ("set_params_device_event_mask", "host_to_coproc", "set_params", 2, {"radio": DEVICE_SCOPE, "params": [
@@ -627,7 +764,7 @@ POSITIVE = [
     ("tx_at_time", "host_to_coproc", "tx", 13, {"radio": 0, "freq_hz": CH15, "then_rx": False,
                                                 "t_main_start_us": 123456789, "payload": "01696f00"}),
     ("tx_io868_long_preamble", "host_to_coproc", "tx", 14, {"radio": 1, "freq_hz": F868_CH2, "then_rx": True,
-                                                             "preamble_bytes": 2472,
+                                                             "preamble_bytes": 2448,
                                                              "payload": EXAMPLE_GFSK_PAYLOAD}),
     ("rx_scan_io2g4_idle", "host_to_coproc", "rx_scan", 15, {"radio": 0, "dwell_us": 1500, "hold_us": 8000,
                                                           "freqs_hz": [CH15, CH20, CH25]}),
@@ -637,6 +774,12 @@ POSITIVE = [
     ("get_stats_reset", "host_to_coproc", "get_stats", 18, {"reset_after_read": True}),
     ("soft_reset", "host_to_coproc", "soft_reset", 19, {}),
     ("enter_bootloader", "host_to_coproc", "enter_bootloader", 20, {}),
+    ("enter_loader", "host_to_coproc", "enter_loader", 23, {}),
+    ("fw_begin", "host_to_coproc", "fw_begin", 24, EXAMPLE_IMAGE_HEADER),
+    ("fw_data_first", "host_to_coproc", "fw_data", 25, {"offset": 0, "data": EXAMPLE_APP[:240].hex()}),
+    ("fw_data_last", "host_to_coproc", "fw_data", 26, {"offset": 480, "data": EXAMPLE_APP[480:].hex()}),
+    ("fw_end", "host_to_coproc", "fw_end", 27, {}),
+    ("loader_exit", "host_to_coproc", "loader_exit", 28, {}),
     ("tx_cca", "host_to_coproc", "tx", 22, {"radio": 0, "freq_hz": CH20, "then_rx": True, "cca_threshold_dbm": -75,
                                             "payload": EXAMPLE_PSDU}),
     ("ready_nrf52840_boot", "coproc_to_host", "ready", 0, {
@@ -655,6 +798,31 @@ POSITIVE = [
                  {"id": "radio", "value": RADIO_2G4},
                  {"id": "radio", "value": RADIO_868},
                  {"id": "reset_cause", "value": "power_on"}]}),
+    # A loader (SPECIFICATION.md §3.3): `proto_major` 255, no radio, the loader's own `fw_version`, and the application it holds.
+    ("ready_loader_no_app", "coproc_to_host", "ready", 0, {
+        "cmd_seq": 0, "proto_major": LOADER_PROTO_MAJOR, "proto_minor": LOADER_REVISION,
+        "info": [{"id": "fw_version", "value": "0.1.0"},
+                 {"id": "board", "value": "itsybitsy-nrf52840"},
+                 {"id": "reset_cause", "value": "pin"},
+                 {"id": "app_valid", "value": 0},
+                 {"id": "max_reply_ms", "value": 1000}]}),
+    ("ready_loader_with_app", "coproc_to_host", "ready", 0, {
+        "cmd_seq": 29, "proto_major": LOADER_PROTO_MAJOR, "proto_minor": LOADER_REVISION,
+        "info": [{"id": "fw_version", "value": "0.1.0"},
+                 {"id": "board", "value": "itsybitsy-nrf52840"},
+                 {"id": "reset_cause", "value": "soft"},
+                 {"id": "app_valid", "value": 1},
+                 {"id": "max_reply_ms", "value": 30000},
+                 {"id": "app_fw_version", "value": "0.2.0"},
+                 {"id": "app_proto", "value": {"major": PROTO_MAJOR, "minor": PROTO_MINOR}}]}),
+    ("ready_application_with_loader_entry", "coproc_to_host", "ready", 0, {
+        "cmd_seq": 0, "proto_major": PROTO_MAJOR, "proto_minor": PROTO_MINOR, "mcu": "nrf52840",
+        "caps": {"bootloader": True, "loader_entry": True},
+        "info": [{"id": "fw_version", "value": "0.2.0"},
+                 {"id": "board", "value": "itsybitsy-nrf52840"},
+                 {"id": "radio", "value": RADIO_2G4},
+                 {"id": "event_queue_depth", "value": 16},
+                 {"id": "reset_cause", "value": "soft"}]}),
     ("params_ack_clamped", "coproc_to_host", "params_ack", 1, {"cmd_seq": 3, "radio": 0, "applied": [
         {"id": "sfd", "value": 0x56}, {"id": "tx_power_dbm", "value": 8}]}),
     # The reply to `set_params_io868`: every value, `rx_bw_hz` as the chip applies it (SPECIFICATION.md §4, F1).
@@ -702,6 +870,15 @@ POSITIVE = [
     # `detail` of unsupported for a command is the bit of the missing capability (radio cap rx_scan).
     ("error_unsupported_cap", "coproc_to_host", "error", 24,
      {"cmd_seq": 15, "code": "unsupported", "detail": RADIO_CAPS_BITS.index("rx_scan")}),
+    # The refusals of a loader (SPECIFICATION.md §3.3). `out_of_order` names the offset it expects, past 16 bits here.
+    ("error_wrong_board", "coproc_to_host", "error", 26, {"cmd_seq": 24, "code": "wrong_board", "detail": 0}),
+    ("error_bad_image", "coproc_to_host", "error", 27, {"cmd_seq": 24, "code": "bad_image", "detail": 0}),
+    ("error_bad_hash", "coproc_to_host", "error", 28, {"cmd_seq": 27, "code": "bad_hash", "detail": 0}),
+    ("error_out_of_order", "coproc_to_host", "error", 29, {"cmd_seq": 26, "code": "out_of_order", "detail": 0,
+                                                       "expected_offset": 70_080}),
+    ("error_flash_fail", "coproc_to_host", "error", 30, {"cmd_seq": 25, "code": "flash_fail", "detail": 1}),
+    ("error_no_app", "coproc_to_host", "error", 31, {"cmd_seq": 28, "code": "no_app", "detail": 0}),
+    ("ack_fw_data", "coproc_to_host", "ack", 32, {"cmd_seq": 25}),
     ("log_info", "coproc_to_host", "log", 16, {"level": "info", "text": "strobe done"}),
     ("rx_overflow", "coproc_to_host", "rx_overflow", 17, {"dropped": 3}),
 ]
@@ -1017,7 +1194,7 @@ def _fence(lines: list[str]) -> list[str]:
 
 # === The conformance checks (conformance.yaml) ===
 
-CONFORMANCE_GROUPS = ("common", "ieee802154_oqpsk_250k", "gfsk_raw")
+CONFORMANCE_GROUPS = ("common", "ieee802154_oqpsk_250k", "gfsk_raw", "loader")
 
 
 def conformance_checks() -> list[dict]:
@@ -1061,6 +1238,7 @@ SPEC_TABLES = {
     "conformance_common": lambda: _conformance_table("common"),
     "conformance_ieee802154_oqpsk_250k": lambda: _conformance_table("ieee802154_oqpsk_250k"),
     "conformance_gfsk_raw": lambda: _conformance_table("gfsk_raw"),
+    "conformance_loader": lambda: _conformance_table("loader"),
 }
 
 # The file a generated block is rendered from, named in its marker; every other block comes from the .ksy.

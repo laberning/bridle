@@ -1639,6 +1639,162 @@ def _c9_transmit_rules(peer: Peer, index: int, freq: int, min_gap_us: int) -> st
     return refused
 
 
+# === The loader (SPECIFICATION.md §3.3) ===
+
+LOADER_COMMANDS = ("fw_begin", "fw_data", "fw_end", "loader_exit")  # what only a loader answers
+ANY_RESET_CAUSE = tuple(bridle.RESET_CAUSE)  # the application a loader starts reports the cause its chip gives for that start
+
+
+def _loader_commands_example() -> dict[str, dict]:
+    """One well-formed command of each message only a loader answers, from the vectors' own values."""
+    return {"fw_begin": bridle.EXAMPLE_IMAGE_HEADER, "fw_data": {"offset": 0, "data": "00"}, "fw_end": {}, "loader_exit": {}}
+
+
+def _info(ready: Message) -> dict:
+    """The info TLVs of a `ready` by id (a radio descriptor stays one entry per TLV, in a list)."""
+    return {item["id"]: item["value"] for item in ready.fields["info"]}
+
+
+def check_c11(peer: Peer) -> str:
+    """Loader entry, from the application's side (§3.3): the update messages are the loader's, so an application answers
+    each with `unknown_type`. An `enter_loader` with a wrong magic is `malformed` and reboots nothing (the layout is
+    checked first, §2.2); a correct one is `unsupported` naming the bit of `loader_entry` on an application without the cap."""
+    peer.drain()
+    for msg, fields in _loader_commands_example().items():
+        _only_error(peer, lambda seq, m=msg, f=fields: peer.send(m, f, seq), "unknown_type", f"{msg} to an application")
+    wrong_magic = bytes(b ^ 0xFF for b in bridle.encode_body("enter_loader", {}))
+    _only_error(peer, lambda seq: peer.send_raw(bridle.frame(bridle.MSG_TYPE["enter_loader"], seq, wrong_magic)[1]),
+                "malformed", "an enter_loader with a wrong magic")
+    caps = _offer(peer).caps
+    reply, _ = peer.request("hello", {}, "ready", BOOT_TIMEOUT_S)
+    _require(reply is not None and reply.fields["proto_major"] == bridle.PROTO_MAJOR,
+             "after the enter_loader with a wrong magic the co-processor does not answer `hello` as an application: it rebooted")
+    if caps.get("loader_entry"):
+        return "the update messages are unknown_type, a wrong magic is malformed and reboots nothing"
+    _only_error(peer, lambda seq: peer.send("enter_loader", {}, seq), "unsupported", "enter_loader without the cap",
+                bridle.DEVICE_CAPS_BITS.index("loader_entry"))
+    return "the update messages are unknown_type, a wrong magic is malformed, enter_loader is unsupported without cap loader_entry"
+
+
+def _loader_ready_ok(ready: Message | None, what: str, application: Message) -> float:
+    """The checks every `ready` of a loader passes (§3.3); returns the seconds its `max_reply_ms` states, which a host waits
+    for every reply of the loader. `application` is the `ready` of the application that entered it, whose firmware version
+    and protocol version the loader names as the application it holds."""
+    _require(ready is not None, f"no ready {what}")
+    f, info = ready.fields, _info(ready)
+    _require(f["proto_major"] == bridle.LOADER_PROTO_MAJOR and f["proto_minor"] == bridle.LOADER_REVISION,
+             f"ready {what}: protocol {f['proto_major']}.{f['proto_minor']}, not the loader's "
+             f"{bridle.LOADER_PROTO_MAJOR}.{bridle.LOADER_REVISION}")
+    _require("mcu" not in f and "caps" not in f, f"ready {what}: a loader sends no mcu and no caps")
+    for needed in ("fw_version", "board", "reset_cause", "app_valid", "max_reply_ms"):
+        _require(needed in info, f"ready {what} lacks info {needed}")
+    low, high = bridle.LOADER_MAX_REPLY_MS
+    _require(low <= info["max_reply_ms"] <= high,
+             f"ready {what}: max_reply_ms is {info['max_reply_ms']}, outside {low} to {high}")
+    _require(info["app_valid"] in (0, 1), f"ready {what}: app_valid is {info['app_valid']}, not 0 or 1")
+    _require(("app_fw_version" in info) == (info["app_valid"] == 1),
+             f"ready {what}: app_fw_version is there exactly when app_valid is 1")
+    _require("radio" not in info and "event_queue_depth" not in info,
+             f"ready {what}: a loader has no radio and no event queue (info radio or event_queue_depth)")
+    for name in ("fw_version", "board", "app_fw_version"):
+        if name in info:
+            limit = next(e for e in bridle._enum_entries("info_id").values() if e["id"] == name)["-max-bytes"]
+            _require(len(info[name]) <= limit, f"ready {what}: {name} is {len(info[name])} bytes, over {limit}")
+    _require(("app_fw_version" in info) == ("app_proto" in info), f"ready {what}: app_fw_version and app_proto go together")
+    want = _info(application)
+    _require(info.get("app_fw_version") == want.get("fw_version")
+             and info.get("app_proto") == {"major": application.fields["proto_major"], "minor": application.fields["proto_minor"]},
+             f"ready {what} names the application {info.get('app_fw_version')!r} {info.get('app_proto')}, not the one that "
+             f"entered the loader ({want.get('fw_version')!r})")
+    _require("board" not in want or info["board"] == want["board"],
+             f"ready {what}: the loader's board {info['board']!r} is not the application's {want.get('board')!r}")
+    return info["max_reply_ms"] / 1000
+
+
+def check_l1(peer: Peer) -> str:
+    """Loader handshake (§3.3): `enter_loader` is acked, the loader's boot `ready` follows within BOOT_TIMEOUT_S, and a
+    `hello` is answered alike; `loader_exit` is acked and the application boots again. The scenarios of L1 play the rest."""
+    peer.drain()
+    before, _ = peer.request("hello", {}, "ready", BOOT_TIMEOUT_S)
+    _ready_ok(before, "before enter_loader")
+    if not before.fields["caps"].get("loader_entry"):
+        raise Skip("the device lacks cap loader_entry")
+    seq = peer.send("enter_loader", {})
+    got = peer.wait_for(BOOT_TIMEOUT_S, lambda m: m.fields.get("cmd_seq") == seq
+                        or (m.name == "ready" and m.fields.get("cmd_seq") == 0))
+    _require(got is not None, f"no ack and no ready within {BOOT_TIMEOUT_S:g} s of enter_loader")
+    ack_lost = got.name == "ready"
+    _require(got.name == "ack" or ack_lost and peer.link.can_reopen,
+             f"enter_loader was answered {got.name}, not ack before the reboot")
+    boot = got if ack_lost else wait_boot_ready(peer, BOOT_TIMEOUT_S)
+    _require(boot is not None, f"no ready within {BOOT_TIMEOUT_S:g} s of enter_loader")
+    _require((boot.seq, boot.fields["cmd_seq"]) == (0, 0),
+             f"the loader's boot ready carries message counter {boot.seq} and cmd_seq {boot.fields['cmd_seq']}, not 0 and 0")
+    _require(_reset_cause(boot) == RESET_CAUSE_SOFT, f"the loader's boot ready says reset_cause {_reset_cause(boot)}, not soft")
+    limit_s = _loader_ready_ok(boot, "after enter_loader", before)
+    reply, _ = peer.request("hello", {}, "ready", limit_s)
+    _loader_ready_ok(reply, "to hello in the loader", before)
+    seq = peer.send("loader_exit", {})
+    got = peer.wait_for(limit_s, lambda m: m.fields.get("cmd_seq") == seq)
+    _require(got is not None and got.name == "ack", f"loader_exit was answered {got.name if got else 'nothing'}, not ack")
+    app = wait_boot_ready(peer, BOOT_TIMEOUT_S, ANY_RESET_CAUSE)
+    _require(app is not None, f"no ready of the application within {BOOT_TIMEOUT_S:g} s of loader_exit")
+    _ready_ok(app, "after loader_exit")
+    return f"enter_loader acked, loader ready within {BOOT_TIMEOUT_S:g} s, hello answered, loader_exit starts the application"
+
+
+LOADER_LINK_CHECKS = ("C11", "L1")  # link checks that can leave the co-processor in its loader when they fail
+RECOVERY_APP = b"bridle conformance runner: recovery image"  # what a simulated loader is given when it holds no application
+
+
+def _leaves_the_loader(scenario: dict) -> bool:
+    """A scenario that enters the loader (it needs device cap `loader_entry`) and so may end there when it fails."""
+    return "loader_entry" in scenario.get("requires_device_caps", [])
+
+
+def back_to_the_application(peer: Peer, simulated: bool) -> str | None:
+    """After a loader check or scenario that failed: bring the co-processor back from its loader to its application, so
+    that the checks and scenarios after it start from one, as §11 says a run does. A loader with a valid application is
+    left with `loader_exit`; one without is given a recovery image when it is simulated (`simulated`), and on a board it
+    cannot be: the port's application has to be flashed again. Returns None when the application runs, otherwise why not."""
+    wait_s = bridle.LOADER_MAX_REPLY_MS[1] / 1000  # the loader's own limit is not known before its `ready`
+    peer.drain()
+    ready, _ = peer.request("hello", {}, "ready", wait_s)
+    if ready is None:
+        return "the co-processor does not answer `hello`"
+    if ready.fields["proto_major"] != bridle.LOADER_PROTO_MAJOR:
+        return None
+    info = _info(ready)
+    wait_s = info.get("max_reply_ms", bridle.LOADER_MAX_REPLY_MS[1]) / 1000
+    if info.get("app_valid") != 1:
+        if not simulated:
+            return "the co-processor stays in its loader with no valid application: flash its application again"
+        header, body = bridle.read_image(bridle.build_image(RECOVERY_APP, info.get("board", ""), "recovery"))
+        for msg, fields in [("fw_begin", header), *(("fw_data", chunk) for chunk in bridle.fw_data_chunks(body))]:
+            if peer.request(msg, fields, "ack", wait_s)[0] is None:
+                return f"the loader did not ack the {msg} of the recovery image"
+        seq = peer.send("fw_end", {})
+    else:
+        seq = peer.send("loader_exit", {})
+    got = peer.wait_for(wait_s, lambda m: m.fields.get("cmd_seq") == seq)
+    if got is None or got.name != "ack":
+        return f"the loader did not ack the start of the application (got {got.name if got else 'nothing'})"
+    if wait_boot_ready(peer, BOOT_TIMEOUT_S, ANY_RESET_CAUSE) is None:
+        return f"no ready of the application within {BOOT_TIMEOUT_S:g} s of leaving the loader"
+    return None
+
+
+def _recovered(result: Result, peer: Peer, simulated: bool) -> Result:
+    """`result` of a loader check or scenario; when it did not pass, the co-processor is first brought back to its
+    application (back_to_the_application()), and a failure to do so is added to the result's detail."""
+    if result.status == "PASS":
+        return result
+    stuck = back_to_the_application(peer, simulated)
+    if stuck is None:
+        return result
+    return Result(result.name, result.status, f"{result.detail}; afterwards {stuck}", result.covers)
+
+
 def check_c6(_peer: Peer | None) -> str:
     """Codec: the runner's own codec reproduces every vector (implementations check theirs in their
     own unit tests, against the generated vector header)."""
@@ -3012,7 +3168,7 @@ def check_f10(bench: Bench) -> str:
                           transmit=transmit)
 
 
-LINK_CHECKS = {"C1": check_c1, "C3": check_c3, "C5": check_c5, "C9": check_c9, "F1": check_f1}
+LINK_CHECKS = {"C1": check_c1, "C3": check_c3, "C5": check_c5, "C9": check_c9, "C11": check_c11, "F1": check_f1, "L1": check_l1}
 AIR_CHECKS = {"Q1": check_q1, "Q2": check_q2, "Q3": check_q3, "Q4": check_q4, "Q5": check_q5, "C2": check_c2,
               "C4": check_c4, "Q7": check_q7, "C7": check_c7, "Q8": check_q8, "C8": check_c8, "Q9": check_q9,
               "Q10": check_q10, "F2": check_f2, "F3": check_f3, "F4": check_f4, "F5": check_f5, "F7": check_f7,
@@ -3021,7 +3177,7 @@ OFFLINE_CHECKS = {"C6": check_c6}
 # Checks whose pass criterion is the scenarios that cover them (`covers` in scenarios.yaml): the
 # check passes when they all do. Q6 is the retune and command-timing scenarios (F6 is the gfsk_raw retune one);
 # C10 is the single-radio-activity scenario, skipped on a co-processor with fewer than two radios.
-SCENARIO_CHECKS = {"Q6", "C10", "F6"}
+SCENARIO_CHECKS = {"Q6", "C10", "F6", "L2", "L3", "L4"}
 # A check in none of these tables fails the runner's own tests, so a new check in conformance.yaml
 # cannot go unnoticed.
 
@@ -3043,6 +3199,8 @@ def scenario_skip_reason(scenario: dict, air_driver: air.AirDriver | None) -> st
     simulator does."""
     if any("air" in st or "expect_air" in st for st in scenario["steps"]) and not (air_driver and air_driver.lockstep):
         return "needs a reference radio on the air that places frames to the µs (--sim)"
+    if scenario.get("replaces_application") and not (air_driver and air_driver.lockstep):
+        return "replaces the application with a test image that is not a program: needs a simulated co-processor (--sim)"
     return None
 
 
@@ -3057,7 +3215,9 @@ def _apply_setup(peer: Peer, scenario: dict) -> None:
             peer.pause(LISTEN_SETTLE_S)
 
 
-RESET_COMMANDS = ("soft_reset", "enter_bootloader")  # after one of these the host sends nothing until the boot `ready` (spec §2.2)
+# After one of these the host sends nothing until the boot `ready` (spec §2.2, §3.3): the co-processor reboots, or starts the
+# application (`fw_end` with a matching hash, `loader_exit`).
+RESET_COMMANDS = ("soft_reset", "enter_bootloader", "enter_loader", "loader_exit", "fw_end")
 PORT_GONE = "the port re-enumerated at the reset, past the scenario's deadlines (C1 covers the boot)"
 
 
@@ -3299,6 +3459,8 @@ class Offer:
     its device capabilities (nothing, when it does not answer)."""
     radios: dict[int, set[str]] = field(default_factory=dict)
     caps: dict = field(default_factory=dict)
+    loader: bool = False  # the `ready` is a loader's (SPECIFICATION.md §3.3)
+    board: str | None = None  # the `board` its `ready` states: what a scenario's `{board}` stands for
 
     @property
     def profiles(self) -> set[str]:
@@ -3310,11 +3472,19 @@ def _offer(peer: Peer) -> Offer:
     if hello is None:
         return Offer()
     return Offer({item["value"]["radio"]: set(item["value"]["profiles"])
-                  for item in hello.fields["info"] if item["id"] == "radio"}, hello.fields["caps"])
+                  for item in hello.fields["info"] if item["id"] == "radio"}, hello.fields.get("caps", {}),
+                 hello.fields["proto_major"] == bridle.LOADER_PROTO_MAJOR, _info(hello).get("board"))
 
 
 def _requirement_skip(scenario: dict, offer: Offer) -> str | None:
     """Why a scenario that needs a profile, or two radios, cannot run on this co-processor, or None."""
+    if offer.loader:
+        return "the co-processor is a loader: a scenario starts from an application (SPECIFICATION.md §11)"
+    for cap in scenario.get("requires_device_caps", []):
+        if not offer.caps.get(cap):
+            return f"the device lacks cap {cap}"
+    if offer.board is None and BOARD_PLACEHOLDER in json.dumps(scenario.get("steps", [])):
+        return "the co-processor's `ready` names no board, which the scenario's image has to name"
     if scenario["profile"] not in offer.profiles | {"any"}:
         return f"no radio offers {scenario['profile']}"
     for index, profile in enumerate(scenario.get("requires_profiles", [])):
@@ -3323,6 +3493,20 @@ def _requirement_skip(scenario: dict, offer: Offer) -> str | None:
     if scenario.get("requires_profiles") and offer.caps.get("concurrent_radios"):
         return "the device has cap concurrent_radios: a command to one radio does not idle the other"
     return None
+
+
+BOARD_PLACEHOLDER = "{board}"  # in a scenario's host fields: the board name the co-processor's own `ready` states
+
+
+def _with_board(value, board: str | None):
+    """`value` with every string that is BOARD_PLACEHOLDER replaced by `board`."""
+    if value == BOARD_PLACEHOLDER and board is not None:
+        return board
+    if isinstance(value, dict):
+        return {k: _with_board(v, board) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_with_board(v, board) for v in value]
+    return value
 
 
 def _scenario_results(peer: Peer | None, air_driver: air.AirDriver | None, offer: Offer,
@@ -3339,10 +3523,15 @@ def _scenario_results(peer: Peer | None, air_driver: air.AirDriver | None, offer
             reason = _requirement_skip(scenario, offer)
         if reason:
             result = Result(name, "SKIP", reason)
-        elif air_driver is not None and air_driver.lockstep:
-            result = _run(name, play_lockstep, peer, air_driver, scenario)
         else:
-            result = _run(name, play, peer, scenario, slack_s)
+            playable = {**scenario, "steps": _with_board(scenario["steps"], offer.board)}
+            simulated = air_driver is not None and air_driver.lockstep
+            if simulated:
+                result = _run(name, play_lockstep, peer, air_driver, playable)
+            else:
+                result = _run(name, play, peer, playable, slack_s)
+            if _leaves_the_loader(scenario):
+                result = _recovered(result, peer, simulated)
         result.covers = scenario["covers"]
         results.append(result)
     return results
@@ -3377,10 +3566,15 @@ def run(peer: Peer | None, checks: list[str] | None = None, scenarios: list[str]
             continue
         if check in OFFLINE_CHECKS:
             results.append(_run(check, OFFLINE_CHECKS[check], peer))
+        elif offer.loader and check not in SCENARIO_CHECKS:
+            results.append(Result(check, "SKIP", "the co-processor is a loader: the checks start from an application (§11)"))
         elif check in SCENARIO_CHECKS:
             results.append(_from_scenarios(check, scenario_results))
         elif check in LINK_CHECKS and peer is not None:
-            results.append(_run(check, LINK_CHECKS[check], peer))
+            result = _run(check, LINK_CHECKS[check], peer)
+            if check in LOADER_LINK_CHECKS:
+                result = _recovered(result, peer, air_driver is not None and air_driver.lockstep)
+            results.append(result)
         elif check in AIR_CHECKS and bench is not None:
             result = _run(check, AIR_CHECKS[check], bench)
             # A check that ended early may have left the external carrier on or the watcher listening; neither may reach

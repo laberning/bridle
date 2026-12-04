@@ -3,7 +3,7 @@
 # and the .ksy. Each scenario is a timeline on one clock (µs): what the host sends, what peers put
 # on the air, and exactly which events and transmissions a conforming co-processor produces.
 ---
-protocol: '0.10'
+protocol: '0.11'
 scenarios:
   - name: boot_handshake
     description: >-
@@ -2840,3 +2840,724 @@ scenarios:
         expect:
           msg_type: rx_frame
           fields: {radio: 1, freq_hz: 868250000, fcs: not_checked, payload: a0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0fa0f02a7ce0c75fc2a0ff00ff1e5f2c0f}
+  - name: enter_loader_and_leave_it
+    description: >-
+      The way into the loader and out of it (SPECIFICATION.md §3.3). `enter_loader` is acked, and the loader's boot
+      `ready` follows with `proto_major` 255 and message counter 0. A `hello` is answered with a `ready` of the
+      loader, and `loader_exit` is acked before the application starts and sends its own boot `ready`.
+    covers:
+      - L1
+    profile: any
+    requires_device_caps:
+      - loader_entry
+    setup: []
+    steps:
+      - t_us: 0
+        host:
+          msg_type: enter_loader
+          seq: 1
+          fields: {}
+      - t_us: 30000000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 1}
+      - t_us: 32100000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 255, proto_minor: 1}
+      - t_us: 32200000
+        host:
+          msg_type: hello
+          seq: 2
+          fields: {}
+      - t_us: 62200000
+        expect:
+          msg_type: ready
+          fields: {cmd_seq: 2, proto_major: 255, proto_minor: 1}
+      - t_us: 62300000
+        host:
+          msg_type: loader_exit
+          seq: 3
+          fields: {}
+      - t_us: 92300000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 3}
+      - t_us: 94400000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 0}
+  - name: a_loader_answers_only_the_update_messages
+    description: >-
+      A loader answers `hello` and the update messages, and everything else with `error(unknown_type)`: the commands
+      of an application, `enter_loader` and `soft_reset` among them (SPECIFICATION.md §3.3). A chunk with no update
+      begun is refused with the offset 0 the loader expects.
+    covers:
+      - L1
+    profile: any
+    requires_device_caps:
+      - loader_entry
+    setup: []
+    steps:
+      - t_us: 0
+        host:
+          msg_type: enter_loader
+          seq: 1
+          fields: {}
+      - t_us: 30000000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 1}
+      - t_us: 32100000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 255, proto_minor: 1}
+      - t_us: 32200000
+        host:
+          msg_type: rx_on
+          seq: 2
+          fields: {radio: 0, freq_hz: 2450000000, force: false}
+      - t_us: 62200000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 2, code: unknown_type, detail: 0}
+      - t_us: 62300000
+        host:
+          msg_type: get_stats
+          seq: 3
+          fields: {reset_after_read: false}
+      - t_us: 92300000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 3, code: unknown_type, detail: 0}
+      - t_us: 92400000
+        host:
+          msg_type: enter_loader
+          seq: 4
+          fields: {}
+      - t_us: 122400000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 4, code: unknown_type, detail: 0}
+      - t_us: 122500000
+        host:
+          msg_type: soft_reset
+          seq: 5
+          fields: {}
+      - t_us: 152500000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 5, code: unknown_type, detail: 0}
+      - t_us: 152600000
+        host:
+          msg_type: fw_data
+          seq: 6
+          fields: {offset: 0, data: '0001020304050607'}
+      - t_us: 182600000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 6, code: out_of_order, detail: 0, expected_offset: 0}
+      - t_us: 182700000
+        host:
+          msg_type: loader_exit
+          seq: 7
+          fields: {}
+      - t_us: 212700000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 7}
+      - t_us: 214800000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 0}
+  - name: an_update_replaces_the_application
+    description: >-
+      A complete update (SPECIFICATION.md §3.3): the image header, every chunk in order, then `fw_end`, each acked,
+      and after the `ack` of `fw_end` the new application starts and sends its boot `ready`. The test image is not a
+      program: a simulated co-processor starts it, a board does not play this scenario.
+    covers:
+      - L2
+    profile: any
+    requires_device_caps:
+      - loader_entry
+    replaces_application: true
+    setup: []
+    steps:
+      - t_us: 0
+        host:
+          msg_type: enter_loader
+          seq: 1
+          fields: {}
+      - t_us: 30000000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 1}
+      - t_us: 32100000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 255, proto_minor: 1}
+      - t_us: 32200000
+        host:
+          msg_type: fw_begin
+          seq: 2
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+      - t_us: 62200000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 2}
+      - t_us: 62300000
+        host:
+          msg_type: fw_data
+          seq: 3
+          fields: {offset: 0, data: '0001020304050607'}
+      - t_us: 92300000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 3}
+      - t_us: 92400000
+        host:
+          msg_type: fw_data
+          seq: 4
+          fields: {offset: 8, data: '08090a0b'}
+      - t_us: 122400000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 4}
+      - t_us: 122500000
+        host:
+          msg_type: fw_end
+          seq: 5
+          fields: {}
+      - t_us: 152500000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 5}
+      - t_us: 154600000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 0}
+  - name: a_repeated_chunk_is_acked_again
+    description: >-
+      A host that lost the reply of a chunk sends it again, and the loader acks it again without writing it twice
+      (SPECIFICATION.md §3.3); the update still ends with `ack` at `fw_end`, which the hash proves.
+    covers:
+      - L2
+    profile: any
+    requires_device_caps:
+      - loader_entry
+    replaces_application: true
+    setup: []
+    steps:
+      - t_us: 0
+        host:
+          msg_type: enter_loader
+          seq: 1
+          fields: {}
+      - t_us: 30000000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 1}
+      - t_us: 32100000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 255, proto_minor: 1}
+      - t_us: 32200000
+        host:
+          msg_type: fw_begin
+          seq: 2
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+      - t_us: 62200000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 2}
+      - t_us: 62300000
+        host:
+          msg_type: fw_data
+          seq: 3
+          fields: {offset: 0, data: '0001020304050607'}
+      - t_us: 92300000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 3}
+      - t_us: 92400000
+        host:
+          msg_type: fw_data
+          seq: 4
+          fields: {offset: 0, data: '0001020304050607'}
+      - t_us: 122400000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 4}
+      - t_us: 122500000
+        host:
+          msg_type: fw_data
+          seq: 5
+          fields: {offset: 8, data: '08090a0b'}
+      - t_us: 152500000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 5}
+      - t_us: 152600000
+        host:
+          msg_type: fw_end
+          seq: 6
+          fields: {}
+      - t_us: 182600000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 6}
+      - t_us: 184700000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 0}
+  - name: a_chunk_out_of_order_is_refused
+    description: >-
+      Data arrives strictly in order (SPECIFICATION.md §3.3). A chunk at the wrong offset and a `fw_end` before the
+      whole application was sent are refused with the offset the loader expects, and change nothing. A second
+      `fw_begin` starts the update over: the chunk that was the next one before it is refused, and offset 0 is
+      expected again.
+    covers:
+      - L3
+    profile: any
+    requires_device_caps:
+      - loader_entry
+    replaces_application: true
+    setup: []
+    steps:
+      - t_us: 0
+        host:
+          msg_type: enter_loader
+          seq: 1
+          fields: {}
+      - t_us: 30000000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 1}
+      - t_us: 32100000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 255, proto_minor: 1}
+      - t_us: 32200000
+        host:
+          msg_type: fw_begin
+          seq: 2
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+      - t_us: 62200000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 2}
+      - t_us: 62300000
+        host:
+          msg_type: fw_data
+          seq: 3
+          fields: {offset: 8, data: '08090a0b'}
+      - t_us: 92300000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 3, code: out_of_order, detail: 0, expected_offset: 0}
+      - t_us: 92400000
+        host:
+          msg_type: fw_data
+          seq: 4
+          fields: {offset: 0, data: '0001020304050607'}
+      - t_us: 122400000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 4}
+      - t_us: 122500000
+        host:
+          msg_type: fw_end
+          seq: 5
+          fields: {}
+      - t_us: 152500000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 5, code: out_of_order, detail: 0, expected_offset: 8}
+      - t_us: 152600000
+        host:
+          msg_type: fw_begin
+          seq: 6
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+      - t_us: 182600000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 6}
+      - t_us: 182700000
+        host:
+          msg_type: fw_data
+          seq: 7
+          fields: {offset: 8, data: '08090a0b'}
+      - t_us: 212700000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 7, code: out_of_order, detail: 0, expected_offset: 0}
+      - t_us: 212800000
+        host:
+          msg_type: fw_data
+          seq: 8
+          fields: {offset: 0, data: '0001020304050607'}
+      - t_us: 242800000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 8}
+      - t_us: 242900000
+        host:
+          msg_type: fw_data
+          seq: 9
+          fields: {offset: 8, data: '08090a0b'}
+      - t_us: 272900000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 9}
+      - t_us: 273000000
+        host:
+          msg_type: fw_end
+          seq: 10
+          fields: {}
+      - t_us: 303000000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 10}
+      - t_us: 305100000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 0}
+  - name: a_wrong_board_is_refused
+    description: >-
+      An image for another board is refused by `fw_begin` (SPECIFICATION.md §3.3). A refused header changes nothing:
+      the application stays valid, and `loader_exit` starts it.
+    covers:
+      - L3
+    profile: any
+    requires_device_caps:
+      - loader_entry
+    setup: []
+    steps:
+      - t_us: 0
+        host:
+          msg_type: enter_loader
+          seq: 1
+          fields: {}
+      - t_us: 30000000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 1}
+      - t_us: 32100000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 255, proto_minor: 1}
+      - t_us: 32200000
+        host:
+          msg_type: fw_begin
+          seq: 2
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: no-such-board, fw_version: scenario-image}
+      - t_us: 62200000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 2, code: wrong_board, detail: 0}
+      - t_us: 62300000
+        host:
+          msg_type: loader_exit
+          seq: 3
+          fields: {}
+      - t_us: 92300000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 3}
+      - t_us: 94400000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 0}
+  - name: a_bad_header_is_refused
+    description: >-
+      A header the loader cannot accept is `error(bad_image)` (SPECIFICATION.md §3.3): a header version it does not
+      know, and an application of 0 bytes. Nothing changes, so `loader_exit` starts the application.
+    covers:
+      - L3
+    profile: any
+    requires_device_caps:
+      - loader_entry
+    setup: []
+    steps:
+      - t_us: 0
+        host:
+          msg_type: enter_loader
+          seq: 1
+          fields: {}
+      - t_us: 30000000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 1}
+      - t_us: 32100000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 255, proto_minor: 1}
+      - t_us: 32200000
+        host:
+          msg_type: fw_begin
+          seq: 2
+          fields: {header_version: 2, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+      - t_us: 62200000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 2, code: bad_image, detail: 0}
+      - t_us: 62300000
+        host:
+          msg_type: fw_begin
+          seq: 3
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 0, sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', board: '{board}', fw_version: scenario-image}
+      - t_us: 92300000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 3, code: bad_image, detail: 0}
+      - t_us: 92400000
+        host:
+          msg_type: loader_exit
+          seq: 4
+          fields: {}
+      - t_us: 122400000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 4}
+      - t_us: 124500000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 0}
+  - name: a_bad_hash_leaves_no_application
+    description: >-
+      Data that does not match the header's SHA-256 is `error(bad_hash)` at `fw_end` (SPECIFICATION.md §3.3). The
+      application is invalid from `fw_begin` on, so `loader_exit` has nothing to start, and a `ready` of the loader
+      says so. A complete update then restores the application.
+    covers:
+      - L3
+    profile: any
+    requires_device_caps:
+      - loader_entry
+    replaces_application: true
+    setup: []
+    steps:
+      - t_us: 0
+        host:
+          msg_type: enter_loader
+          seq: 1
+          fields: {}
+      - t_us: 30000000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 1}
+      - t_us: 32100000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 255, proto_minor: 1}
+      - t_us: 32200000
+        host:
+          msg_type: fw_begin
+          seq: 2
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: '0dfdff082dc615e3f5b3aee3dc07ce9cc07905f975ff32416d672ca29ef41fa4', board: '{board}', fw_version: scenario-image}
+      - t_us: 62200000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 2}
+      - t_us: 62300000
+        host:
+          msg_type: fw_data
+          seq: 3
+          fields: {offset: 0, data: '0001020304050607'}
+      - t_us: 92300000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 3}
+      - t_us: 92400000
+        host:
+          msg_type: fw_data
+          seq: 4
+          fields: {offset: 8, data: '08090a0b'}
+      - t_us: 122400000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 4}
+      - t_us: 122500000
+        host:
+          msg_type: fw_end
+          seq: 5
+          fields: {}
+      - t_us: 152500000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 5, code: bad_hash, detail: 0}
+      - t_us: 152600000
+        host:
+          msg_type: loader_exit
+          seq: 6
+          fields: {}
+      - t_us: 182600000
+        expect:
+          msg_type: error
+          fields: {cmd_seq: 6, code: no_app, detail: 0}
+      - t_us: 182700000
+        host:
+          msg_type: hello
+          seq: 7
+          fields: {}
+      - t_us: 212700000
+        expect:
+          msg_type: ready
+          fields: {cmd_seq: 7, proto_major: 255, proto_minor: 1}
+      - t_us: 212800000
+        host:
+          msg_type: fw_begin
+          seq: 8
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+      - t_us: 242800000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 8}
+      - t_us: 242900000
+        host:
+          msg_type: fw_data
+          seq: 9
+          fields: {offset: 0, data: '0001020304050607'}
+      - t_us: 272900000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 9}
+      - t_us: 273000000
+        host:
+          msg_type: fw_data
+          seq: 10
+          fields: {offset: 8, data: '08090a0b'}
+      - t_us: 303000000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 10}
+      - t_us: 303100000
+        host:
+          msg_type: fw_end
+          seq: 11
+          fields: {}
+      - t_us: 333100000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 11}
+      - t_us: 335200000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 0}
+  - name: an_interrupted_update_is_started_again
+    description: >-
+      A reset in the middle of an update leaves the application invalid, so the co-processor starts in the loader
+      and not in the application (SPECIFICATION.md §3.3). The host starts again from `fw_begin`, at offset 0, and
+      the update completes.
+    covers:
+      - L4
+    profile: any
+    requires_device_caps:
+      - loader_entry
+    replaces_application: true
+    setup: []
+    steps:
+      - t_us: 0
+        host:
+          msg_type: enter_loader
+          seq: 1
+          fields: {}
+      - t_us: 30000000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 1}
+      - t_us: 32100000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 255, proto_minor: 1}
+      - t_us: 32200000
+        host:
+          msg_type: fw_begin
+          seq: 2
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+      - t_us: 62200000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 2}
+      - t_us: 62300000
+        host:
+          msg_type: fw_data
+          seq: 3
+          fields: {offset: 0, data: '0001020304050607'}
+      - t_us: 92300000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 3}
+      - t_us: 92400000
+        reset: {}
+      - t_us: 94400000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 255, proto_minor: 1}
+      - t_us: 94500000
+        host:
+          msg_type: hello
+          seq: 4
+          fields: {}
+      - t_us: 124500000
+        expect:
+          msg_type: ready
+          fields: {cmd_seq: 4, proto_major: 255, proto_minor: 1}
+      - t_us: 124600000
+        host:
+          msg_type: fw_begin
+          seq: 5
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+      - t_us: 154600000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 5}
+      - t_us: 154700000
+        host:
+          msg_type: fw_data
+          seq: 6
+          fields: {offset: 0, data: '0001020304050607'}
+      - t_us: 184700000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 6}
+      - t_us: 184800000
+        host:
+          msg_type: fw_data
+          seq: 7
+          fields: {offset: 8, data: '08090a0b'}
+      - t_us: 214800000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 7}
+      - t_us: 214900000
+        host:
+          msg_type: fw_end
+          seq: 8
+          fields: {}
+      - t_us: 244900000
+        expect:
+          msg_type: ack
+          fields: {cmd_seq: 8}
+      - t_us: 247000000
+        expect:
+          msg_type: ready
+          seq: 0
+          fields: {cmd_seq: 0, proto_major: 0}

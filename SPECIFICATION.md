@@ -1,7 +1,7 @@
 # Bridle protocol specification
 
 <!-- generated from bridle.ksy by bridle gen-docs: version -->
-**Protocol version 0.10 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
+**Protocol version 0.11 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
 <!-- /generated -->
 
 This protocol connects a host, typically an ESP32, to a radio co-processor over a UART
@@ -219,11 +219,11 @@ does not exist is answered with `error(no_such_radio, index)`.
 
 **Every command gets exactly one reply** naming its `seq`: the specific reply listed for it in
 §3.1, the plain `ack` for a command with nothing to report (`rx_on`, `rx_scan`, `idle`,
-`soft_reset`, `enter_bootloader`), or an `error`. The reply is queued once the command has passed
-its checks, before any effect the protocol defers (a command that waits, below). A `soft_reset` or `enter_bootloader`
+`soft_reset`, `enter_bootloader`, `enter_loader` and the update messages of §3.3), or an `error`. The reply is queued once the command has passed
+its checks, before any effect the protocol defers (a command that waits, below). A `soft_reset`, `enter_bootloader` or `enter_loader`
 co-processor sends its `ack` (draining its event queue and link) before it reboots. After
 `soft_reset` a host sends no command until the co-processor has booted, except the `hello` with which §2.1 and §8.1
-find that out, and after `enter_bootloader` it sends no Bridle command until a boot `ready` arrives; a command sent
+find that out, and after `enter_bootloader` or `enter_loader` it sends no Bridle command until a boot `ready` arrives; a command sent
 meanwhile, after either, may be lost without a reply. Replies other
 than `tx_done` and the `cmd_seq` 0 replies leave in the order of their commands (a `tx_done`
 follows its transmission), so a host may match replies it did not wait for first-in, first-out.
@@ -231,7 +231,7 @@ follows its transmission), so a host may match replies it did not wait for first
 A command that arrives as a valid link frame but whose body does not match its type's layout is
 answered with `error(malformed)`: a body shorter than the type's fixed fields, a length-prefixed
 field or TLV that runs past the end of the body, a fixed value the layout prescribes that differs
-(the `enter_bootloader` magic, which is part of the layout, not a parameter), or, while the version
+(the `enter_bootloader` or `enter_loader` magic, which is part of the layout, not a parameter), or, while the version
 is 0.y, bytes left after the last field (from 1.0 a receiver ignores trailing bytes it does not
 know, §10.2). This differs from
 an invalid link frame, which is dropped without a reply.
@@ -266,7 +266,7 @@ replace it (above), except a `tx` answered `error(channel_busy)`, which has begu
   type (`tx.strobe`) and a `repeat` field (`rx_scan.freqs_hz`) count as one entry each; a
   conditional (`if:`) field keeps its place whether it is present or not.
 - `unsupported`: for `set_params` the TLV id; otherwise the bit of the missing capability (a radio
-  capability, or a device capability for `enter_bootloader`).
+  capability, or a device capability for `enter_bootloader` and `enter_loader`).
 
 The field indices of the commands:
 
@@ -283,6 +283,11 @@ The field indices of the commands:
 | `get_stats` | `reset_after_read` 0 |
 | `soft_reset` | none |
 | `enter_bootloader` | `magic` 0 |
+| `enter_loader` | `magic` 0 |
+| `fw_begin` | `magic` 0, `header_version` 1, `app_proto_major` 2, `app_proto_minor` 3, `body_bytes` 4, `sha256` 5, `board` 6, `fw_version` 7, `signature` 8 |
+| `fw_data` | `offset` 0, `data` 1 |
+| `fw_end` | none |
+| `loader_exit` | none |
 <!-- /generated -->
 
 ## 3. Messages
@@ -295,7 +300,7 @@ behaviour.
 <!-- generated from bridle.ksy by bridle gen-docs: msg_type_host -->
 | Type | Name | Purpose | Reply |
 |---|---|---|---|
-| `0x01` | `hello` | Ask for `ready` | `ready` or `error` |
+| `0x01` | `hello` | Ask for `ready`. Application and loader answer it alike (§3.3) | `ready` or `error` |
 | `0x02` | `set_params` | Apply settings to one radio, or in device scope with radio `0xFF`, all or nothing (TLV list, §4) | `params_ack` or `error` |
 | `0x03` | `rx_on` | Receive on a radio on a frequency in Hz; a different frequency is a retune | `ack` or `error` |
 | `0x04` | `rx_scan` | Receive on a radio while cycling through a frequency list (radio cap `rx_scan`) | `ack` or `error` |
@@ -305,6 +310,11 @@ behaviour.
 | `0x08` | `get_stats` | Read the device-scope counters | `stats` or `error` |
 | `0x09` | `soft_reset` | Reboot the co-processor; it answers `ack` first, then the boot `ready` follows. A boot `ready` with `reset_cause` `soft` confirms a `soft_reset` whether or not its `ack` was seen | `ack` or `error` |
 | `0x0A` | `enter_bootloader` | Reboot into the bootloader (device cap `bootloader`); it answers `ack` first. The body is a fixed 4-byte magic, so a corrupted command can't trigger it. | `ack` or `error` |
+| `0x70` | `enter_loader` | Reboot into the loader (device cap `loader_entry`); it answers `ack` first. The body is a fixed 4-byte magic, so a corrupted command can't trigger it. Only an application answers it (§3.3). | `ack` or `error` |
+| `0x71` | `fw_begin` | Loader only: start a firmware update with the image header (§3.3). It makes the stored application invalid before anything is erased. | `ack` or `error` |
+| `0x72` | `fw_data` | Loader only: one chunk of the application, at an offset, in order (§3.3) | `ack` or `error` |
+| `0x73` | `fw_end` | Loader only: the last chunk has been sent. The loader checks the SHA-256 of what it stored, marks the application valid, answers `ack` and starts it (§3.3) | `ack` or `error` |
+| `0x74` | `loader_exit` | Loader only: start the stored application, if it is valid; it answers `ack` first (§3.3) | `ack` or `error` |
 | `0x0B` | *retired* | Never reused; a message of this type is answered `error(unknown_type)` | `error` |
 <!-- /generated -->
 
@@ -476,6 +486,7 @@ sets every counter to 0 after the reply is built; `uptime_ms` is a time and is n
 | 0 | `bootloader` | `enter_bootloader` supported |
 | 1 | `concurrent_radios` | Radios can receive at the same time; otherwise a command to one radio idles the others |
 | 2 | `usb_cdc` | The protocol is also answered on a USB CDC-ACM port (§2.1) |
+| 3 | `loader_entry` | `enter_loader` supported |
 <!-- /generated -->
 
 **Radio capabilities** (`caps` in each `radio` descriptor, 32 bits):
@@ -511,6 +522,12 @@ Bits not listed are reserved and sent as 0. What an io-homecontrol host requires
 | 10 | `link_in_use` | The command arrived on a link other than the host link (§2.1). `detail`: 0 |
 | 11 | `channel_busy` | The clear-channel check of a `tx` with `cca` found the channel busy, and nothing was sent. `detail`: the measured level in dBm, as a signed 16-bit value |
 | 12 | `not_receiving` | `get_rssi` on a configured radio that is neither receiving nor transmitting. `detail`: 0 |
+| 13 | `wrong_board` | `fw_begin` with an image for another board than the loader's (§3.3). `detail`: 0 |
+| 14 | `bad_image` | `fw_begin` with a header the loader cannot accept: a header version other than 1, or a length of 0 or one that does not fit (§3.3); a wrong magic is `malformed`. `detail`: 0 |
+| 15 | `bad_hash` | `fw_end` when the SHA-256 of the stored application is not the header's (§3.3); the stored application stays invalid. `detail`: 0 |
+| 16 | `out_of_order` | `fw_data` at an offset other than the next one, or `fw_data` or `fw_end` with no update begun or before the whole application was sent (§3.3). `detail`: 0; the offset the loader expects follows in `expected_offset` |
+| 17 | `flash_fail` | The loader could not erase or write its flash (§3.3). The stored application stays invalid. `detail`: a chip-specific code |
+| 18 | `no_app` | `loader_exit` when the loader holds no valid application (§3.3). `detail`: 0 |
 <!-- /generated -->
 
 **Debug text (`log`).** `log` exists for diagnostics only:
@@ -523,6 +540,118 @@ Bits not listed are reserved and sent as 0. What an io-homecontrol host requires
   in `stats.log_dropped` (§6).
 - A host never acts on its content. It may show or record the text, but anything a host must react
   to is a message, a code or a counter of this page.
+
+### 3.3 The loader and firmware updates
+
+A co-processor may hold a **loader**: a small program that is never replaced by an update and takes a new application
+over the link. A co-processor is in one of two modes. In *application mode* everything in this specification outside this
+section applies. In *loader mode* it serves only the messages below, so a host can update any co-processor, whatever
+protocol version its application speaks. A co-processor without a loader offers no part of this section; a port that has
+one sets device cap `loader_entry`.
+
+**A loader says what it is in `ready`.** A loader sends a `ready` (§3.2) with `proto_major` 255 and, in `proto_minor`, the
+revision of the loader protocol, 1 in this version. 255 is not a protocol version: it is the marker of a loader, read from
+the bytes §10.3 never changes, so a host of any version that does not know loaders refuses it as an unknown version, which
+is correct. The marker decides how the rest of the body is read. A loader's `ready` has `cmd_seq`, `proto_major`
+and `proto_minor`, and then only info TLVs (§4) to the end of the body, from the set below. It has no `mcu` and no `caps`
+field, and no `radio` or `event_queue_depth` TLV. An application's `ready` is as §3.2 says; nothing of it after
+`proto_minor` is part of what a loader fixes.
+
+- `fw_version`: the version of the loader. `board`: the board name, which a loader always sends, because a host compares
+  it with the image's (below); an application that states `board` states the same name. `reset_cause`: why the loader
+  last started.
+- `app_valid`: 1 when the loader holds a valid application, else 0, so a host can show "no valid firmware" and decide
+  before it sends anything. `app_fw_version` and `app_proto`, the firmware version of that application and the protocol
+  version it reports, are there exactly when `app_valid` is 1.
+- `max_reply_ms`: the loader's own limit for a reply (see "How long a reply may take" below).
+
+A host skips an info TLV of a loader whose id it does not know. A later revision of the loader protocol only adds ids.
+
+A host that implements this section accepts a loader of any revision (`loader_accepted()` of the reference codec) and
+sends it only the messages of revision 1. A later revision may add messages; a host sends one only to a loader that
+reports that revision, as §10.2 asks of a minor.
+
+**What a loader answers.** `hello` with its `ready`, and the four update messages below. Every other command, the
+commands of an application and `enter_loader` included, is answered `error(unknown_type)`, and every message that is not a
+command is ignored. A loader has no radio: it sends no event, and it sends `ready` unsolicited only after a boot. The
+framing, the message counter, the reply rule of §2.2 and the host link of §2.1 are those of an application. The `ack` of
+every command of this section carries the command's `seq` as `cmd_seq` (§2.2). A loader checks a command in the order of
+§2.2: the known type, the body layout, then the values.
+
+**Entering the loader.**
+
+- From the application: `enter_loader` (device cap `loader_entry`), whose body is a fixed 4-byte magic like that of
+  `enter_bootloader`. The application answers `ack`, then reboots into the loader, so the port keeps the request across
+  the reboot. After the `ack` the host sends no command until the loader's boot `ready` arrives (§2.2), whose
+  `reset_cause` is `soft`. The stored application stays valid. A wrong magic is `error(malformed)` and nothing happens; an
+  application without the cap answers `error(unsupported)` naming the bit of `loader_entry`.
+- By itself: a co-processor that holds no valid application starts in the loader after every reset, and never starts an
+  application that is not valid. A co-processor that holds one starts it and enters the loader only on `enter_loader`.
+- An application answers the four update messages `error(unknown_type)`: they are the loader's.
+
+**The image.** A firmware image is a file: a header of 171 bytes, then the application. A host reads the header without the
+co-processor. It states, in this order (the layout is `image_header` in [`bridle.ksy`](bridle.ksy)): the magic `BRIM`, the
+version of the header (1), the protocol version the application reports (`app_proto_major`, `app_proto_minor`), the length
+of the application (`body_bytes`), its SHA-256, the board name and the firmware version (ASCII, padded with 0 bytes to 32,
+so each holds what its info TLV of §4 may hold; a name of 32 bytes has no ending 0) and a reserved field of 64 bytes, sent as 0, where a signature could go ([ADR 0019](docs/adr/0019-a-firmware-image-carries-no-signature.md)).
+The hash covers the application only. The header is also the body of `fw_begin`.
+
+A host refuses an image before it sends anything when: the magic or the header version is not the one it knows, the file is
+not `body_bytes` longer than the header, the SHA-256 of the application is not the header's, or `board` is not the `board`
+the loader's `ready` states (compared as written, byte for byte). The reference codec does the first four (`read_image()`).
+The loader repeats the checks it can make: it cannot know the file, so a host that skips its own checks learns of a wrong
+board or a bad hash from the loader (below).
+
+**The update.** Four commands, each answered with `ack` or `error`. A loader keeps one update at a time: whether one is
+begun, the header it was begun with and the offset of the next byte it expects.
+
+- `fw_begin` carries the image header. Checks in this order: the layout (`malformed`, a wrong magic included, which is
+  part of the layout as the magic of `enter_loader` is); the header itself, `bad_image` for a header version other than 1
+  or a `body_bytes` of 0 or more than the loader has room for; then the board,
+  `wrong_board` when `board` is not the loader's own. A header that fails changes nothing. An accepted one makes the stored
+  application invalid, durably, **before** anything is erased or written, resets the update to offset 0 and is answered
+  `ack`. A `fw_begin` at any time, in the middle of an update included, starts the update over. An interrupted update
+  therefore always ends in loader mode, never in a half-written application that starts.
+- `fw_data` carries `offset` (u32) and 1 to 240 bytes of the application. Data arrives strictly in order. A chunk at the
+  next expected offset is written and answered `ack`. A chunk that repeats the last acknowledged chunk (the same offset
+  and the same length) is answered `ack` again and not written, so that a host that lost a reply resends it. Any other
+  offset is `error(out_of_order)`, which names the offset the loader expects in its field `expected_offset` (u32, after
+  `detail`, present with this code only); so is a chunk when no update is begun, whose expected offset is 0. A chunk of 0 bytes, or of more than 240, is `error(out_of_range)` naming the field `data`, checked
+  before the offset, and so is a chunk at the expected offset that runs past `body_bytes`. A failure to erase or write is `error(flash_fail)`; the update is then
+  over and the application stays invalid. A refused chunk changes nothing, except `flash_fail`.
+- `fw_end` has an empty body and says that the whole application was sent. When fewer than `body_bytes` bytes arrived, or no
+  update is begun, it is `error(out_of_order)` as for a chunk. Otherwise the loader computes the SHA-256 of what it stored.
+  When it is not the header's, the answer is `error(bad_hash)`, the application stays invalid and the update is over (a new
+  `fw_begin` is needed). When it is, the loader marks the application valid, answers `ack` and starts it; the application's
+  own boot `ready` follows the `ack` (the `reset_cause` it reports is the one its chip gives for that start).
+- `loader_exit` has an empty body. With a valid application the loader answers `ack` and starts it, and the application's
+  boot `ready` follows. Without one it answers `error(no_app)` and stays in loader mode.
+
+The `ready` of a loader after any of these tells the host where it stands: `app_fw_version` is there exactly when a valid
+application is stored.
+
+**After a lost reply or a reset.** The host does not resume. It sends the command again when only a reply was lost: `fw_data`
+at the same offset is answered `ack` again, `fw_begin` starts over, `loader_exit` and `hello` repeat harmlessly, and a lost
+reply to `fw_end` shows as the application's boot `ready` (or, after `bad_hash`, as the answer to the repeated `fw_end`, which
+is `out_of_order` because the update is over). After a reset, a power loss or a link that stayed silent for longer than the
+host will wait, the co-processor is in loader mode with no valid application; the host reads its `ready` and starts again
+with `fw_begin`, from offset 0. A resume rule would add state to the part of the protocol that never changes, for a gain of
+seconds (an image of about 100 KB takes seconds at 1 Mbaud).
+
+**How long a reply may take.** A loader states its own limit in its `ready`: `max_reply_ms`, from 1 to 30000. It answers
+every command, the `ack` of `fw_end` (which reads back and hashes the whole application) included, within that many
+milliseconds of the command's last byte, and a host waits that long for every reply. The specification sets the upper
+cap and not one figure for every port, because the flash decides: a page erase takes tens of milliseconds, a chip that
+erases a larger area at once takes longer. A loader should erase page by page as the chunks arrive, so that `fw_begin`
+only has to make the stored application invalid and stays quick. The boot `ready` of a loader follows a reset or an
+`enter_loader` within 2 s, as the boot `ready` of an application does (§8.1).
+
+**Trailing bytes.** A loader refuses trailing bytes in any message with `error(malformed)`, whatever §2.2 says of them
+for a released version, so a header of a later header version that is longer than 171 bytes is `malformed` too.
+
+**What the specification does not do.** It defines no signature, and no encryption: the link is a wire between two boards the
+user owns, and whoever can drive it can also flash the board over USB. The header keeps a field free for one (ADR 0019).
+The flash layout, how a loader keeps "valid", and how it starts an application are the port's.
 
 ## 4. Parameters, profiles and info (TLVs)
 
@@ -709,6 +838,10 @@ co-processor whose `ready` lacks one.
 | `0x03` | `radio` | always, one per radio | Radio descriptor, one TLV per radio (layout in the table above) |
 | `0x04` | `event_queue_depth` | no | u8, the largest number of event entries (`rx_start`, `rx_frame`, `rx_abort`, `log` and `rx_overflow`) the co-processor keeps; fewer are kept while replies wait unread, each reply waiting unread taking the place of one event, so that every accepted command has a slot for its reply whatever the host leaves unread (§6) |
 | `0x05` | `reset_cause` | always | u8, why the co-processor last started or was taken over (reset causes, table below) |
+| `0x06` | `app_fw_version` | loader, when it holds a valid application | ASCII: the firmware version of the application a loader holds. A loader sends it only when the application is valid (§3.3); an application never does, at most 32 bytes |
+| `0x07` | `app_proto` | loader, when it holds a valid application | u8 `proto_major`, u8 `proto_minor`: the protocol version the application a loader holds reports in its `ready`. Sent with `app_fw_version` |
+| `0x08` | `app_valid` | loader | u8, loader only: 1 when the loader holds a valid application, else 0. `app_fw_version` and `app_proto` follow exactly when it is 1 (§3.3) |
+| `0x09` | `max_reply_ms` | loader | u16 LE, loader only: the longest the loader takes to answer any command, in milliseconds, from the last byte of the command, 1 to 30000 (§3.3). A host waits that long for every reply of the loader |
 <!-- /generated -->
 
 **Reset causes** (info `reset_cause`):
@@ -733,7 +866,7 @@ co-processor whose `ready` lacks one.
   per-packet preamble takes any value from 1 up to the radio's `max_preamble_bytes` (descriptor, §4); a
   longer one is answered `error(out_of_range)`. The field allows up to 65 535 bytes; a chip that
   counts the preamble in bits in a 16-bit field advertises 8 191. A long preamble is how 868 MHz io
-  wakes a duty-cycled receiver (2472 bytes ≈ 515 ms at 38.4 kb/s in the example below). A host checks the capacity it
+  wakes a duty-cycled receiver (2448 bytes ≈ 510 ms at 38.4 kb/s in the example below). A host checks the capacity it
   needs against `max_preamble_bytes` at the handshake.
 - **Strobe:** a timed burst of short frames before the main frame. It is the 802.15.4 equivalent
   of a long preamble, for radios that sample briefly and sleep in between.
@@ -806,9 +939,9 @@ Example (868 MHz io-homecontrol on a `gfsk_raw` radio, vectors `set_params_io868
 `tx_io868_long_preamble`): 38 400 b/s, 19 200 Hz deviation, Gaussian BT 1.0, 117.3 kHz RX
 bandwidth (above the 76.8 kHz that bit rate plus twice the deviation needs, with margin for the
 peers' carrier offset), sync word `57 FD 99`, `rx_capture_bytes` 48, preamble detection after 16 bits (a quiet bench reports no false preamble at 16 bits and several per second at 8). A wake-up is a `tx` with
-a long `preamble_bytes`, 2472 in the vector, which is 515 ms at that bit rate (the hub's default wake-up is 510 ms,
-2448 bytes, [ADR 0118](https://github.com/laberning/home_io_control/blob/main/docs/adr/0118-the-wake-up-preamble-defaults-to-510-ms.md)
-of Home IO Control), and a continuation frame uses the standard preamble.
+a long `preamble_bytes`, 2448 in the vector, which is 510 ms at that bit rate (the wake-up the hub of Home IO Control
+defaults to, [ADR 0118](https://github.com/laberning/home_io_control/blob/main/docs/adr/0118-the-wake-up-preamble-defaults-to-510-ms.md)),
+and a continuation frame uses the standard preamble.
 
 ## 6. Ordering rule
 
@@ -895,6 +1028,9 @@ sequenceDiagram
   until the claim expires.
 - The `ready` that answers a `hello` has the content of a boot `ready`, with the `reset_cause` of the co-processor's
   last start, and the host sets up every radio it uses, as after any `ready` (§7).
+- A `ready` with `proto_major` 255 is a loader, not an application (§3.3). It has no radios to set up: a host that updates
+  firmware goes on as in §8.7, and any other host reports that the co-processor holds no valid firmware (when the `ready`
+  has no `app_fw_version`) or is in the loader.
 
 ### 8.2 Request and reply
 
@@ -987,6 +1123,35 @@ sequenceDiagram
 After a USB port is closed the claim is released at once, and the first `hello` on any link takes it the same
 way, without the wait.
 
+### 8.7 Updating the firmware
+
+```mermaid
+sequenceDiagram
+  participant H as Host
+  participant C as Co-processor
+  Note over H: reads the image header: board, size, hash
+  H->>C: enter_loader(seq=1, magic)
+  C-->>H: ack(cmd_seq=1)
+  Note over C: reboots into the loader
+  C-->>H: ready(cmd_seq=0, proto_major=255, board, app_fw_version)
+  H->>H: loader accepted (§3.3)? the image's board equal to the loader's?
+  H->>C: fw_begin(seq=2, image header)
+  C-->>H: ack(cmd_seq=2)
+  Note over C: the application is invalid from here on
+  loop until the whole application is sent
+    H->>C: fw_data(offset, 1 to 240 bytes)
+    C-->>H: ack
+  end
+  H->>C: fw_end
+  Note over C: SHA-256 of the stored application equals the header's
+  C-->>H: ack
+  Note over C: marks the application valid and starts it
+  C-->>H: ready(cmd_seq=0, proto_major=0, ...)
+```
+
+A host whose co-processor is already in the loader (no valid application, or a failed update) starts at `fw_begin`. After a
+reset or a lost link in the middle of an update it reads the loader's `ready` and starts again at `fw_begin` (§3.3).
+
 ## 9. Radio state machine
 
 Each radio has its own state; without `concurrent_radios`, entering `Rx`, `Scan` or `Tx` on one
@@ -1037,7 +1202,8 @@ A Bridle version has two parts.
 While `proto_major` is 0, the protocol is in development and **any change may break
 compatibility**: fields, codes and messages may be renamed, moved or removed to keep the protocol
 clean. Each change to the wire or to the required behaviour increases `proto_minor`. A host accepts a co-processor only when both
-numbers match exactly, and refuses any other pair with a message naming both versions. None of the
+numbers match exactly, and refuses any other pair with a message naming both versions. A `ready` with `proto_major` 255 is
+no protocol version but a loader (§3.3), which a host that implements §3.3 accepts whatever its minor. None of the
 rules in §10.2 apply yet. One rule does: retired codes (below). Version 1.0 is the first to promise the rest.
 
 **Retired codes.** A code that is removed stays unused, and a v0.y version retires a code instead of deleting it
@@ -1093,6 +1259,31 @@ same in every version, development versions included:
 - `hello` (`0x01`), with an empty body;
 - `ready` (`0x80`), whose body starts with `cmd_seq`, `proto_major`, `proto_minor` (one byte each);
 - `error` (`0x88`), whose body starts with `cmd_seq` and `code`, and error code `unknown_type` (1).
+
+So that a host can update a co-processor of any protocol version, the part of the protocol a loader serves (§3.3)
+stays the same in every version as well, from the day it is defined:
+
+- the loader marker: a `ready` with `proto_major` 255 is a loader, and its `proto_minor` is the revision of the loader
+  protocol; the `ready` a loader sends has its own content after the marker: `cmd_seq`, `proto_major`, `proto_minor`,
+  then info TLVs to the end of the body (`id` u8, `len` u8, a value of `len` bytes), from the set `fw_version`, `board`,
+  `reset_cause`, `app_valid`, `app_fw_version`, `app_proto` and `max_reply_ms`, with their ids and layouts, and no `mcu`
+  and no `caps`. The marker decides how the rest of a `ready` is read; what an application's `ready` holds after
+  `proto_minor` is not frozen. `error` is shared and frozen with its layout below;
+- the block of command types `0x70–0x7F` is the loader's; the types and bodies of `enter_loader` (`0x70`), `fw_begin`
+  (`0x71`), `fw_data` (`0x72`), `fw_end` (`0x73`) and `loader_exit` (`0x74`), and who answers each: an application
+  `enter_loader`, a loader the other four, both `hello`;
+- `ack` (`0x82`), whose body is `cmd_seq`;
+- the error codes `wrong_board` (13), `bad_image` (14), `bad_hash` (15), `out_of_order` (16), `flash_fail` (17) and
+  `no_app` (18), and `out_of_range` (3) as `fw_data` uses it; the layout of `error` (`cmd_seq`, `code`, `detail` u16, and
+  `expected_offset` u32 with `out_of_order` only);
+- the image header (`image_header` in the `.ksy`), its magic and its version 1;
+- the behaviour of §3.3: an update always restarts from `fw_begin`, which makes the application invalid before anything
+  is written ([ADR 0018](docs/adr/0018-the-loader-is-part-of-what-never-changes.md));
+- the reply limit: a loader states `max_reply_ms` (1 to 30000) and answers every command within it;
+- a loader refuses trailing bytes in any message with `malformed`.
+
+A later revision of the loader protocol only adds: new commands in the rest of the loader's block, new TLVs, new error
+codes, and a header whose version is not 1.
 
 `tools/check_spec.py` fails if the `.ksy` changes any of them.
 
@@ -1161,7 +1352,8 @@ co-processor built from its own code.
 - a simulated co-processor that the runner drives in lockstep over the control channel of §11.1
   (`--sim`), which also puts frames on its air.
 
-Over a link alone it runs C1, C3, C5, C9, F1 and the scenarios of §12 that need no air, and C6
+Over a link alone it runs C1, C3, C5, C9, C11, F1, L1 and the scenarios of §12 that need no air and replace no
+application, and C6
 against its own codec (`--offline` runs only that). Every other check, and every scenario with air
 traffic, is reported as skipped with the reason: they need a reference radio on the air. With
 `--sim` the runner is that radio, so it plays every scenario of the profiles the simulator offers,
@@ -1286,6 +1478,7 @@ build.
 | C8 | Debug text | With `log` enabled and the host not draining: `log` events are dropped before any `rx_frame`, `stats.log_dropped` counts them, and every reply still arrives; a release build sends no `info` or `debug` level |
 | C9 | Command errors | Each answered with exactly the error §2.2 names: an undefined `msg_type` at the top of the command range → `unknown_type`; an `rx_on` two bytes short → `malformed`; type `0x0B` → `unknown_type`; an `enter_bootloader` with a wrong magic → `malformed` and no reboot; `rx_on` and `get_rssi` to an unconfigured radio → `not_configured`; `get_rssi` to a configured radio that is idle → `not_receiving`; an `ack` for `idle`, `rx_on` and `rx_scan`; `unsupported` naming the missing capability's bit (reported as not run when the radio has every capability the check can ask for); on a configured radio, a `tx` one byte over `max_payload_bytes` → `payload_too_long` with nothing sent, and (radio cap `rx_scan`) an `rx_scan` with a 100 µs dwell → `out_of_range`; and (802.15.4 with caps `strobe` and `at_time`) a `set_params` during a strobe → `radio_busy`, nothing applied, and the `tx` still gets its `tx_done`, and a `tx` with `at_time` and a strobe whose first frame would lie before the command → `out_of_range` naming `t_main_start_us`; and, when the radio states `strobe_min_gap_us`, a `tx` whose strobe leaves a gap one µs below it → `out_of_range` naming `strobe`, nothing sent; and (scenario `tx_while_transmitting_is_busy`) a `tx` during a transmission → `radio_busy`, with the first `tx` still getting its `tx_done`; and a refused command changes nothing (§2.2): on a radio receiving since an `rx_on`, after the unsupported, `payload_too_long` and `out_of_range` refusals above a `get_rssi` is answered `rssi`, not `not_receiving` |
 | C10 | Single-radio activity (only with two radios and no device cap `concurrent_radios`) | Scenario `single_radio_activity`: after `rx_on` to radio 1, radio 0 reports no frame; after `rx_on` to radio 0, radio 1 reports none; the radio addressed last receives |
+| C11 | Loader entry | An `enter_loader` with a wrong magic → `malformed` and no reboot, and the next `hello` is answered with the application's `ready`; an application without device cap `loader_entry` answers a correct `enter_loader` with `error(unsupported)` naming the bit of `loader_entry`. The four update messages (`fw_begin`, `fw_data`, `fw_end`, `loader_exit`) are answered `error(unknown_type)` by an application (§3.3) |
 <!-- /generated -->
 
 **Profile `ieee802154_oqpsk_250k`:**
@@ -1321,6 +1514,30 @@ build.
 | F9 | Turnaround (needs a lockstep simulator) | With `then_rx`, a reply that starts the profile's turnaround bound (§4 table) after the main frame's end as `tx_done` reports it is received; the reply is placed from the observed `tx_done`, so a prompt radio is held to the bound |
 | F10 | Signal reading | As Q10, with the same rule for its readings, and with a `gfsk_raw` carrier (a preamble with no sync word) of at least 10 dB above the 868 MHz threshold of F8, on the command channel, and the retune to the third channel of vector `rx_scan_io868_idle`. The reply is judged against the `gfsk_raw` bound of the §4 table. The forced retune of Q10 runs on the preamble: the carrier holds the radio in a reception from preamble detection (`rx_start` with stage `preamble`) on the command channel for `sync_timeout_us`, and the `rx_abort(forced_retune)` ends that hold; a forced retune in the moment after a hold ran out (its `rx_abort(no_sync_after_preamble)`) and before the radio detects the preamble again finds no reception in progress and is taken again, as in Q10; a preamble the radio does not report fails the case, a carrier of `--ref-cmd` included (§11 names the preamble it must be). The carrier comes from the reference radio when it sends `gfsk_raw`, otherwise from the external transmitter (`--ref-cmd`, §11); with neither the check is skipped. Scenario `gfsk_get_rssi_during_the_shortest_scan_dwell`: the same with a carrier on both frequencies from before the command, which every fresh reading sees however long the radio takes for it; a radio whose reading outlasts the dwell extends it once. Scenarios `gfsk_get_rssi_behind_a_waiting_retune_is_busy` and `gfsk_get_rssi_behind_a_waiting_scan_is_busy`: a `get_rssi` behind a command that waits for a frame, a retune or an `rx_scan` (§2.2), is answered `error(radio_busy)` at once, and a reading follows once the frame is over |
 <!-- /generated -->
+
+**Loader** (only with device cap `loader_entry`, §3.3):
+
+<!-- generated from conformance.yaml by bridle gen-docs: conformance_loader -->
+| # | Check | Pass criterion |
+|---|---|---|
+| L1 | Loader handshake (only with device cap `loader_entry`) | After an `enter_loader` is acked, a `ready` with `proto_major` 255 and `proto_minor` 1 follows within 2 s, with `cmd_seq` 0 and message counter 0, `reset_cause` `soft`, `fw_version` and `board` within their bounds (§4), `board` the application's when it states one, no `mcu` and no `caps`, no `radio` and no `event_queue_depth` TLV, `app_valid` 1 with `app_fw_version` and `app_proto` naming the application that entered it and its protocol version, and `max_reply_ms` from 1 to 30000; `hello` is answered with such a `ready` within `max_reply_ms`, and so is `loader_exit` with its `ack`. Scenarios `enter_loader_and_leave_it` and `a_loader_answers_only_the_update_messages`: `loader_exit` is answered `ack` and the application's boot `ready` follows; every command of an application, `enter_loader` and `soft_reset` included, is answered `error(unknown_type)` in the loader, and a `fw_data` with no update begun `error(out_of_order)` with expected offset 0 |
+| L2 | Update (only with device cap `loader_entry`) | Scenario `an_update_replaces_the_application`: `fw_begin` with the image header, then every `fw_data` in order, then `fw_end`, each answered `ack`, and after the `ack` of `fw_end` the application's boot `ready`. Scenario `a_repeated_chunk_is_acked_again`: the chunk sent again after its `ack` is acked again and not written twice (the update still ends with `ack` at `fw_end`). The reply to every command comes within the loader's `max_reply_ms` (the scenarios' deadlines are the largest it may state, 30 s) |
+| L3 | Refused updates (only with device cap `loader_entry`) | Scenario `a_chunk_out_of_order_is_refused`: a chunk at another offset than the next, and a `fw_end` before the whole application was sent, are `error(out_of_order)` naming the expected offset, change nothing, and the update goes on; a second `fw_begin` starts it over. Scenario `a_wrong_board_is_refused`: `error(wrong_board)`, and `loader_exit` still starts the application, which `fw_begin` did not invalidate. Scenario `a_bad_header_is_refused`: a header version other than 1 and a `body_bytes` of 0 are `error(bad_image)`. Scenario `a_bad_hash_leaves_no_application`: a `fw_end` over data that does not match the header is `error(bad_hash)`; then `loader_exit` is `error(no_app)` and a `hello` is answered with a `ready` with `app_valid` 0 and without `app_fw_version`; a complete update restores the application. `error(flash_fail)` cannot be provoked by a host and is not checked |
+| L4 | Interrupted update (only with device cap `loader_entry`) | Scenario `an_interrupted_update_is_started_again`: a reset after a chunk of an update that was begun gives a `ready` of the loader, not of the application, with `app_valid` 0 and no `app_fw_version`; the update then runs again from `fw_begin` and ends with `ack` at `fw_end` and the application's boot `ready` |
+<!-- /generated -->
+
+The loader checks start from the application: C11 refuses what an application must refuse, L1 enters the loader with
+`enter_loader`, and the scenarios of L1 to L4 each begin by doing so and end with the application running again, so one
+run of the runner leaves the co-processor as it found it. When one of them fails, the runner takes the co-processor
+out of the loader before it goes on: with `loader_exit`, or, on a simulated co-processor left with no valid
+application, with an update of a recovery image; a board left with no valid application is reported, and its
+application has to be flashed again. A runner that finds a loader at its first `hello` skips every
+check of an application and every scenario, with that reason. A scenario that has a `fw_begin` accepted replaces the
+application with its test image, which is not a program that runs (`replaces_application` in `scenarios.yaml`); the runner
+plays it only against a simulated co-processor (`--sim`), where the replacement is a state of the simulator, and skips it on
+a board. The checks L2 to L4 rest on it, so a port reports them at the `simulator` level, with that reason (ADR 0012), until
+a run with an image of its own is possible. The scenarios that leave the application valid (`enter_loader_and_leave_it`,
+`a_loader_answers_only_the_update_messages`, `a_wrong_board_is_refused`, `a_bad_header_is_refused`) run on a board.
 
 ### 11.1 Simulator control channel
 
@@ -1379,6 +1596,11 @@ offers both, radio 0 with the first and radio 1 with the second, and skipped on 
 
 **Setup.** The `setup` commands are applied before t = 0 and answered as this page requires. Their
 replies are not part of the scenario.
+
+**Loader scenarios.** A scenario that needs a device capability lists it in `requires_device_caps` and is skipped on a
+co-processor without it. One that has a `fw_begin` accepted says `replaces_application: true` and is played only
+against a simulated co-processor (§11). In the image header of a `fw_begin`, the `board` `{board}` stands for the
+`board` the co-processor's `ready` states; a co-processor whose `ready` states none skips such a scenario.
 
 **Stimuli**, listed in time order:
 

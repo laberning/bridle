@@ -54,6 +54,80 @@ class DecodeRejects(unittest.TestCase):
         self.assertEqual(fields, {})
 
 
+class FirmwareImage(unittest.TestCase):
+    """The image file of SPECIFICATION.md section 3.3: a header a host reads without the co-processor, then the body."""
+    BODY = bytes(range(256)) * 3
+
+    def test_a_built_image_reads_back(self):
+        image = bridle.build_image(self.BODY, "board-a", "1.2.3", (0, 11))
+        header, body = bridle.read_image(image)
+        self.assertEqual(body, self.BODY)
+        self.assertEqual((header["board"], header["fw_version"], header["body_bytes"]), ("board-a", "1.2.3", len(self.BODY)))
+        self.assertEqual(len(image), bridle.IMAGE_HEADER_BYTES + len(self.BODY))
+
+    def test_the_header_is_what_fw_begin_carries(self):
+        header, _ = bridle.read_image(bridle.build_image(self.BODY, "board-a", "1"))
+        self.assertEqual(bridle.decode_body("fw_begin", bridle.encode_body("fw_begin", header)), header)
+
+    def test_names_as_long_as_the_info_tlvs_allow_fit_the_header(self):
+        longest = "b" * bridle.IMAGE_STRING_BYTES  # info `board` and `fw_version` allow 32 bytes (SPECIFICATION.md §4)
+        header, _ = bridle.read_image(bridle.build_image(self.BODY, longest, longest))
+        self.assertEqual((header["board"], header["fw_version"]), (longest, longest))
+        self.assertEqual(bridle.decode_body("fw_begin", bridle.encode_body("fw_begin", header)), header)
+        with self.assertRaises(ValueError):
+            bridle.build_image(self.BODY, longest + "b", "1")
+
+    def test_a_damaged_file_is_refused(self):
+        image = bytearray(bridle.build_image(self.BODY, "board-a", "1"))
+        for what, broken in (("magic", bytes([image[0] ^ 1]) + bytes(image[1:])),
+                             ("hash", bytes(image[:-1]) + bytes([image[-1] ^ 1])),
+                             ("length", bytes(image[:-1]))):
+            with self.subTest(what), self.assertRaises(ValueError):
+                bridle.read_image(broken)
+
+    def test_chunks_cover_the_body_in_order_and_never_exceed_the_bound(self):
+        chunks = bridle.fw_data_chunks(self.BODY)
+        self.assertEqual(b"".join(bytes.fromhex(c["data"]) for c in chunks), self.BODY)
+        self.assertEqual([c["offset"] for c in chunks], list(range(0, len(self.BODY), bridle.FW_DATA_MAX_BYTES)))
+        self.assertTrue(all(len(c["data"]) // 2 <= bridle.FW_DATA_MAX_BYTES for c in chunks))
+        for bad in (0, bridle.FW_DATA_MAX_BYTES + 1):
+            with self.assertRaises(ValueError):
+                bridle.fw_data_chunks(self.BODY, bad)
+
+    def test_the_largest_chunk_fits_one_message(self):
+        data = {"offset": 0, "data": "00" * bridle.FW_DATA_MAX_BYTES}
+        bridle.frame(bridle.MSG_TYPE["fw_data"], 1, bridle.encode_body("fw_data", data))
+
+
+class LoaderCommands(unittest.TestCase):
+    def test_the_loader_answers_only_its_own_block_and_hello(self):
+        for name in ("fw_begin", "fw_data", "fw_end", "loader_exit"):
+            self.assertTrue(bridle.is_loader_command(bridle.MSG_TYPE[name]), name)
+            self.assertFalse(bridle.is_known_command(bridle.MSG_TYPE[name]), name)
+        self.assertTrue(bridle.is_known_command(bridle.MSG_TYPE["enter_loader"]))  # the application's command
+        self.assertFalse(bridle.is_loader_command(bridle.MSG_TYPE["enter_loader"]))
+        self.assertTrue(bridle.is_known_command(bridle.MSG_TYPE["hello"]))
+        self.assertTrue(bridle.is_loader_command(bridle.MSG_TYPE["hello"]))
+
+    def test_a_loaders_ready_has_no_mcu_and_no_caps(self):
+        ready = {"cmd_seq": 0, "proto_major": bridle.LOADER_PROTO_MAJOR, "proto_minor": bridle.LOADER_REVISION,
+                 "info": [{"id": "app_valid", "value": 0}, {"id": "max_reply_ms", "value": 30000}]}
+        body = bridle.encode_body("ready", ready)
+        self.assertEqual(body, bytes([0, 255, 1, 8, 1, 0, 9, 2, 0x30, 0x75]))
+        self.assertEqual(bridle.decode_body("ready", body), ready)
+
+    def test_trailing_bytes_after_a_loader_message_are_malformed(self):
+        header = bridle.image_header_bytes(bridle.EXAMPLE_IMAGE_HEADER)
+        with self.assertRaises(ValueError):
+            bridle.decode_body("fw_begin", header + b"\x00")
+        with self.assertRaises(ValueError):
+            bridle.decode_body("fw_end", b"\x00")
+
+    def test_a_wrong_magic_is_malformed(self):
+        with self.assertRaises(ValueError):
+            bridle.decode_body("enter_loader", b"\x00\x00\x00\x00")
+
+
 class VersionRule(unittest.TestCase):
     """The host's rule of SPECIFICATION.md §10.2, with the versions passed in."""
 

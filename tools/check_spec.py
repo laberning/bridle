@@ -26,6 +26,10 @@ Proves that the three machine-readable parts agree with each other:
    once (the ``.ksy`` meta) and the scenarios agree with it, and the release version of ``pyproject.toml``
    (major.minor.patch) starts with it; a development version
    (0.y) carries no ``-since``/``-deprecated`` markers, and no ``-since`` is newer than the protocol.
+   What a loader serves (§3.3, §10.3) is frozen too: the marker, the block of command types, the five messages,
+   who answers them and ``ack``, the layouts of ``ready`` and ``error``, the error codes, the info ids and their
+   layouts, and the image header; a command in the block is the loader's, and a
+   scenario that sends an image carries the hash of its data.
 8. Recordings across versions (SPECIFICATION.md §10.5, §12.1): the ``.ksy`` meta either names the version a migration
    step comes from (``-migration-from``) and ``python/bridle/migrate.py`` registers exactly that step into the
    current version, or says ``-migration: none`` with a ``-migration-reason`` and no step into it exists; no
@@ -44,6 +48,7 @@ from __future__ import annotations
 import argparse
 import ast
 import enum
+import hashlib
 import importlib.util
 import json
 import re
@@ -197,6 +202,44 @@ FROZEN_LEADING_FIELDS = {
 }
 FROZEN_ERROR_CODES = {"unknown_type": 1}
 
+# What a loader serves never changes either, from the version that defines it (SPECIFICATION.md §3.3, §10.3): the loader
+# marker, the block of command types, the five messages and `ack`, the error codes and the image header.
+FROZEN_LOADER_BLOCK = [0x70, 0x7F]
+FROZEN_LOADER_PROTO_MAJOR = 0xFF
+FROZEN_LOADER_MSG_TYPES = {"enter_loader": 0x70, "fw_begin": 0x71, "fw_data": 0x72, "fw_end": 0x73, "loader_exit": 0x74,
+                           "ack": 0x82}
+FROZEN_LOADER_EMPTY_BODY = ("fw_end", "loader_exit")
+FROZEN_LOADER_BODY_TYPES = {"enter_loader": "enter_loader", "fw_begin": "image_header", "fw_data": "fw_data", "ack": "ack"}
+FROZEN_LOADER_FIELDS = {
+    "enter_loader": [("magic", None)],
+    "fw_data": [("offset", "u4"), ("data", None)],
+    "ack": [("cmd_seq", "u1")],
+    "image_header": [("magic", None), ("header_version", "u1"), ("app_proto_major", "u1"), ("app_proto_minor", "u1"),
+                     ("body_bytes", "u4"), ("sha256", None), ("board", "strz"), ("fw_version", "strz"),
+                     ("signature", None)],
+    # `error` is shared with the application. A loader's `ready` is checked on its own below: after the marker its content is
+    # the loader's, and what an application's `ready` holds after `proto_minor` is not frozen.
+    "error": [("cmd_seq", "u1"), ("code", "u1"), ("detail", "u2"), ("expected_offset", "u4")],
+    "proto_version_value": [("major", "u1"), ("minor", "u1")],
+    "reset_cause_value": [("value", "u1")],
+}
+FROZEN_INFO_TLV_FRAME = [("id", "u1"), ("len", "u1"), ("value", "len")]  # every info TLV of a `ready`: id, len, value
+FROZEN_READY_LOADER_ABSENT_IF = "proto_major != 255"  # `ready.mcu` and `ready.caps` are there for an application only
+FROZEN_LOADER_REPLY_LIMIT_MS = [1, 30000]  # the range a loader's `max_reply_ms` may state
+FROZEN_EXPECTED_OFFSET_IF = "code == error_code::out_of_order"  # `error.expected_offset` comes with `out_of_order` only
+FROZEN_LOADER_MAGIC = [0x4C, 0x44, 0x52, 0x31]  # the body of `enter_loader`
+FROZEN_LOADER_INFO_VALUES = {"fw_version": "ascii_value", "board": "ascii_value", "reset_cause": "reset_cause_value",
+                             "app_fw_version": "ascii_value", "app_proto": "proto_version_value",
+                             "app_valid": "u1_value", "max_reply_ms": "u2_value"}
+FROZEN_ANSWERED_BY = {"hello": "both", "enter_loader": "application", "fw_begin": "loader", "fw_data": "loader",
+                      "fw_end": "loader", "loader_exit": "loader"}
+FROZEN_IMAGE_SIZES = {"magic": 4, "sha256": 32, "board": 32, "fw_version": 32, "signature": 64}
+FROZEN_IMAGE_MAGIC = [0x42, 0x52, 0x49, 0x4D]
+FROZEN_LOADER_ERROR_CODES = {"out_of_range": 3, "wrong_board": 13, "bad_image": 14, "bad_hash": 15, "out_of_order": 16,
+                             "flash_fail": 17, "no_app": 18}
+FROZEN_LOADER_INFO = {"fw_version": 0x01, "board": 0x02, "reset_cause": 0x05, "app_fw_version": 0x06, "app_proto": 0x07,
+                      "app_valid": 0x08, "max_reply_ms": 0x09}
+
 
 def check_versioning(errors: list[str]) -> None:
     """Frozen handshake, one version everywhere, and no release-only markers in a 0.y version."""
@@ -219,6 +262,7 @@ def check_versioning(errors: list[str]) -> None:
     for name, code in FROZEN_ERROR_CODES.items():
         if bridle.ERROR_CODE.get(name) != code:
             errors.append(f"frozen: error code {name} must stay {code}")
+    check_loader(errors)
     check_structure(errors)
 
     version = bridle.PROTO_VERSION
@@ -243,6 +287,88 @@ def check_versioning(errors: list[str]) -> None:
             since = e.get("-since")
             if since is not None and tuple(map(int, str(since).split("."))) > (bridle.PROTO_MAJOR, bridle.PROTO_MINOR):
                 errors.append(f"{where}.{e['id']}: -since {since} is newer than the protocol ({version})")
+
+
+def check_loader(errors: list[str]) -> None:
+    """What a loader serves is unchanged (SPECIFICATION.md §3.3, §10.3), and the commands of its block are the loader's:
+    the marker and block, the messages and their layouts, the error codes, the info ids and the image header; every
+    command in the block names who answers it, and no command outside it is the loader's alone."""
+    ksy = bridle.KSY
+    loader = ksy["meta"].get("-loader", {})
+    if [int(v) for v in loader.get("block", [])] != FROZEN_LOADER_BLOCK:
+        errors.append(f"frozen: the loader's block of command types must stay {FROZEN_LOADER_BLOCK}")
+    if loader.get("proto_major") != FROZEN_LOADER_PROTO_MAJOR:
+        errors.append(f"frozen: the loader's proto_major must stay {FROZEN_LOADER_PROTO_MAJOR}")
+    cases = _body_types()
+    for name, code in FROZEN_LOADER_MSG_TYPES.items():
+        if bridle.MSG_TYPE.get(name) != code:
+            errors.append(f"frozen: msg_type {name} must stay 0x{code:02X}")
+    for name in FROZEN_LOADER_EMPTY_BODY:
+        if name in cases:
+            errors.append(f"frozen: {name} must keep an empty body")
+    for msg, type_name in FROZEN_LOADER_BODY_TYPES.items():
+        if cases.get(msg) != type_name:
+            errors.append(f"frozen: {msg} must keep its body type {type_name}")
+    for type_name, expected in FROZEN_LOADER_FIELDS.items():
+        got = [(f["id"], f.get("type")) for f in ksy["types"].get(type_name, {}).get("seq", [])]
+        if got != expected:
+            errors.append(f"frozen: {type_name} must be {expected}, has {got}")
+    header = {f["id"]: f for f in ksy["types"].get("image_header", {}).get("seq", [])}
+    for field, size in FROZEN_IMAGE_SIZES.items():
+        if field != "magic" and header.get(field, {}).get("size") != size:
+            errors.append(f"frozen: image_header.{field} must stay {size} bytes")
+    if header.get("magic", {}).get("contents") != FROZEN_IMAGE_MAGIC:
+        errors.append(f"frozen: the image header's magic must stay {FROZEN_IMAGE_MAGIC}")
+    if ksy["types"].get("enter_loader", {}).get("seq", [{}])[0].get("contents") != FROZEN_LOADER_MAGIC:
+        errors.append(f"frozen: the magic of enter_loader must stay {FROZEN_LOADER_MAGIC}")
+    expected = next((f for f in ksy["types"].get("error", {}).get("seq", []) if f["id"] == "expected_offset"), {})
+    if expected.get("if") != FROZEN_EXPECTED_OFFSET_IF:
+        errors.append(f"frozen: error.expected_offset must stay present exactly when {FROZEN_EXPECTED_OFFSET_IF}")
+    ready = {f["id"]: f for f in ksy["types"].get("ready", {}).get("seq", [])}
+    for field in ("mcu", "caps"):
+        if ready.get(field, {}).get("if") != FROZEN_READY_LOADER_ABSENT_IF:
+            errors.append(f"frozen: ready.{field} must be there exactly when {FROZEN_READY_LOADER_ABSENT_IF} "
+                          "(a loader sends neither)")
+    if [int(v) for v in loader.get("max_reply_ms", [])] != FROZEN_LOADER_REPLY_LIMIT_MS:
+        errors.append(f"frozen: the loader's max_reply_ms must stay within {FROZEN_LOADER_REPLY_LIMIT_MS}")
+    tlv = ksy["types"].get("info_tlv", {}).get("seq", [])
+    frame = [(f["id"], f.get("type") if f["id"] != "value" else f.get("size")) for f in tlv]
+    if frame != FROZEN_INFO_TLV_FRAME:
+        errors.append(f"frozen: info_tlv must stay {FROZEN_INFO_TLV_FRAME} (id, len, a value of len bytes), has {frame}")
+    if next((f for f in ksy["types"].get("ready", {}).get("seq", []) if f["id"] == "info"), {}).get("repeat") != "eos":
+        errors.append("frozen: ready.info must stay info TLVs to the end of the body (repeat: eos)")
+    info_cases = next((f for f in tlv if f["id"] == "value"), {}).get("type", {}).get("cases", {})
+    for name, type_name in FROZEN_LOADER_INFO_VALUES.items():
+        if info_cases.get(f"info_id::{name}") != type_name:
+            errors.append(f"frozen: info {name} must keep its value layout {type_name}")
+    roles = {entry["id"]: entry.get("-answered-by", "application") for entry in bridle._enum_entries("msg_type").values()}
+    for name, who in FROZEN_ANSWERED_BY.items():
+        if roles.get(name) != who:
+            errors.append(f"frozen: {name} must stay answered by {who}")
+    for name, code in FROZEN_LOADER_ERROR_CODES.items():
+        if bridle.ERROR_CODE.get(name) != code:
+            errors.append(f"frozen: error code {name} must stay {code}")
+    for name, code in FROZEN_LOADER_INFO.items():
+        if bridle.INFO_ID.get(name) != code:
+            errors.append(f"frozen: info id {name} must stay 0x{code:02X}")
+    low, high = bridle.LOADER_BLOCK
+    for code, entry in bridle._enum_entries("msg_type").items():
+        if not bridle.is_command(code):
+            continue
+        key = entry.get("-answered-by")
+        if key not in (None, "application", "loader", "both"):
+            errors.append(f"command {entry['id']}: -answered-by {key!r} is not application, loader or both")
+        in_block = low <= code <= high
+        if key == "loader" and not in_block:
+            errors.append(f"command {entry['id']} is answered by a loader only, so its type 0x{code:02X} must lie in the "
+                          f"loader's block 0x{low:02X}-0x{high:02X}")
+        if in_block and entry["id"] not in FROZEN_LOADER_MSG_TYPES:
+            errors.append(f"command {entry['id']} lies in the loader's block, whose messages are frozen "
+                          "(SPECIFICATION.md §10.3): a new one is a new revision of the loader protocol")
+        if key == "both" and entry["id"] != "hello":
+            errors.append(f"command {entry['id']}: only `hello` is answered by application and loader alike")
+    if ksy["meta"].get("-protocol-version") and bridle.PROTO_MAJOR == bridle.LOADER_PROTO_MAJOR:
+        errors.append("the loader's proto_major 255 is the marker of a loader, not a protocol version")
 
 
 def check_migration(errors: list[str]) -> None:
@@ -527,6 +653,40 @@ def _check_rssi_deadlines(sc: dict, errors: list[str]) -> None:
                           f"({bound} µs)")
 
 
+def _check_loader_scenario(sc: dict, errors: list[str]) -> None:
+    """A scenario with a loader in it states what it needs and sends images that mean what the scenario says: its
+    `requires_device_caps` name device capabilities of the .ksy; it declares `replaces_application` exactly when a
+    `fw_begin` is acked; and the application a scenario sends in `fw_data` chunks has the length and SHA-256 of the
+    header of its `fw_begin` where `fw_end` is acked, and has not where `fw_end` is answered `error(bad_hash)`."""
+    for cap in sc.get("requires_device_caps", []):
+        if cap not in bridle.DEVICE_CAPS_BITS:
+            errors.append(f"{sc['name']}: requires_device_caps names {cap!r}, which is no device capability of the .ksy")
+    replies = {st["expect"]["fields"].get("cmd_seq"): st["expect"] for st in sc["steps"] if "expect" in st
+               and st["expect"]["msg_type"] in ("ack", "error")}
+    hosts = sorted((st for st in sc["steps"] if "host" in st), key=lambda st: st["t_us"])
+    begun, stored, replaced = None, {}, False
+    for st in hosts:
+        msg, seq, fields = st["host"]["msg_type"], st["host"]["seq"], st["host"]["fields"]
+        reply = replies.get(seq, {})
+        accepted = reply.get("msg_type") == "ack"
+        if msg == "fw_begin" and accepted:
+            begun, stored, replaced = fields, {}, True
+        elif msg == "fw_data" and accepted and begun is not None:
+            stored[fields["offset"]] = bytes.fromhex(fields["data"])
+        elif msg == "fw_end" and begun is not None:
+            body = b"".join(stored[at] for at in sorted(stored))
+            matches = len(body) == begun["body_bytes"] and hashlib.sha256(body).hexdigest() == begun["sha256"]
+            code = reply.get("fields", {}).get("code")
+            if accepted and not matches:
+                errors.append(f"{sc['name']}: fw_end seq {seq} is acked, but the data sent is not the application "
+                              "the header of its fw_begin states (length and SHA-256)")
+            if code == "bad_hash" and matches:
+                errors.append(f"{sc['name']}: fw_end seq {seq} is answered bad_hash, but the data sent is the "
+                              "application the header states")
+    if replaced != bool(sc.get("replaces_application")):
+        errors.append(f"{sc['name']}: replaces_application must be true exactly when a fw_begin is acked")
+
+
 def check_scenarios(errors: list[str], data: dict | None = None) -> int:
     """scenarios.yaml (or `data`, a parsed copy a test has mutated): schema, encodable commands, known
     event fields, consistent air timing."""
@@ -556,6 +716,7 @@ def check_scenarios(errors: list[str], data: dict | None = None) -> int:
         _check_out_of_range_details(sc, errors)
         _check_start_bound(sc, errors)
         _check_rssi_deadlines(sc, errors)
+        _check_loader_scenario(sc, errors)
         ids = {st["id"] for st in sc["steps"] if "id" in st}
         commands = list(sc["setup"]) + [st["host"] for st in sc["steps"] if "host" in st]
         for m in commands:

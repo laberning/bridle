@@ -5,12 +5,16 @@ meta:
   endian: le
   bit-endian: le
   ks-version: '0.11'
-  -protocol-version: '0.10'
-  -migration-from: '0.9'
+  -protocol-version: '0.11'
+  -migration-from: '0.10'
   -ranges:
     command: [0x01, 0x7f]
     reply: [0x80, 0xbf]
     event: [0xc0, 0xff]
+  -loader:
+    block: [0x70, 0x7f]
+    proto_major: 0xff
+    max_reply_ms: [1, 30000]
   -retired:
     msg_type: [0x0b]
     param_id: [0x05, 0x06]
@@ -65,6 +69,9 @@ seq:
         'msg_type::get_rssi': radio_only
         'msg_type::get_stats': get_stats
         'msg_type::enter_bootloader': enter_bootloader
+        'msg_type::enter_loader': enter_loader
+        'msg_type::fw_begin': image_header
+        'msg_type::fw_data': fw_data
         'msg_type::rx_scan': rx_scan
         'msg_type::ready': ready
         'msg_type::params_ack': params_ack
@@ -337,31 +344,88 @@ types:
         contents: [0xad, 0x10, 0x07, 0xb0]
         doc: "The fixed bytes AD 10 07 B0."
 
+  enter_loader:
+    doc: Requires device cap loader_entry. The magic guards against accidental reboots.
+    seq:
+      - id: magic
+        contents: [0x4c, 0x44, 0x52, 0x31]
+        doc: "The fixed bytes 4C 44 52 31."
+
+  image_header:
+    doc: |
+      The header of a firmware image file, and the body of `fw_begin` (SPECIFICATION.md §3.3). A file is this header
+      followed by `body_bytes` bytes of application; a host reads the header without the co-processor. It is the same
+      in every protocol version (SPECIFICATION.md §10.3).
+    seq:
+      - id: magic
+        contents: [0x42, 0x52, 0x49, 0x4d]
+        doc: "The fixed bytes 42 52 49 4D (`BRIM`): this is a Bridle firmware image."
+      - id: header_version
+        type: u1
+        doc: "The version of this header layout: 1. A loader refuses another value with `error(bad_image)`."
+      - id: app_proto_major
+        type: u1
+        doc: "The `proto_major` the application in the image reports in its `ready`."
+      - id: app_proto_minor
+        type: u1
+        doc: "The `proto_minor` the application in the image reports in its `ready`."
+      - id: body_bytes
+        type: u4
+        doc: "The length of the application that follows the header, in bytes. 0 is refused with `error(bad_image)`, and so is a length the loader has no room for."
+      - id: sha256
+        size: 32
+        doc: "SHA-256 of the `body_bytes` bytes of the application."
+      - id: board
+        type: strz
+        size: 32
+        encoding: ASCII
+        doc: "The name of the board the image is for, as the board's `ready` states it in info TLV `board`, ASCII, padded with 0 bytes to 32; a name of 32 bytes fills the field and has no ending 0."
+      - id: fw_version
+        type: strz
+        size: 32
+        encoding: ASCII
+        doc: "The firmware version of the image, as the application states it in info TLV `fw_version`, ASCII, padded with 0 bytes to 32; a version of 32 bytes fills the field and has no ending 0."
+      - id: signature
+        size: 64
+        doc: "Reserved for a signature of the image (ADR 0019): sent as 0 and ignored by a loader."
+
+  fw_data:
+    doc: "One chunk of the application. Chunks go in order, one at a time (SPECIFICATION.md §3.3)."
+    seq:
+      - id: offset
+        type: u4
+        doc: "Where the chunk starts in the application, in bytes: 0 for the first chunk."
+      - id: data
+        size-eos: true
+        doc: "1 to 240 bytes of the application."
+
   # === Co-processor -> host ===
 
   ready:
-    doc: "Who the co-processor is and what it can do. Sent unsolicited after every boot, and in reply to `hello`."
+    doc: "Who the co-processor is and what it can do. Sent unsolicited after every boot, and in reply to `hello`. A loader (SPECIFICATION.md §3.3) sends it with `proto_major` 255, which says that `mcu` and `caps` are absent and that the info TLVs are the loader's own: no `radio` and no `event_queue_depth`."
     seq:
       - id: cmd_seq
         type: u1
         doc: "The `seq` of the `hello` this answers; 0 in the unsolicited `ready` after a boot."
       - id: proto_major
         type: u1
-        doc: "Protocol version, major part (SPECIFICATION.md §10)."
+        doc: "Protocol version, major part (SPECIFICATION.md §10). 255 is a loader, not a protocol version (SPECIFICATION.md §3.3)."
       - id: proto_minor
         type: u1
-        doc: "Protocol version, minor part."
+        doc: "Protocol version, minor part. A loader states the revision of the loader protocol, 1."
       - id: mcu
         type: u2
         enum: chip
-        doc: The MCU that runs the firmware. Each radio's chip is in its descriptor.
+        if: proto_major != 255
+        doc: The MCU that runs the firmware. Each radio's chip is in its descriptor. A loader (`proto_major` 255) does not send it.
       - id: caps
         type: device_caps
-        doc: "Device capabilities."
+        if: proto_major != 255
+        doc: "Device capabilities. A loader (`proto_major` 255) does not send them."
       - id: info
         type: info_tlv
         repeat: eos
-        doc: "The info TLVs: the firmware version, one `radio` descriptor per radio, the reset cause, and the optional ones."
+        doc: "The info TLVs: the firmware version, one `radio` descriptor per radio, the reset cause, and the optional ones. A loader sends its own set (SPECIFICATION.md §3.3)."
 
   device_caps:
     doc: "Device capabilities (`ready.caps`), one bit each."
@@ -375,8 +439,11 @@ types:
       - id: usb_cdc
         type: b1
         doc: "The protocol is also answered on a USB CDC-ACM port (§2.1)"
+      - id: loader_entry
+        type: b1
+        doc: "`enter_loader` supported"
       - id: reserved
-        type: b29
+        type: b28
         doc: "Reserved, sent as 0."
 
   radio_caps:
@@ -481,6 +548,10 @@ types:
             'info_id::radio': radio_descriptor
             'info_id::event_queue_depth': u1_value
             'info_id::reset_cause': reset_cause_value
+            'info_id::app_fw_version': ascii_value
+            'info_id::app_proto': proto_version_value
+            'info_id::app_valid': u1_value
+            'info_id::max_reply_ms': u2_value
         doc: "The fact, laid out as its `id` says."
 
   ascii_value:
@@ -490,6 +561,15 @@ types:
         type: str
         size-eos: true
         encoding: ASCII
+  proto_version_value:
+    doc: "The value of info TLV `app_proto`: a protocol version."
+    seq:
+      - id: major
+        type: u1
+        doc: "Protocol version, major part."
+      - id: minor
+        type: u1
+        doc: "Protocol version, minor part."
   reset_cause_value:
     doc: "The value of info TLV `reset_cause`."
     seq:
@@ -498,7 +578,7 @@ types:
         enum: reset_cause
 
   ack:
-    doc: The reply of a command that has nothing to report (rx_on, rx_scan, idle, soft_reset, enter_bootloader).
+    doc: The reply of a command that has nothing to report (rx_on, rx_scan, idle, soft_reset, enter_bootloader, enter_loader, fw_begin, fw_data, fw_end, loader_exit).
     seq:
       - id: cmd_seq
         type: u1
@@ -676,6 +756,10 @@ types:
       - id: detail
         type: u2
         doc: "More about it. What it holds depends on `code`, and for `out_of_range` and `unsupported` on the command (SPECIFICATION.md §2.2, §3.2)."
+      - id: expected_offset
+        type: u4
+        if: code == error_code::out_of_order
+        doc: "Only with `out_of_order`: the offset in the application at which the loader expects the next `fw_data`, 0 when no update is begun (SPECIFICATION.md §3.3)."
 
   log:
     doc: "Debug text. Sent only if enabled in `event_mask`; a host never acts on its content."
@@ -701,7 +785,8 @@ enums:
   msg_type:
     0x01:
       id: hello
-      doc: "Ask for `ready`"
+      doc: "Ask for `ready`. Application and loader answer it alike (§3.3)"
+      -answered-by: both
       -replies: [ready]
     0x02:
       id: set_params
@@ -739,6 +824,30 @@ enums:
       id: enter_bootloader
       doc: "Reboot into the bootloader (device cap `bootloader`); it answers `ack` first. The body is a fixed 4-byte magic, so a corrupted command can't trigger it."
       -replies: [ack]
+    0x70:
+      id: enter_loader
+      -replies: [ack]
+      doc: "Reboot into the loader (device cap `loader_entry`); it answers `ack` first. The body is a fixed 4-byte magic, so a corrupted command can't trigger it. Only an application answers it (§3.3)."
+    0x71:
+      id: fw_begin
+      -replies: [ack]
+      -answered-by: loader
+      doc: "Loader only: start a firmware update with the image header (§3.3). It makes the stored application invalid before anything is erased."
+    0x72:
+      id: fw_data
+      -replies: [ack]
+      -answered-by: loader
+      doc: "Loader only: one chunk of the application, at an offset, in order (§3.3)"
+    0x73:
+      id: fw_end
+      -replies: [ack]
+      -answered-by: loader
+      doc: "Loader only: the last chunk has been sent. The loader checks the SHA-256 of what it stored, marks the application valid, answers `ack` and starts it (§3.3)"
+    0x74:
+      id: loader_exit
+      -replies: [ack]
+      -answered-by: loader
+      doc: "Loader only: start the stored application, if it is valid; it answers `ack` first (§3.3)"
     0x80:
       id: ready
       doc: "Identity (`mcu`), protocol version, device capabilities, info TLVs including one `radio` descriptor per radio. Sent unsolicited after every boot (`cmd_seq` 0), and in reply to `hello`. `chip` values are registered in the `.ksy` enum, append-only; a new port requests one through a pull request to this package."
@@ -851,6 +960,23 @@ enums:
       id: reset_cause
       -required: "always"
       doc: "u8, why the co-processor last started or was taken over (reset causes, table below)"
+    0x06:
+      id: app_fw_version
+      -required: "loader, when it holds a valid application"
+      -max-bytes: 32
+      doc: "ASCII: the firmware version of the application a loader holds. A loader sends it only when the application is valid (§3.3); an application never does"
+    0x07:
+      id: app_proto
+      -required: "loader, when it holds a valid application"
+      doc: "u8 `proto_major`, u8 `proto_minor`: the protocol version the application a loader holds reports in its `ready`. Sent with `app_fw_version`"
+    0x08:
+      id: app_valid
+      -required: "loader"
+      doc: "u8, loader only: 1 when the loader holds a valid application, else 0. `app_fw_version` and `app_proto` follow exactly when it is 1 (§3.3)"
+    0x09:
+      id: max_reply_ms
+      -required: "loader"
+      doc: "u16 LE, loader only: the longest the loader takes to answer any command, in milliseconds, from the last byte of the command, 1 to 30000 (§3.3). A host waits that long for every reply of the loader"
   phy_profile:
     0:
       id: ieee802154_oqpsk_250k
@@ -982,6 +1108,24 @@ enums:
     12:
       id: not_receiving
       doc: "`get_rssi` on a configured radio that is neither receiving nor transmitting. `detail`: 0"
+    13:
+      id: wrong_board
+      doc: "`fw_begin` with an image for another board than the loader's (§3.3). `detail`: 0"
+    14:
+      id: bad_image
+      doc: "`fw_begin` with a header the loader cannot accept: a header version other than 1, or a length of 0 or one that does not fit (§3.3); a wrong magic is `malformed`. `detail`: 0"
+    15:
+      id: bad_hash
+      doc: "`fw_end` when the SHA-256 of the stored application is not the header's (§3.3); the stored application stays invalid. `detail`: 0"
+    16:
+      id: out_of_order
+      doc: "`fw_data` at an offset other than the next one, or `fw_data` or `fw_end` with no update begun or before the whole application was sent (§3.3). `detail`: 0; the offset the loader expects follows in `expected_offset`"
+    17:
+      id: flash_fail
+      doc: "The loader could not erase or write its flash (§3.3). The stored application stays invalid. `detail`: a chip-specific code"
+    18:
+      id: no_app
+      doc: "`loader_exit` when the loader holds no valid application (§3.3). `detail`: 0"
   reset_cause:
     0:
       id: power_on
