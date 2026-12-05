@@ -552,6 +552,7 @@ types:
             'info_id::app_proto': proto_version_value
             'info_id::app_valid': u1_value
             'info_id::max_reply_ms': u2_value
+            'info_id::loader_link': u1_value
         doc: "The fact, laid out as its `id` says."
 
   ascii_value:
@@ -827,7 +828,7 @@ enums:
     0x70:
       id: enter_loader
       -replies: [ack]
-      doc: "Reboot into the loader (device cap `loader_entry`); it answers `ack` first. The body is a fixed 4-byte magic, so a corrupted command can't trigger it. Only an application answers it (§3.3)."
+      doc: "Reboot into the loader (device cap `loader_entry`); it answers `ack` first. The body is a fixed 4-byte magic, so a corrupted command can't trigger it. Only an application answers it, and it refuses it with `unsupported` on a link its loader does not serve (`loader_link`, §3.3)."
     0x71:
       id: fw_begin
       -replies: [ack]
@@ -977,6 +978,10 @@ enums:
       id: max_reply_ms
       -required: "loader"
       doc: "u16 LE, loader only: the longest the loader takes to answer any command, in milliseconds, from the last byte of the command, 1 to 30000 (§3.3). A host waits that long for every reply of the loader"
+    0x0A:
+      id: loader_link
+      -required: "application with device cap `loader_entry`"
+      doc: "u8, application only: 1 when the loader serves the link this `ready` goes out on, else 0. An application sends it exactly when it sets device cap `loader_entry`; a loader never does. Each `ready` describes its own link (§3.3)"
   phy_profile:
     0:
       id: ieee802154_oqpsk_250k

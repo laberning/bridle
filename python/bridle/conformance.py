@@ -1318,15 +1318,19 @@ class PumpedLink(Link):
 
 
 def missing_info(ready_fields: dict) -> list[str]:
-    """The info TLVs a `ready` must carry and does not: the .ksy's `-required` column, "always", or
-    "when a radio has cap `x`" when one of its radios does."""
+    """The info TLVs a `ready` must carry and does not: the .ksy's `-required` column, "always", "when a radio has cap
+    `x`" when one of its radios does, or "with device cap `x`" when the `ready` sets that device cap."""
     present = {item["id"] for item in ready_fields["info"]}
     radios = [item["value"] for item in ready_fields["info"] if item["id"] == "radio"]
     missing = []
     for entry in bridle._enum_entries("info_id").values():
         rule = entry.get("-required", "no")
+        device_cap = re.search(r"device cap `([a-z_]+)`", rule)
         cap = re.search(r"cap `([a-z_]+)`", rule)
-        needed = rule.startswith("always") or (cap is not None and any(r["caps"].get(cap.group(1)) for r in radios))
+        if device_cap is not None:
+            needed = bool(ready_fields.get("caps", {}).get(device_cap.group(1)))
+        else:
+            needed = rule.startswith("always") or (cap is not None and any(r["caps"].get(cap.group(1)) for r in radios))
         if needed and entry["id"] not in present:
             missing.append(entry["id"])
     return missing
@@ -1344,6 +1348,10 @@ def _ready_ok(ready: Message | None, what: str) -> list[dict]:
     _require(bool(radios), "ready lists no radio")
     _require(sorted(r["radio"] for r in radios) == list(range(len(radios))),
              "radio indexes are not 0..n-1, one TLV each")
+    loader_link = next((item["value"] for item in f["info"] if item["id"] == "loader_link"), None)
+    _require(loader_link in (None, 0, 1), f"ready {what}: loader_link is {loader_link}, not 0 or 1")
+    _require(loader_link is None or f["caps"].get("loader_entry"),
+             f"ready {what}: loader_link is sent without device cap loader_entry")
     for item in f["info"]:
         if item["id"] in ("fw_version", "board"):
             limit = next(e for e in bridle._enum_entries("info_id").values() if e["id"] == item["id"])["-max-bytes"]
@@ -1658,22 +1666,31 @@ def _info(ready: Message) -> dict:
 def check_c11(peer: Peer) -> str:
     """Loader entry, from the application's side (§3.3): the update messages are the loader's, so an application answers
     each with `unknown_type`. An `enter_loader` with a wrong magic is `malformed` and reboots nothing (the layout is
-    checked first, §2.2); a correct one is `unsupported` naming the bit of `loader_entry` on an application without the cap."""
+    checked first, §2.2); a correct one is `unsupported` naming the bit of `loader_entry` on an application without the cap
+    and on a link its loader does not serve (`loader_link` 0), where it reboots nothing either."""
     peer.drain()
     for msg, fields in _loader_commands_example().items():
         _only_error(peer, lambda seq, m=msg, f=fields: peer.send(m, f, seq), "unknown_type", f"{msg} to an application")
     wrong_magic = bytes(b ^ 0xFF for b in bridle.encode_body("enter_loader", {}))
     _only_error(peer, lambda seq: peer.send_raw(bridle.frame(bridle.MSG_TYPE["enter_loader"], seq, wrong_magic)[1]),
                 "malformed", "an enter_loader with a wrong magic")
-    caps = _offer(peer).caps
+    offer = _offer(peer)
     reply, _ = peer.request("hello", {}, "ready", BOOT_TIMEOUT_S)
     _require(reply is not None and reply.fields["proto_major"] == bridle.PROTO_MAJOR,
              "after the enter_loader with a wrong magic the co-processor does not answer `hello` as an application: it rebooted")
-    if caps.get("loader_entry"):
+    if offer.loader_served:
         return "the update messages are unknown_type, a wrong magic is malformed and reboots nothing"
-    _only_error(peer, lambda seq: peer.send("enter_loader", {}, seq), "unsupported", "enter_loader without the cap",
+    # A `ready` with the cap and no `loader_link` counts as not served, but such a device may not refuse either: a
+    # correct `enter_loader` could strand it in a loader the link cannot reach, so none is sent.
+    _require(not offer.caps.get("loader_entry") or offer.loader_link is not None,
+             "the ready has device cap loader_entry and no loader_link: no correct enter_loader is sent")
+    why = "without the cap" if not offer.caps.get("loader_entry") else "on a link the loader does not serve"
+    _only_error(peer, lambda seq: peer.send("enter_loader", {}, seq), "unsupported", f"enter_loader {why}",
                 bridle.DEVICE_CAPS_BITS.index("loader_entry"))
-    return "the update messages are unknown_type, a wrong magic is malformed, enter_loader is unsupported without cap loader_entry"
+    reply, _ = peer.request("hello", {}, "ready", BOOT_TIMEOUT_S)
+    _require(reply is not None and reply.fields["proto_major"] == bridle.PROTO_MAJOR,
+             f"after the enter_loader {why} the co-processor does not answer `hello` as an application: it rebooted")
+    return f"the update messages are unknown_type, a wrong magic is malformed, enter_loader is unsupported {why}"
 
 
 def _loader_ready_ok(ready: Message | None, what: str, application: Message) -> float:
@@ -1694,8 +1711,8 @@ def _loader_ready_ok(ready: Message | None, what: str, application: Message) -> 
     _require(info["app_valid"] in (0, 1), f"ready {what}: app_valid is {info['app_valid']}, not 0 or 1")
     _require(("app_fw_version" in info) == (info["app_valid"] == 1),
              f"ready {what}: app_fw_version is there exactly when app_valid is 1")
-    _require("radio" not in info and "event_queue_depth" not in info,
-             f"ready {what}: a loader has no radio and no event queue (info radio or event_queue_depth)")
+    _require("radio" not in info and "event_queue_depth" not in info and "loader_link" not in info,
+             f"ready {what}: a loader has no radio, no event queue and no loader_link (info radio, event_queue_depth or loader_link)")
     for name in ("fw_version", "board", "app_fw_version"):
         if name in info:
             limit = next(e for e in bridle._enum_entries("info_id").values() if e["id"] == name)["-max-bytes"]
@@ -1719,6 +1736,8 @@ def check_l1(peer: Peer) -> str:
     _ready_ok(before, "before enter_loader")
     if not before.fields["caps"].get("loader_entry"):
         raise Skip("the device lacks cap loader_entry")
+    if _info(before).get("loader_link") != 1:
+        raise Skip(LOADER_NOT_SERVED)
     seq = peer.send("enter_loader", {})
     got = peer.wait_for(BOOT_TIMEOUT_S, lambda m: m.fields.get("cmd_seq") == seq
                         or (m.name == "ready" and m.fields.get("cmd_seq") == 0))
@@ -1743,6 +1762,7 @@ def check_l1(peer: Peer) -> str:
     return f"enter_loader acked, loader ready within {BOOT_TIMEOUT_S:g} s, hello answered, loader_exit starts the application"
 
 
+LOADER_NOT_SERVED = "the loader does not serve this link; run it over a link the loader serves"
 LOADER_LINK_CHECKS = ("C11", "L1")  # link checks that can leave the co-processor in its loader when they fail
 RECOVERY_APP = b"bridle conformance runner: recovery image"  # what a simulated loader is given when it holds no application
 
@@ -3461,6 +3481,13 @@ class Offer:
     caps: dict = field(default_factory=dict)
     loader: bool = False  # the `ready` is a loader's (SPECIFICATION.md §3.3)
     board: str | None = None  # the `board` its `ready` states: what a scenario's `{board}` stands for
+    loader_link: int | None = None  # the `loader_link` its `ready` states: 1 when its loader serves this link
+
+    @property
+    def loader_served(self) -> bool:
+        """The application has a loader and it serves this link. A `ready` with cap `loader_entry` and no `loader_link`
+        counts as not served, so that nothing is sent that could strand the board."""
+        return bool(self.caps.get("loader_entry")) and self.loader_link == 1
 
     @property
     def profiles(self) -> set[str]:
@@ -3473,7 +3500,8 @@ def _offer(peer: Peer) -> Offer:
         return Offer()
     return Offer({item["value"]["radio"]: set(item["value"]["profiles"])
                   for item in hello.fields["info"] if item["id"] == "radio"}, hello.fields.get("caps", {}),
-                 hello.fields["proto_major"] == bridle.LOADER_PROTO_MAJOR, _info(hello).get("board"))
+                 hello.fields["proto_major"] == bridle.LOADER_PROTO_MAJOR, _info(hello).get("board"),
+                 _info(hello).get("loader_link"))
 
 
 def _requirement_skip(scenario: dict, offer: Offer) -> str | None:
@@ -3483,6 +3511,8 @@ def _requirement_skip(scenario: dict, offer: Offer) -> str | None:
     for cap in scenario.get("requires_device_caps", []):
         if not offer.caps.get(cap):
             return f"the device lacks cap {cap}"
+    if _leaves_the_loader(scenario) and not offer.loader_served:
+        return LOADER_NOT_SERVED
     if offer.board is None and BOARD_PLACEHOLDER in json.dumps(scenario.get("steps", [])):
         return "the co-processor's `ready` names no board, which the scenario's image has to name"
     if scenario["profile"] not in offer.profiles | {"any"}:

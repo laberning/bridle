@@ -116,6 +116,15 @@ class LoaderCommands(unittest.TestCase):
         self.assertEqual(body, bytes([0, 255, 1, 8, 1, 0, 9, 2, 0x30, 0x75]))
         self.assertEqual(bridle.decode_body("ready", body), ready)
 
+    def test_an_applications_ready_states_loader_link_per_link(self):
+        for value in (0, 1):
+            fields = {**next(v for v in bridle.POSITIVE if v[0] == "ready_application_with_loader_entry")[4]}
+            fields["info"] = [{"id": "loader_link", "value": value} if i["id"] == "loader_link" else i
+                              for i in fields["info"]]
+            body = bridle.encode_body("ready", fields)
+            self.assertTrue(body.endswith(bytes([0x0A, 1, value])))
+            self.assertEqual(bridle.decode_body("ready", body), fields)
+
     def test_trailing_bytes_after_a_loader_message_are_malformed(self):
         header = bridle.image_header_bytes(bridle.EXAMPLE_IMAGE_HEADER)
         with self.assertRaises(ValueError):

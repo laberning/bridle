@@ -1,6 +1,6 @@
 # ADR 0018: The loader is part of what never changes
 
-**Status:** Accepted
+**Status:** Accepted, amended by [ADR 0020](0020-an-application-refuses-to-enter-a-loader-that-does-not-serve-its-link.md) (an application refuses `enter_loader` on a link its loader does not serve)
 
 ## Context
 

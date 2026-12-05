@@ -38,10 +38,12 @@ def _run(*bug: str, checks=None) -> dict[str, conformance.Result]:
     return {r.name: r for r in results}
 
 
-def _sim(*bug: str, checks=None, scenarios=None, attempts: int = 1) -> dict[str, conformance.Result]:
+def _sim(*bug: str, checks=None, scenarios=None, attempts: int = 1,
+         loader_links: str | None = None) -> dict[str, conformance.Result]:
     """A run against the stub as a lockstep simulator: every air-side check and scenario. `attempts` is the number of
-    tries a carrier check gets (the simulated carrier has no gaps, so 1; a reference radio's strobe has some, so 3)."""
-    session = air.SimSession(STUB + (["--bug", *bug] if bug else []))
+    tries a carrier check gets (the simulated carrier has no gaps, so 1; a reference radio's strobe has some, so 3).
+    `loader_links` is the stub's `--loader-links`; the runner is on link 0, the UART-like one."""
+    session = air.SimSession(STUB + (["--bug", *bug] if bug else []) + (["--loader-links", loader_links] if loader_links else []))
     try:
         driver = air.SimAirDriver(session)
         driver.carrier_attempts = attempts
@@ -1154,6 +1156,88 @@ class GfskScenarioPlayer(unittest.TestCase):
         step["air"]["end_us"] = 3800
         with self.assertRaisesRegex(conformance.CheckFailed, "not as gfsk_raw"):
             conformance._put_on_air(driver, scenario, step, 0)
+
+
+LOADER_SCENARIOS = ["enter_loader_and_leave_it", "a_loader_answers_only_the_update_messages", "a_wrong_board_is_refused",
+                    "an_update_replaces_the_application"]
+
+
+class LoaderNotServed(unittest.TestCase):
+    """A link the application's loader does not serve (`loader_link` 0): nothing that enters the loader is sent."""
+
+    def test_the_loader_checks_and_scenarios_are_skipped_with_the_reason_and_the_rest_runs(self):
+        for links in ("usb", "none"):  # the runner is on link 0, the UART-like one
+            with self.subTest(links):
+                results = _sim(checks=["C1", "C9", "C11", "L1", "L2", "L3", "L4"], scenarios=LOADER_SCENARIOS,
+                               loader_links=links)
+                for name in ("L1", *[f"scenario {s}" for s in LOADER_SCENARIOS]):
+                    self.assertEqual(results[name].status, "SKIP", str(results[name]))
+                    self.assertIn("the loader does not serve this link", results[name].detail)
+                for name in ("L2", "L3", "L4"):  # their scenarios were skipped
+                    self.assertEqual(results[name].status, "SKIP", str(results[name]))
+                for name in ("C1", "C9", "C11"):
+                    self.assertEqual(results[name].status, "PASS", str(results[name]))
+                self.assertIn("on a link the loader does not serve", results["C11"].detail)
+
+    def test_over_a_link_the_loader_serves_everything_runs(self):
+        results = _sim(checks=["C11", "L1", "L2", "L3"], scenarios=LOADER_SCENARIOS, loader_links="uart")
+        self.assertEqual({n for n, r in results.items() if r.status != "PASS"}, set(), str(results))
+        self.assertNotIn("on a link the loader does not serve", results["C11"].detail)
+
+    def test_an_application_that_enters_a_loader_that_does_not_serve_its_link_fails_c11(self):
+        results = _sim("enter-loader-unserved-link", checks=["C11"], loader_links="usb")
+        self.assertEqual(results["C11"].status, "FAIL", str(results["C11"]))
+        self.assertIn("enter_loader on a link the loader does not serve", results["C11"].detail)
+
+    def test_a_ready_with_the_cap_and_no_loader_link_counts_as_not_served(self):
+        caps = {"loader_entry": True}
+        self.assertFalse(conformance.Offer(caps=caps).loader_served)
+        self.assertFalse(conformance.Offer(caps=caps, loader_link=0).loader_served)
+        self.assertTrue(conformance.Offer(caps=caps, loader_link=1).loader_served)
+        self.assertFalse(conformance.Offer(caps={}, loader_link=1).loader_served)
+
+    def test_c11_sends_no_correct_enter_loader_when_the_ready_does_not_state_loader_link(self):
+        sent = []
+        application = conformance.Message("ready", 0, {"proto_major": bridle.PROTO_MAJOR}, 0.0)
+        peer = unittest.mock.Mock()
+        peer.send.side_effect = lambda msg, fields, seq=None: sent.append(msg)
+        peer.request.return_value = (application, 0.0)
+        with unittest.mock.patch.object(conformance, "_only_error", lambda _peer, send, *_args: send(1)), \
+                unittest.mock.patch.object(conformance, "_offer",
+                                           return_value=conformance.Offer(caps={"loader_entry": True})):
+            with self.assertRaisesRegex(conformance.CheckFailed, "no loader_link"):
+                conformance.check_c11(peer)
+        self.assertNotIn("enter_loader", sent)
+        self.assertIn("fw_begin", sent)  # the check ran up to the correct enter_loader
+
+    def test_a_scenario_that_needs_the_loader_is_skipped_on_such_a_link_whatever_else_it_needs(self):
+        scenario = {"profile": "any", "requires_device_caps": ["loader_entry"]}
+        offer = conformance.Offer({0: {"gfsk_raw"}}, {"loader_entry": True}, loader_link=0)
+        self.assertEqual(conformance._requirement_skip(scenario, offer), conformance.LOADER_NOT_SERVED)
+        self.assertIsNone(conformance._requirement_skip(scenario, conformance.Offer(
+            {0: {"gfsk_raw"}}, {"loader_entry": True}, loader_link=1)))
+
+    def test_the_ready_check_wants_loader_link_exactly_with_the_cap(self):
+        ready = next(v for v in conformance._vectors() if v["name"] == "ready_application_with_loader_entry")["fields"]
+        self.assertEqual(conformance.missing_info(ready), [])
+        stripped = {**ready, "info": [i for i in ready["info"] if i["id"] != "loader_link"]}
+        self.assertEqual(conformance.missing_info(stripped), ["loader_link"])
+        self.assertEqual(conformance.missing_info({**stripped, "caps": {"bootloader": True}}), [])
+        with self.assertRaisesRegex(conformance.CheckFailed, "lacks required info"):
+            conformance._ready_ok(conformance.Message("ready", 0, stripped, 0.0), "test")
+        with self.assertRaisesRegex(conformance.CheckFailed, "without device cap loader_entry"):
+            conformance._ready_ok(conformance.Message("ready", 0, {**ready, "caps": {"bootloader": True}}, 0.0), "test")
+        bad = {**ready, "info": [{"id": "loader_link", "value": 2} if i["id"] == "loader_link" else i for i in ready["info"]]}
+        with self.assertRaisesRegex(conformance.CheckFailed, "not 0 or 1"):
+            conformance._ready_ok(conformance.Message("ready", 0, bad, 0.0), "test")
+
+    def test_a_loader_does_not_send_loader_link(self):
+        application = conformance.Message("ready", 0, next(
+            v for v in conformance._vectors() if v["name"] == "ready_application_with_loader_entry")["fields"], 0.0)
+        loader = next(v for v in conformance._vectors() if v["name"] == "ready_loader_with_app")["fields"]
+        with_link = {**loader, "info": [*loader["info"], {"id": "loader_link", "value": 1}]}
+        with self.assertRaisesRegex(conformance.CheckFailed, "no loader_link"):
+            conformance._loader_ready_ok(conformance.Message("ready", 0, with_link, 0.0), "test", application)
 
 
 class RequirementSkips(unittest.TestCase):

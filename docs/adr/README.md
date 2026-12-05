@@ -23,3 +23,4 @@ latest release.
 - [0017: A check's repeated series may be carried to the next release](0017-a-checks-repeated-series-may-be-carried-to-the-next-release.md)
 - [0018: The loader is part of what never changes](0018-the-loader-is-part-of-what-never-changes.md)
 - [0019: A firmware image carries no signature](0019-a-firmware-image-carries-no-signature.md)
+- [0020: An application refuses to enter a loader that does not serve its link](0020-an-application-refuses-to-enter-a-loader-that-does-not-serve-its-link.md)

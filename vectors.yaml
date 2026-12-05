@@ -560,8 +560,55 @@ vectors:
           value: 16
         - id: reset_cause
           value: soft
-    decoded_hex: "800000000b0100090000000105302e322e3002126974737962697473792d6e72663532383430031a000100010000180d8fe0330794d8087d000002000f0000004700040110050103d48a"
-    wire_hex: "02800101030b01020901011e0105302e322e3002126974737962697473792d6e72663532383430031a02010201010b180d8fe0330794d8087d010202020f0101024709040110050103d48a00"
+        - id: loader_link
+          value: 1
+    decoded_hex: "800000000b0100090000000105302e322e3002126974737962697473792d6e72663532383430031a000100010000180d8fe0330794d8087d000002000f00000047000401100501030a0101f9e6"
+    wire_hex: "02800101030b01020901011e0105302e322e3002126974737962697473792d6e72663532383430031a02010201010b180d8fe0330794d8087d010202020f010102470c0401100501030a0101f9e600"
+  - name: ready_application_loader_not_served
+    direction: coproc_to_host
+    valid: true
+    msg_type: ready
+    seq: 0
+    fields:
+      cmd_seq: 0
+      proto_major: 0
+      proto_minor: 11
+      mcu: nrf52840
+      caps:
+        bootloader: true
+        loader_entry: true
+      info:
+        - id: fw_version
+          value: 0.2.0
+        - id: board
+          value: itsybitsy-nrf52840
+        - id: radio
+          value:
+            radio: 0
+            chip: nrf52840
+            profiles:
+              ieee802154_oqpsk_250k: true
+            band_min_hz: 2400000000
+            band_max_hz: 2483500000
+            tx_power_min_dbm: -40
+            tx_power_max_dbm: 8
+            max_payload_bytes: 125
+            max_preamble_bytes: 0
+            strobe_jitter_us: 2
+            strobe_min_gap_us: 71
+            caps:
+              strobe: true
+              at_time: true
+              rx_scan: true
+              cca: true
+        - id: event_queue_depth
+          value: 16
+        - id: reset_cause
+          value: soft
+        - id: loader_link
+          value: 0
+    decoded_hex: "800000000b0100090000000105302e322e3002126974737962697473792d6e72663532383430031a000100010000180d8fe0330794d8087d000002000f00000047000401100501030a010070f7"
+    wire_hex: "02800101030b01020901011e0105302e322e3002126974737962697473792d6e72663532383430031a02010201010b180d8fe0330794d8087d010202020f01010247090401100501030a010370f700"
   - name: params_ack_clamped
     direction: coproc_to_host
     valid: true

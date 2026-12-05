@@ -1,7 +1,7 @@
 # Bridle 0.11.0
 
 Protocol 0.11. A host and a co-processor that speak 0.10 do not work with one that speaks 0.11: `ready` has a new
-device cap and four new info ids, and the version has to match exactly (section 10.1 of the specification). Flash the
+device cap and five new info ids, and the version has to match exactly (section 10.1 of the specification). Flash the
 co-processor and update the host together. A loader (below) is the one exception: a host accepts it whatever its
 minor.
 
@@ -22,7 +22,11 @@ What changed against 0.10.0:
   for every reply. A loader refuses trailing bytes in any message with `malformed`. The application's `ready` is not
   frozen beyond its start.
 - **Device cap `loader_entry`** (bit 3) says that the application takes `enter_loader`; info ids `app_valid`,
-  `app_fw_version`, `app_proto` and `max_reply_ms` belong to a loader's `ready` and name the application it holds. Error codes 13 to 18 are new: `wrong_board`,
+  `app_fw_version`, `app_proto` and `max_reply_ms` belong to a loader's `ready` and name the application it holds.
+  Info `loader_link` (`0x0A`) belongs to an application with the cap: 1 when its loader serves the link that `ready`
+  goes out on, 0 when it does not. On a link its loader does not serve, the application answers `enter_loader` with
+  `error(unsupported)` naming the bit of `loader_entry` and reboots nothing, and the runner skips L1 to L4 and the
+  loader scenarios there. ADR 0020. Error codes 13 to 18 are new: `wrong_board`,
   `bad_image`, `bad_hash`, `out_of_order`, `flash_fail`, `no_app`. An `error(out_of_order)` is four bytes longer than
   any other `error`: after `detail` it carries `expected_offset` (u32), the offset the loader expects next.
 - **Section 10.3 lists the loader's part as never changing**, and `tools/check_spec.py` holds it.
@@ -43,8 +47,9 @@ and are carried over.
 
 ## What a port does
 
-- A co-processor with a loader sets cap `loader_entry`, answers `enter_loader` (with a correct magic) with `ack` and
-  reboots into the loader. Without the cap it answers `error(unsupported)` naming the bit.
+- A co-processor with a loader sets cap `loader_entry`, states `loader_link` in every `ready` for the link it goes
+  out on, answers `enter_loader` (with a correct magic) with `ack` and reboots into the loader on a link its loader
+  serves, and with `error(unsupported)` on one it does not. Without the cap it answers `error(unsupported)` naming the bit.
 - A loader follows section 3.3: its own `ready` (no `mcu`, no `caps`, a `max_reply_ms` it keeps), strict in-order data, a repeated chunk acked again, a new
   `fw_begin` starting over, the application invalid from `fw_begin` until the hash matched.
 - An application answers the four update messages with `error(unknown_type)`.

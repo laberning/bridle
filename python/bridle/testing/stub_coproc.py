@@ -15,6 +15,10 @@ air-side checks and its `--sim` mode: an 802.15.4 radio 0 and a `gfsk_raw` radio
 the control channel of the specification, two links with host-link selection, and an event queue that fills
 while the host does not read. It models only what the checks look at, and is not a simulator of a real chip.
 
+`--loader-links {both,uart,usb,none}` (lockstep form) says over which links its loader is served, link 0 being UART-like and
+link 1 USB-like: each `ready` states `loader_link` for its own link, and `enter_loader` on another link is refused
+`unsupported`. The runner of `--sim` is on link 0.
+
 A `--bug` breaks one rule, so the tests can show the runner reports it:
 
 - `no-link-err`: invalid frames are not counted in `stats.link_err` (check C3)
@@ -30,6 +34,8 @@ A `--bug` breaks one rule, so the tests can show the runner reports it:
 The lockstep form has one bug per air-side check, and one per rule of the loader it holds (SPECIFICATION.md §3.3):
 
 - `enter-loader-ignores-magic` (C11): `enter_loader` reboots into the loader whatever its magic
+- `enter-loader-unserved-link` (C11, with `--loader-links` that leave out the host's link): `enter_loader` is acked and reboots
+  into the loader although the loader does not serve the link
 - `loader-keeps-app-valid` (scenarios `a_bad_hash_leaves_no_application`, `an_interrupted_update_is_started_again`): `fw_begin`
   does not make the stored application invalid
 - `loader-hash-unchecked` (scenario `a_bad_hash_leaves_no_application`): `fw_end` acks data whose SHA-256 is not the header's
@@ -301,13 +307,16 @@ SIM_READY = {**next(v for v in bridle.POSITIVE if v[0] == "ready_nrf52840_boot")
                       {"id": "radio", "value": RADIO_154},
                       {"id": "radio", "value": RADIO_GFSK},
                       {"id": "event_queue_depth", "value": QUEUE_DEPTH},
-                      {"id": "reset_cause", "value": "pin"}]}
+                      {"id": "reset_cause", "value": "pin"}, {"id": "loader_link", "value": 1}]}
+LOADER_LINKS = {"both": (0, 1), "uart": (0,), "usb": (1,), "none": ()}  # `--loader-links`: the links its loader serves
 
 
-def sim_ready(cause: str, cmd_seq: int = 0) -> dict:
-    """The lockstep stub's `ready` after a boot with this `reset_cause`."""
-    info = [item for item in SIM_READY["info"] if item["id"] != "reset_cause"]
-    return {**SIM_READY, "info": [*info, {"id": "reset_cause", "value": cause}], "cmd_seq": cmd_seq}
+def sim_ready(cause: str, cmd_seq: int = 0, loader_link: bool = True) -> dict:
+    """The lockstep stub's `ready` after a boot with this `reset_cause`, for a link its loader serves or not
+    (`loader_link`, SPECIFICATION.md §4)."""
+    info = [item for item in SIM_READY["info"] if item["id"] not in ("reset_cause", "loader_link")]
+    return {**SIM_READY, "cmd_seq": cmd_seq,
+            "info": [*info, {"id": "reset_cause", "value": cause}, {"id": "loader_link", "value": int(loader_link)}]}
 
 
 SIM_LOADER_VERSION = "stub-loader"
@@ -769,8 +778,10 @@ class SimStub:
     """A lockstep co-processor with an 802.15.4 radio 0 and a `gfsk_raw` radio 1 (GfskUnit), driven over the
     control channel."""
 
-    def __init__(self, bug: str | None, control_in: int, control_out: int, link2_in: int | None):
+    def __init__(self, bug: str | None, control_in: int, control_out: int, link2_in: int | None,
+                 loader_links: tuple[int, ...] = LOADER_LINKS["both"]):
         self.bug = bug
+        self.loader_links = loader_links  # the links its loader serves: link 0 is UART-like, link 1 USB-like
         self.control_in = os.fdopen(control_in, "r", encoding="ascii", newline="\n")
         self.control_out = control_out
         self.link_fds = [0, link2_in]
@@ -818,15 +829,15 @@ class SimStub:
         self.update: dict | None = None  # the update begun: {"header", "body", "last"}
         self.reset_protocol_state()
         for link in (0, 1):
-            self.write(link, "ready", self.ready_fields(cause))
+            self.write(link, "ready", self.ready_fields(cause, link=link))
 
-    def ready_fields(self, cause: str, cmd_seq: int = 0) -> dict:
-        """The `ready` of what runs now: the application, or the loader."""
+    def ready_fields(self, cause: str, cmd_seq: int = 0, link: int = 0) -> dict:
+        """The `ready` of what runs now, as sent on `link`: the application, or the loader."""
         if self.loader:
             limit = {"loader-reply-limit-unstated": None,
                      "loader-reply-limit-over-cap": bridle.LOADER_MAX_REPLY_MS[1] + 1}.get(self.bug, SIM_REPLY_LIMIT_MS)
             return sim_loader_ready(cause, cmd_seq, self.app_valid and self.bug != "loader-ready-hides-app", limit)
-        return sim_ready(cause, cmd_seq)
+        return sim_ready(cause, cmd_seq, link in self.loader_links)
 
     def reset_protocol_state(self) -> None:
         """What a boot, a takeover and a USB close share (SPECIFICATION.md §2.1): a transmission stopped without `tx_done`,
@@ -865,7 +876,7 @@ class SimStub:
             self.reset_protocol_state()
         self.host, self.released, self.cause, self.last_command = link, False, "link_takeover", self.now
         self.seq[link] = 0
-        self.reply(link, "ready", self.ready_fields(self.cause, seq))
+        self.reply(link, "ready", self.ready_fields(self.cause, seq, link))
 
     def close_link(self, link: int) -> None:
         """The host closes the port of `link` (DTR low): only link 1 has a DTR. The claim of a closed host link is
@@ -883,7 +894,7 @@ class SimStub:
             raise ValueError("link 0 is UART-like and has no DTR")
         self.dtr[1] = True
         if self.host is None and not self.released:
-            self.write(1, "ready", self.ready_fields(self.cause))
+            self.write(1, "ready", self.ready_fields(self.cause, link=1))
 
     def write(self, link: int, msg: str, fields: dict) -> None:
         if not self.dtr[link]:
@@ -1127,12 +1138,14 @@ class SimStub:
         if msg in ("rx_on", "idle", "rx_scan") and self.tx_busy:
             return self.during_tx(link, msg, seq, f)
         if msg == "hello":
-            self.reply(link, "ready", sim_ready(self.cause, seq))
+            self.reply(link, "ready", sim_ready(self.cause, seq, link in self.loader_links))
         elif msg == "soft_reset":
             self.reply(link, "ack", {"cmd_seq": seq})
             self.boot("soft")
         elif msg == "enter_bootloader":
             self.error(link, seq, "unsupported", bridle.DEVICE_CAPS_BITS.index("bootloader"))
+        elif msg == "enter_loader" and link not in self.loader_links and self.bug != "enter-loader-unserved-link":
+            self.error(link, seq, "unsupported", bridle.DEVICE_CAPS_BITS.index("loader_entry"))  # the loader does not serve this link
         elif msg == "enter_loader":
             self.reply(link, "ack", {"cmd_seq": seq})
             self.enter_loader = True
@@ -1670,13 +1683,16 @@ if __name__ == "__main__":
             "forced-abort-wrong-reason", "forced-gap-once", "app-takes-update-messages", "enter-loader-ignores-magic",
             "loader-keeps-app-valid", "loader-hash-unchecked", "loader-repeat-refused", "loader-board-unchecked",
             "loader-gap-accepted", "loader-answers-application-commands", "loader-restart-ignored",
-            "loader-ready-hides-app", "loader-reply-limit-unstated", "loader-reply-limit-over-cap"]
+            "loader-ready-hides-app", "loader-reply-limit-unstated", "loader-reply-limit-over-cap",
+            "enter-loader-unserved-link"]
     parser.add_argument("--bug", choices=bugs)
     parser.add_argument("--control-fd-in", type=int)
     parser.add_argument("--control-fd-out", type=int)
     parser.add_argument("--link2-fd-in", type=int)
+    parser.add_argument("--loader-links", choices=sorted(LOADER_LINKS), default="both",
+                        help="the links its loader serves, in the lockstep form: link 0 is UART-like, link 1 USB-like")
     args = parser.parse_args()
     if args.control_fd_in is not None:
-        SimStub(args.bug, args.control_fd_in, args.control_fd_out, args.link2_fd_in).serve()
+        SimStub(args.bug, args.control_fd_in, args.control_fd_out, args.link2_fd_in, LOADER_LINKS[args.loader_links]).serve()
     else:
         Stub(args.bug).serve()

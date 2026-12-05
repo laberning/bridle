@@ -403,7 +403,7 @@ def _info_value(iid: str, value) -> bytes:
         return value.encode("ascii")
     if iid == "app_proto":
         return bytes([value["major"], value["minor"]])
-    if iid in ("event_queue_depth", "app_valid"):
+    if iid in ("event_queue_depth", "app_valid", "loader_link"):
         return bytes([value])
     if iid == "max_reply_ms":
         return struct.pack("<H", value)
@@ -822,7 +822,18 @@ POSITIVE = [
                  {"id": "board", "value": "itsybitsy-nrf52840"},
                  {"id": "radio", "value": RADIO_2G4},
                  {"id": "event_queue_depth", "value": 16},
-                 {"id": "reset_cause", "value": "soft"}]}),
+                 {"id": "reset_cause", "value": "soft"},
+                 {"id": "loader_link", "value": 1}]}),
+    # The same application on a link its loader does not serve (SPECIFICATION.md §3.3).
+    ("ready_application_loader_not_served", "coproc_to_host", "ready", 0, {
+        "cmd_seq": 0, "proto_major": PROTO_MAJOR, "proto_minor": PROTO_MINOR, "mcu": "nrf52840",
+        "caps": {"bootloader": True, "loader_entry": True},
+        "info": [{"id": "fw_version", "value": "0.2.0"},
+                 {"id": "board", "value": "itsybitsy-nrf52840"},
+                 {"id": "radio", "value": RADIO_2G4},
+                 {"id": "event_queue_depth", "value": 16},
+                 {"id": "reset_cause", "value": "soft"},
+                 {"id": "loader_link", "value": 0}]}),
     ("params_ack_clamped", "coproc_to_host", "params_ack", 1, {"cmd_seq": 3, "radio": 0, "applied": [
         {"id": "sfd", "value": 0x56}, {"id": "tx_power_dbm", "value": 8}]}),
     # The reply to `set_params_io868`: every value, `rx_bw_hz` as the chip applies it (SPECIFICATION.md §4, F1).

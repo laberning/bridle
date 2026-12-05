@@ -55,7 +55,8 @@ properties:
           type: boolean
         requires_device_caps:
           description: Device capabilities (the bits of `ready.caps`, by name) the co-processor must have for the
-            scenario to be played; one that lacks one skips it.
+            scenario to be played; one that lacks one skips it. A scenario that needs `loader_entry` is also skipped
+            when the `ready` states `loader_link` 0, because the loader does not serve the link.
           type: array
           minItems: 1
           items:
