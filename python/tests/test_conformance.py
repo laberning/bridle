@@ -1591,6 +1591,80 @@ class ResetOnReenumeratingPort(unittest.TestCase):
         self.assertFalse(conformance._resets({"t_us": 0, "host": {"msg_type": "hello", "seq": 2, "fields": {}}}))
 
 
+class ResetStandInSeq(unittest.TestCase):
+    """The runner's stand-in for the reset line is a `soft_reset` whose `ack` is not an event; a scenario's own `ack`
+    for a seq of its host steps is, whatever seq the peer's automatic counter is at."""
+
+    class Scripted(conformance.Link):
+        """A co-processor on a clock of its own (not lockstep) that acks every `soft_reset` and then sends its boot
+        `ready`, and answers `hello` with a `ready`."""
+
+        settle_s = 0.0
+
+        def __init__(self):
+            self.time, self.out = 0.0, []
+
+        def _send(self, name, seq, fields):
+            self.out.append(bridle.frame(bridle.MSG_TYPE[name], seq, bridle.encode_body(name, fields))[1])
+
+        def now(self):
+            return self.time
+
+        def write(self, data):
+            msg_type, seq = bridle.cobs_decode(data.rstrip(b"\x00"))[:2]
+            if msg_type == bridle.MSG_TYPE["soft_reset"]:
+                self._send("ack", 0, {"cmd_seq": seq})
+                self._send("ready", 0, stub_coproc.sim_ready("soft"))
+            else:
+                self._send("ready", 1, stub_coproc.sim_ready("soft", seq))
+
+        def read(self, timeout_s):
+            if self.out:
+                return self.out.pop(0)
+            self.time += timeout_s
+            return b""
+
+    @staticmethod
+    def _boot_ready(t_us):
+        return {"t_us": t_us, "expect": {"msg_type": "ready", "seq": 0, "fields": {"cmd_seq": 0}}}
+
+    def _play(self, scenario, next_seq):
+        peer = conformance.Peer(self.Scripted())
+        peer.next_seq = next_seq
+        conformance.play(peer, scenario, 0.0)
+        return peer
+
+    def test_boot_handshake_keeps_its_own_ack_when_the_automatic_seq_is_its_soft_reset_seq(self):
+        scenario = ResetOnReenumeratingPort.SCENARIOS["boot_handshake"]
+        peer = self._play(scenario, 2)  # the stand-in's automatic seq is the scenario's `soft_reset` seq 2
+        sent = [r["seq"] for r in peer.recording if r["dir"] == "host_to_coproc" and r["msg_type"] == "soft_reset"]
+        self.assertEqual(len(sent), 2)
+        self.assertNotEqual(sent[0], 2, "the stand-in takes a seq the scenario's host steps do not use")
+
+    def test_every_reset_stand_in_has_its_own_seq_and_only_their_acks_are_ignored(self):
+        scenario = {"setup": [], "steps": [
+            {"t_us": 0, "reset": {}}, self._boot_ready(100_000),
+            {"t_us": 1_000_000, "reset": {}}, self._boot_ready(1_100_000),
+            {"t_us": 2_000_000, "host": {"msg_type": "soft_reset", "seq": 2, "fields": {}}},
+            {"t_us": 2_100_000, "expect": {"msg_type": "ack", "fields": {"cmd_seq": 2}}},
+            self._boot_ready(2_200_000)]}
+        peer = self._play(scenario, 1)  # automatic seqs 1 and 2 would be the stand-ins'
+        sent = [r["seq"] for r in peer.recording if r["dir"] == "host_to_coproc" and r["msg_type"] == "soft_reset"]
+        self.assertEqual(sent[2], 2)
+        self.assertEqual(len({*sent}), 3, f"the stand-ins and the scenario's command share a seq: {sent}")
+        self.assertNotIn(0, sent)
+
+    def test_take_seq_skips_the_avoided_seqs_across_the_wrap_and_never_gives_0(self):
+        peer = conformance.Peer(self.Scripted())
+        peer.next_seq = 254
+        self.assertEqual([peer.take_seq({254, 255, 1}) for _ in range(2)], [2, 3])
+        peer.next_seq = 255
+        self.assertEqual(peer.take_seq(), 255)
+        self.assertEqual(peer.next_seq, 1)
+        with self.assertRaises(ValueError):
+            peer.take_seq(range(1, 256))
+
+
 class ResultOrder(unittest.TestCase):
     """`run()` returns the results in the order they ran: the scenarios, then the checks."""
 

@@ -59,6 +59,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Container
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -332,10 +333,18 @@ class Peer:
             self.recording.append({"dir": direction, "host_ms": int(at * 1000), "hex": decoded.hex(),
                                    "msg_type": msg, "seq": seq, "fields": fields})
 
+    def take_seq(self, avoid: Container[int] = ()) -> int:
+        """The next automatic seq (1..255, never 0) that is not in `avoid`; the counter moves past it."""
+        for _ in range(255):
+            seq, self.next_seq = self.next_seq, self.next_seq % 255 + 1
+            if seq not in avoid:
+                return seq
+        raise ValueError("every seq 1..255 is taken")
+
     def send(self, msg: str, fields: dict, seq: int | None = None) -> int:
         """Send a command; returns its seq (never 0)."""
         if seq is None:
-            seq, self.next_seq = self.next_seq, self.next_seq % 255 + 1
+            seq = self.take_seq()
         decoded, wire = bridle.frame(bridle.MSG_TYPE[msg], seq, bridle.encode_body(msg, fields))
         self.last_command_at = self.clock()
         self._record("host_to_coproc", decoded, msg, seq, fields, self.last_command_at)
@@ -1486,8 +1495,7 @@ PROFILE_SETUP_VECTOR = {"ieee802154_oqpsk_250k": "set_params_io2g4", "gfsk_raw":
 
 def _replies_to(peer: Peer, send) -> list[Message]:
     """Send a command with `send(seq)` and collect everything that names it, until a short window after the first."""
-    seq = peer.next_seq
-    peer.next_seq = peer.next_seq % 255 + 1
+    seq = peer.take_seq()
     send(seq)
     replies, deadline = [], peer.clock() + ANSWER_TIMEOUT_S
     while (got := peer.receive(max(deadline - peer.clock(), 0))) is not None:
@@ -3296,6 +3304,9 @@ def _play(peer: Peer, scenario: dict, slack_s: float) -> str:
     losses = peer.link.port_losses
     start = peer.clock()
     received: list[Message] = []
+    # A reset stand-in takes a seq that no host step of the scenario uses and no earlier stand-in took, so its `ack`
+    # can be told from the scenario's own, which is an event to match.
+    taken = {st["host"]["seq"] for st in scenario["steps"] if "host" in st}
     sent_resets: set[int] = set()
     reset_sent = False
     steps = sorted((st for st in scenario["steps"] if "reset" in st or "host" in st), key=lambda st: st["t_us"])
@@ -3316,7 +3327,9 @@ def _play(peer: Peer, scenario: dict, slack_s: float) -> str:
                 peer.poll()  # a port gone at the reset shows on a read; a write would reopen it and send the step
                 stop_if_port_gone()
             if "reset" in st:
-                sent_resets.add(peer.send("soft_reset", {}))  # a stand-in for the reset line, so its ack is not an event
+                seq = peer.take_seq(taken)  # a stand-in for the reset line, so its ack is not an event
+                taken.add(seq)
+                sent_resets.add(peer.send("soft_reset", {}, seq))
             else:
                 peer.send(st["host"]["msg_type"], st["host"]["fields"], st["host"]["seq"])
             reset_sent = reset_sent or _resets(st)

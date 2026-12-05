@@ -35,6 +35,9 @@ What changed against 0.10.0:
   application with a test image that is not a program, so they run on a simulated co-processor only.
 - **A vector changes.** `tx_io868_long_preamble` uses a `preamble_bytes` of 2448 (510 ms at 38.4 kb/s, the wake-up the
   hub of Home IO Control defaults to) instead of 2472; the wire format is the same.
+- **The runner's reset stand-in has its own seq.** A scenario's `reset` step is sent as a `soft_reset` whose `ack` is
+  not an event; its seq is one that no host step of the scenario uses, so the runner never drops a scenario's own `ack`
+  with it (over a serial link `boot_handshake` otherwise fails whenever the two seqs meet).
 - **ADR 0018** records that the loader is part of what never changes, **ADR 0019** that an image has a hash and no
   signature.
 
