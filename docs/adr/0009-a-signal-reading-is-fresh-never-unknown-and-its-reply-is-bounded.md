@@ -95,7 +95,7 @@ that for any co-processor. A reply whose time is whatever the port happens to ne
   | B, `gfsk_raw` | 857 / 859 / 859 | 273 / 720 / 722 | 270 / 275 / 275 | 808 / 832 / 834 |
 
   A port is held to the bound, not to these figures.
-- **A bridge firmware's own settle figures stay inside the firmware.** A host carries none of them.
+- **A co-processor firmware's own settle figures stay inside the firmware.** A host carries none of them.
 
 ## Consequences
 

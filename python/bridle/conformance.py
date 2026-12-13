@@ -2925,7 +2925,7 @@ def _gfsk_params(sync_timeout_us: int | None = None) -> list[dict]:
 
 def _boot_gfsk(bench: Bench, event_mask: tuple[str, ...] = (), sync_timeout_us: int | None = None) -> RadioGfsk:
     """Reboot the co-processor through the first link, set its `gfsk_raw` radio up as an io-homecontrol host sets up an
-    868 MHz bridge (vector `set_params_io868`), enable the `event_mask` bits and start receiving on the command
+    868 MHz co-processor (vector `set_params_io868`), enable the `event_mask` bits and start receiving on the command
     channel."""
     peer = bench.peer
     peer.drain()
