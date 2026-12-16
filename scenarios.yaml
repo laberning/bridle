@@ -3,7 +3,7 @@
 # and the .ksy. Each scenario is a timeline on one clock (µs): what the host sends, what peers put
 # on the air, and exactly which events and transmissions a conforming co-processor produces.
 ---
-protocol: '0.11'
+protocol: '0.12'
 scenarios:
   - name: boot_handshake
     description: >-
@@ -3005,7 +3005,7 @@ scenarios:
         host:
           msg_type: fw_begin
           seq: 2
-          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 12, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
       - t_us: 62200000
         expect:
           msg_type: ack
@@ -3072,7 +3072,7 @@ scenarios:
         host:
           msg_type: fw_begin
           seq: 2
-          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 12, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
       - t_us: 62200000
         expect:
           msg_type: ack
@@ -3150,7 +3150,7 @@ scenarios:
         host:
           msg_type: fw_begin
           seq: 2
-          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 12, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
       - t_us: 62200000
         expect:
           msg_type: ack
@@ -3186,7 +3186,7 @@ scenarios:
         host:
           msg_type: fw_begin
           seq: 6
-          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 12, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
       - t_us: 182600000
         expect:
           msg_type: ack
@@ -3261,7 +3261,7 @@ scenarios:
         host:
           msg_type: fw_begin
           seq: 2
-          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: no-such-board, fw_version: scenario-image}
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 12, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: no-such-board, fw_version: scenario-image}
       - t_us: 62200000
         expect:
           msg_type: error
@@ -3309,7 +3309,7 @@ scenarios:
         host:
           msg_type: fw_begin
           seq: 2
-          fields: {header_version: 2, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+          fields: {header_version: 2, app_proto_major: 0, app_proto_minor: 12, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
       - t_us: 62200000
         expect:
           msg_type: error
@@ -3318,7 +3318,7 @@ scenarios:
         host:
           msg_type: fw_begin
           seq: 3
-          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 0, sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', board: '{board}', fw_version: scenario-image}
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 12, body_bytes: 0, sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', board: '{board}', fw_version: scenario-image}
       - t_us: 92300000
         expect:
           msg_type: error
@@ -3368,7 +3368,7 @@ scenarios:
         host:
           msg_type: fw_begin
           seq: 2
-          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: '0dfdff082dc615e3f5b3aee3dc07ce9cc07905f975ff32416d672ca29ef41fa4', board: '{board}', fw_version: scenario-image}
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 12, body_bytes: 12, sha256: '0dfdff082dc615e3f5b3aee3dc07ce9cc07905f975ff32416d672ca29ef41fa4', board: '{board}', fw_version: scenario-image}
       - t_us: 62200000
         expect:
           msg_type: ack
@@ -3422,7 +3422,7 @@ scenarios:
         host:
           msg_type: fw_begin
           seq: 8
-          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 12, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
       - t_us: 242800000
         expect:
           msg_type: ack
@@ -3490,7 +3490,7 @@ scenarios:
         host:
           msg_type: fw_begin
           seq: 2
-          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 12, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
       - t_us: 62200000
         expect:
           msg_type: ack
@@ -3524,7 +3524,7 @@ scenarios:
         host:
           msg_type: fw_begin
           seq: 5
-          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 11, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
+          fields: {header_version: 1, app_proto_major: 0, app_proto_minor: 12, body_bytes: 12, sha256: 'fff3a9bcdd37363d703c1c4f9512533686157868f0d4f16a0f02d0f1da24f9a2', board: '{board}', fw_version: scenario-image}
       - t_us: 154600000
         expect:
           msg_type: ack

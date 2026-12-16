@@ -74,6 +74,7 @@ class FakeCoproc(conformance.Link):
         self.world, self.name, self.epoch_us, self.dev_build = world, name, epoch_us, dev_build
         self.other: FakeCoproc | None = None
         self.out = b""
+        self.deframer = bridle.StreamDeframer()
         self.seq = 0
         self.received: list[tuple[str, dict]] = []  # every command it got
         self.air_log: list[tuple[int, int, bytes, bool]] = []  # what it sent: (freq, start µs, psdu, fcs bad)
@@ -104,12 +105,10 @@ class FakeCoproc(conformance.Link):
         return self.world.clock()
 
     def write(self, data: bytes) -> None:
-        *frames, rest = data.split(b"\x00")
-        for chunk in frames:
-            if chunk:
-                name, seq, fields = bridle.decode_message(bridle.cobs_decode(chunk))
-                self.received.append((name, fields))
-                self.handle(name, seq, fields)
+        for _, chunk in self.deframer.feed(data):
+            name, seq, fields = bridle.decode_message(bridle.cobs_decode(chunk))
+            self.received.append((name, fields))
+            self.handle(name, seq, fields)
 
     def read(self, timeout_s: float) -> bytes:
         if not self.out:
@@ -118,7 +117,7 @@ class FakeCoproc(conformance.Link):
         return data
 
     def emit(self, msg: str, fields: dict) -> None:
-        self.out += bridle.frame(bridle.MSG_TYPE[msg], self.seq, bridle.encode_body(msg, fields))[1]
+        self.out += bridle.link_bytes(bridle.frame(bridle.MSG_TYPE[msg], self.seq, bridle.encode_body(msg, fields))[1])
         self.seq = (self.seq + 1) % 256
 
     # === Commands ===

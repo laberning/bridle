@@ -289,7 +289,9 @@ class SimLink(Link):
     def read_timed(self, timeout_s: float) -> list[tuple[float, bytes]]:
         if timeout_s > 0 and not self.sim.pending(self.index):
             self.sim.advance(math.ceil(timeout_s * 1e6), stop=True)  # until the first frame, or the timeout
-        return [(t_us / 1e6, bridle.cobs_encode(decoded) + b"\x00") for t_us, decoded in self.sim.frames(self.index)]
+        # The simulator reports each message decoded, with the delimiters it wrote in front of it: the stream is rebuilt.
+        return [(t_us / 1e6, bridle.DELIMITER * lead + bridle.cobs_encode(decoded) + bridle.DELIMITER)
+                for t_us, decoded, lead in self.sim.frames(self.index)]
 
     def hold(self, on: bool) -> None:
         self.sim.hold(self.index, on)
@@ -311,6 +313,7 @@ class Message:
     seq: int
     fields: dict
     at: float  # the link's clock when it was deframed
+    delimited: bool = True  # a 0x00 of its own stood in front of it (spec §2.2), the one that ends a previous frame not counted
 
 
 class Peer:
@@ -321,8 +324,11 @@ class Peer:
     def __init__(self, link: Link):
         self.link = link
         self.clock = link.now
-        self.buffer = b""
+        self.deframer = bridle.StreamDeframer()
+        self.frames_read = 0  # valid messages deframed since the link was opened
+        self.undelimited: list[tuple[str | int, int]] = []  # (name, seq) of each that came without a delimiter of its own
         self.inbox: list[Message] = []
+        self.previous_was_message = False  # the frame before the one being read was a valid message
         self.recording: list[dict] = []
         self.next_seq = 1
         self.bad_frames = 0
@@ -348,26 +354,32 @@ class Peer:
         decoded, wire = bridle.frame(bridle.MSG_TYPE[msg], seq, bridle.encode_body(msg, fields))
         self.last_command_at = self.clock()
         self._record("host_to_coproc", decoded, msg, seq, fields, self.last_command_at)
-        self.link.write(wire)
+        self.link.write(bridle.link_bytes(wire))
         return seq
 
     def send_raw(self, wire: bytes) -> None:
+        """Write `wire` as it is, adding no leading delimiter: for the bytes a check makes invalid on purpose, and for a
+        frame whose body send() would refuse to encode (the caller adds `link_bytes()`)."""
         self.link.write(wire)
 
     def _pump(self, timeout_s: float) -> None:
         for at, data in self.link.read_timed(timeout_s):
-            self.buffer += data
-            *frames, self.buffer = self.buffer.split(b"\x00")
-            for chunk in frames:
-                if not chunk:
-                    continue
+            for zeros, chunk in self.deframer.feed(data):
+                # A frame that follows a message has that message's own delimiter in front of it: its leading
+                # delimiter is the second. After noise or at the start of the stream one is all there is to see.
+                delimited = zeros >= 1 + self.previous_was_message
+                self.previous_was_message = False
                 try:
                     decoded = bridle.cobs_decode(chunk)
                     name, seq, fields = bridle.decode_message(decoded)
                 except (ValueError, KeyError):
                     self.bad_frames += 1
                     continue
-                self.inbox.append(Message(name, seq, fields, at))
+                self.previous_was_message = True
+                self.frames_read += 1
+                if not delimited:
+                    self.undelimited.append((name, seq))
+                self.inbox.append(Message(name, seq, fields, at, delimited))
                 self._record("coproc_to_host", decoded, name, seq, fields, at)
 
     def poll(self) -> None:
@@ -1551,7 +1563,7 @@ def check_c9(peer: Peer) -> str:
     freq = PROFILE_FREQ_HZ[profile]
 
     def raw(msg_type: int, body: bytes):
-        return lambda seq: peer.send_raw(bridle.frame(msg_type, seq, body)[1])
+        return lambda seq: peer.send_raw(bridle.link_bytes(bridle.frame(msg_type, seq, body)[1]))
 
     def command(msg: str, fields: dict):
         return lambda seq: peer.send(msg, fields, seq)
@@ -1680,7 +1692,7 @@ def check_c11(peer: Peer) -> str:
     for msg, fields in _loader_commands_example().items():
         _only_error(peer, lambda seq, m=msg, f=fields: peer.send(m, f, seq), "unknown_type", f"{msg} to an application")
     wrong_magic = bytes(b ^ 0xFF for b in bridle.encode_body("enter_loader", {}))
-    _only_error(peer, lambda seq: peer.send_raw(bridle.frame(bridle.MSG_TYPE["enter_loader"], seq, wrong_magic)[1]),
+    _only_error(peer, lambda seq: peer.send_raw(bridle.link_bytes(bridle.frame(bridle.MSG_TYPE["enter_loader"], seq, wrong_magic)[1])),
                 "malformed", "an enter_loader with a wrong magic")
     offer = _offer(peer)
     reply, _ = peer.request("hello", {}, "ready", BOOT_TIMEOUT_S)
@@ -1770,8 +1782,33 @@ def check_l1(peer: Peer) -> str:
     return f"enter_loader acked, loader ready within {BOOT_TIMEOUT_S:g} s, hello answered, loader_exit starts the application"
 
 
+def check_c12(peer: Peer) -> str:
+    """Frame delimiter (§2.2): every frame the co-processor sends starts with a 0x00 of its own, the boot `ready`
+    after a reset and the loader's after `enter_loader` and `loader_exit` included. The runner watches the frames of the
+    flows of C1 and, where the application has a loader that serves the link, of L1, and reports a frame that had no
+    delimiter in front of it. It judges the leading delimiter of a frame that follows a message by the second 0x00
+    between them: the first is that message's own."""
+    peer.drain()
+    before = (peer.frames_read, len(peer.undelimited))
+    check_c1(peer)
+    flows = "boot, hello"
+    try:
+        check_l1(peer)
+        flows += ", loader entry and exit"
+    except Skip:
+        pass  # no loader on this link: the frames of its boot cannot be watched
+    peer.request("get_stats", {"reset_after_read": False}, "stats")
+    frames = peer.frames_read - before[0]
+    missing = peer.undelimited[before[1]:]
+    if missing:
+        name, seq = missing[0]
+        raise CheckFailed(f"{len(missing)} of {frames} frames came without a 0x00 in front of them, the first a {name} "
+                          f"(seq {seq}): a sender puts the delimiter before every frame (§2.2)")
+    return f"{frames} frames ({flows}), each with its own 0x00 in front"
+
+
 LOADER_NOT_SERVED = "the loader does not serve this link; run it over a link the loader serves"
-LOADER_LINK_CHECKS = ("C11", "L1")  # link checks that can leave the co-processor in its loader when they fail
+LOADER_LINK_CHECKS = ("C11", "C12", "L1")  # link checks that can leave the co-processor in its loader when they fail
 RECOVERY_APP = b"bridle conformance runner: recovery image"  # what a simulated loader is given when it holds no application
 
 
@@ -3196,7 +3233,8 @@ def check_f10(bench: Bench) -> str:
                           transmit=transmit)
 
 
-LINK_CHECKS = {"C1": check_c1, "C3": check_c3, "C5": check_c5, "C9": check_c9, "C11": check_c11, "F1": check_f1, "L1": check_l1}
+LINK_CHECKS = {"C1": check_c1, "C3": check_c3, "C5": check_c5, "C9": check_c9, "C11": check_c11, "C12": check_c12, "F1": check_f1,
+               "L1": check_l1}
 AIR_CHECKS = {"Q1": check_q1, "Q2": check_q2, "Q3": check_q3, "Q4": check_q4, "Q5": check_q5, "C2": check_c2,
               "C4": check_c4, "Q7": check_q7, "C7": check_c7, "Q8": check_q8, "C8": check_c8, "Q9": check_q9,
               "Q10": check_q10, "F2": check_f2, "F3": check_f3, "F4": check_f4, "F5": check_f5, "F7": check_f7,

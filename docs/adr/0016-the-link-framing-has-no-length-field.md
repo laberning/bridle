@@ -1,6 +1,6 @@
 # ADR 0016: The link framing has no length field
 
-**Status:** Accepted
+**Status:** Accepted; the framing gains a leading delimiter and an empty frame is no frame by [ADR 0021](0021-a-frame-starts-with-a-delimiter-and-a-quiet-line.md), the length field stays closed
 
 ## Context
 
@@ -33,5 +33,7 @@ A later protocol version may take a length field when it changes the first bytes
 ## Consequences
 
 - No message changes for this decision.
+- An empty frame, two delimiters in a row, is no invalid frame and is not counted in `link_err` (ADR 0021). Only real
+  invalid frames and lost input count.
 - A host that sees `link_err` rise treats it as a link fault (SPECIFICATION.md §7), not as a rare case of the framing.
 - The candidate stays closed: a report of a merged frame that was accepted reopens it with the capture that shows it.

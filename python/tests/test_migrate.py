@@ -429,8 +429,53 @@ class Step010To011(unittest.TestCase):
     def test_a_chain_from_0_5_records_every_step_to_the_current_version(self):
         recording, raw = _load("recording_0_5.yaml")
         migrated, steps = migrate.migrate(recording, raw)
-        self.assertEqual(steps[-2:], ["0.9->0.10", "0.10->0.11"])
+        self.assertEqual(steps[-3:], ["0.9->0.10", "0.10->0.11", "0.11->0.12"])
         self.assertEqual(session.hex_problems(migrated), [])
+
+
+class Step011To012(unittest.TestCase):
+    """0.12 puts a `0x00` in front of every link frame, which a recording of decoded messages does not hold: only the
+    version an application's `ready` reports moves, and a loader's `ready` keeps its bytes."""
+
+    def setUp(self):
+        self.recording, self.raw = _load("expected_0_11.yaml")
+
+    def test_the_output_is_byte_exact(self):
+        with _fixed_tool():
+            migrated, steps = migrate.migrate(self.recording, self.raw, "0.12")
+        self.assertEqual(steps, ["0.11->0.12"])
+        self.assertEqual(_dump(migrated), (FIXTURES / "expected_0_12.yaml").read_text())
+
+    def test_each_ready_reports_the_new_version_and_nothing_else_changes(self):
+        migrated, _ = migrate.migrate(self.recording, self.raw, "0.12")
+        self.assertEqual((migrated["protocol"], migrated["header"]["proto"]), ("0.12", "0.12"))
+        readies = 0
+        for before, after in zip(self.recording["messages"], migrated["messages"]):
+            if before["msg_type"] != "ready":
+                self.assertEqual(before, after)
+                continue
+            readies += 1
+            self.assertEqual(after["fields"]["proto_minor"], 12)
+            self.assertEqual({k: v for k, v in after["fields"].items() if k != "proto_minor"},
+                             {k: v for k, v in before["fields"].items() if k != "proto_minor"})
+        self.assertGreater(readies, 0)
+        self.assertEqual(session.hex_problems(migrated), [])
+        jsonschema.validate(migrated, SCHEMA)
+
+    def test_a_loaders_ready_keeps_its_bytes(self):
+        fields = {"cmd_seq": 0, "proto_major": bridle.LOADER_PROTO_MAJOR, "proto_minor": 1, "info": []}
+        decoded, _ = bridle.frame(bridle.MSG_TYPE["ready"], 0, bridle.encode_body("ready", fields))
+        loader_ready = {"msg_type": "ready", "seq": 0, "dir": "coproc_to_host", "host_ms": 1, "hex": decoded.hex(),
+                        "fields": fields}
+        self.recording["messages"].append(loader_ready)
+        migrated, _ = migrate.migrate(self.recording, self.raw, "0.12")
+        self.assertEqual(migrated["messages"][-1], loader_ready)
+
+    def test_a_ready_of_another_version_is_refused_naming_the_message(self):
+        migrate.set_ready_minor(self.recording["messages"][0], 10)
+        with self.assertRaisesRegex(migrate.MigrationRefused, r"message 0: a ready reports protocol 0\.10, not 0\.11"):
+            migrate.migrate(self.recording, self.raw, "0.12")
+
 
 class ReleaseNotes(unittest.TestCase):
     def test_the_rename_table_is_complete_and_the_notes_of_a_renaming_release_carry_it(self):

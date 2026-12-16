@@ -465,6 +465,22 @@ def _step_0_10_to_0_11(recording: dict) -> None:
     retarget_header(recording, "0.10", "0.11")
 
 
+@step("0.11", "0.12")
+def _step_0_11_to_0_12(recording: dict) -> None:
+    """0.11 -> 0.12: `ready` reports `proto_minor` 12. Every message is laid out as before: 0.12 puts a `0x00` in front
+    of every link frame (spec §2.2), which a recording of decoded messages does not hold, and a loader's `ready`
+    (`proto_major` 255) keeps its bytes."""
+    for index, msg in enumerate(recording["messages"]):
+        if msg["msg_type"] != "ready" or msg["fields"]["proto_major"] == bridle.LOADER_PROTO_MAJOR:
+            continue
+        f = msg["fields"]
+        if (f["proto_major"], f["proto_minor"]) != (0, 11):
+            raise MigrationRefused(f"message {index}: a ready reports protocol {f['proto_major']}.{f['proto_minor']}, "
+                                   "not 0.11; the recording is not a 0.11 conversation")
+        set_ready_minor(msg, 12)
+    retarget_header(recording, "0.11", "0.12")
+
+
 def renames_markdown(table: dict[str, dict]) -> str:
     """A rename table (`RENAMES_0_9`) as the Markdown tables of the release notes: one row per name, old and new."""
     def rows(title: str, pairs: list[tuple[str, str]]) -> list[str]:
