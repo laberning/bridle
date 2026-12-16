@@ -5,8 +5,8 @@ meta:
   endian: le
   bit-endian: le
   ks-version: '0.11'
-  -protocol-version: '0.11'
-  -migration-from: '0.10'
+  -protocol-version: '0.12'
+  -migration-from: '0.11'
   -ranges:
     command: [0x01, 0x7f]
     reply: [0x80, 0xbf]
@@ -24,7 +24,7 @@ doc: |
   and a radio co-processor with one or more radios.
 
   Scope of this file: the decoded message, i.e. the bytes between COBS decoding and
-  the frame delimiter: `msg_type · seq · body · crc`. The COBS framing (0x00 delimiter)
+  the frame delimiters: `msg_type · seq · body · crc`. The COBS framing (a 0x00 delimiter in front and after)
   and the CRC-16/KERMIT check over `msg_type · seq · body` are specified in SPECIFICATION.md
   §2; Kaitai Struct cannot express either, and vectors.yaml exercises both.
 

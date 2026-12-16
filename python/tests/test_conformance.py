@@ -516,10 +516,43 @@ class Registry(unittest.TestCase):
 class AgainstTheStub(unittest.TestCase):
     def test_a_conforming_stub_passes(self):
         results = _run()
-        for check in ("C1", "C3", "C5", "C6", "C9", "C11", "F1", "scenario liveness_stats_reply"):
+        for check in ("C1", "C3", "C5", "C6", "C9", "C11", "C12", "F1", "scenario liveness_stats_reply"):
             self.assertEqual(results[check].status, "PASS", str(results[check]))
         self.assertEqual(results["L1"].status, "SKIP")  # the stub has no loader entry
         self.assertNotIn("FAIL", {r.status for r in results.values()})
+
+    def test_a_sender_without_the_leading_delimiter_fails_c12_and_one_with_it_passes(self):
+        passing = _run(checks=["C12"])["C12"]
+        self.assertEqual(passing.status, "PASS", str(passing))
+        failing = _run("no-leading-delimiter", checks=["C12"])["C12"]
+        self.assertEqual(failing.status, "FAIL", str(failing))
+        self.assertIn("without a 0x00 in front", failing.detail)
+
+    def test_a_noise_byte_before_a_command_costs_one_link_error_and_the_command_is_answered(self):
+        link = conformance.ProcessLink(STUB)
+        try:
+            peer = conformance.Peer(link)
+            peer.drain()
+            before = conformance._link_errors(peer)
+            peer.send_raw(b"\x02")
+            reply, _ = peer.request("hello", {}, "ready")
+            self.assertIsNotNone(reply, "the hello after the noise byte is answered")
+            self.assertEqual(conformance._link_errors(peer), before + 1)
+        finally:
+            link.close()
+
+    def test_empty_frames_are_counted_nowhere_and_are_not_answered(self):
+        link = conformance.ProcessLink(STUB)
+        try:
+            peer = conformance.Peer(link)
+            peer.drain()
+            before = conformance._link_errors(peer)
+            peer.send_raw(b"\x00" * 5)
+            peer.drain()
+            self.assertEqual(peer.take(), [], "an empty frame is no frame and gets no reply")
+            self.assertEqual(conformance._link_errors(peer), before)
+        finally:
+            link.close()
 
     def test_an_application_that_takes_the_update_messages_fails_c11(self):
         results = _run("app-takes-update-messages", checks=["C11"])
@@ -544,7 +577,7 @@ class Lockstep(unittest.TestCase):
 
     def test_a_conforming_simulator_passes_everything_that_applies(self):
         air_side = set(conformance.AIR_CHECKS) | conformance.SCENARIO_CHECKS
-        for check in sorted(air_side | {"C1", "C3", "C5", "C6", "C9", "C11", "L1"}):
+        for check in sorted(air_side | {"C1", "C3", "C5", "C6", "C9", "C11", "C12", "L1"}):
             self.assertEqual(self.good[check].status, "PASS", str(self.good[check]))
         scenarios = [r for n, r in self.good.items() if n.startswith("scenario ")]
         for result in scenarios:
@@ -567,7 +600,7 @@ class Lockstep(unittest.TestCase):
                  "tx-drops-commands": "Q6", "slow-listen": "Q6", "gfsk-slow-listen": "F6",
                  "no-release-on-close": "C7", "takeover-by-any": "C7", "takeover-keeps-radios": "C7",
                  "no-expiry": "C7", "rssi-cached": "Q10", "rssi-no-reading": "Q10", "rssi-not-held": "Q10",
-                 "refused-tx-idles": "C9", "enter-loader-ignores-magic": "C11",
+                 "refused-tx-idles": "C9", "enter-loader-ignores-magic": "C11", "no-leading-delimiter": "C12",
                  "loader-keeps-app-valid": "L3", "loader-hash-unchecked": "L3", "loader-repeat-refused": "L2",
                  "loader-board-unchecked": "L3", "loader-gap-accepted": "L3",
                  "loader-answers-application-commands": "scenario a_loader_answers_only_the_update_messages",
@@ -1342,7 +1375,7 @@ class BootReady(unittest.TestCase):
 
         def write(self, data):
             if self.opens >= self.needed:
-                self._send(1, bridle.cobs_decode(data.rstrip(b"\x00"))[1])  # the command's seq
+                self._send(1, bridle.cobs_decode(data.strip(b"\x00"))[1])  # the command's seq
 
         def read(self, timeout_s):
             if self.out:
@@ -1417,7 +1450,7 @@ class BootReady(unittest.TestCase):
             return self.time
 
         def write(self, data):
-            msg_type, seq = bridle.cobs_decode(data.rstrip(b"\x00"))[:2]
+            msg_type, seq = bridle.cobs_decode(data.strip(b"\x00"))[:2]
             if msg_type != bridle.MSG_TYPE["soft_reset"]:
                 self._send("soft", seq)  # `hello`: answered, whatever the cause says
             elif self.resets >= self.lose:
@@ -1492,7 +1525,7 @@ class ResetOnReenumeratingPort(unittest.TestCase):
             self.deaf_after_reset, self.deaf = deaf_after_reset, False
 
         def write(self, data: bytes) -> None:
-            name = bridle.decode_message(bridle.cobs_decode(data.rstrip(b"\x00")))[0]
+            name = bridle.decode_message(bridle.cobs_decode(data.strip(b"\x00")))[0]
             self.commands.append(name)
             if self.deaf:
                 return
@@ -1611,7 +1644,7 @@ class ResetStandInSeq(unittest.TestCase):
             return self.time
 
         def write(self, data):
-            msg_type, seq = bridle.cobs_decode(data.rstrip(b"\x00"))[:2]
+            msg_type, seq = bridle.cobs_decode(data.strip(b"\x00"))[:2]
             if msg_type == bridle.MSG_TYPE["soft_reset"]:
                 self._send("ack", 0, {"cmd_seq": seq})
                 self._send("ready", 0, stub_coproc.sim_ready("soft"))

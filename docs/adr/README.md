@@ -24,3 +24,4 @@ latest release.
 - [0018: The loader is part of what never changes](0018-the-loader-is-part-of-what-never-changes.md)
 - [0019: A firmware image carries no signature](0019-a-firmware-image-carries-no-signature.md)
 - [0020: An application refuses to enter a loader that does not serve its link](0020-an-application-refuses-to-enter-a-loader-that-does-not-serve-its-link.md)
+- [0021: A frame starts with a delimiter, and the line is quiet before it](0021-a-frame-starts-with-a-delimiter-and-a-quiet-line.md)

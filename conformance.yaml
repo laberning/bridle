@@ -59,6 +59,11 @@ checks:
     name: Loader entry
     criterion: 'An `enter_loader` with a wrong magic → `malformed` and no reboot, and the next `hello` is answered with the application''s `ready`; an application without device cap `loader_entry`, and one whose `ready` says `loader_link` 0, answers a correct `enter_loader` with `error(unsupported)` naming the bit of `loader_entry`, reboots nothing, and answers the next `hello` with its own `ready`. The four update messages (`fw_begin`, `fw_data`, `fw_end`, `loader_exit`) are answered `error(unknown_type)` by an application (§3.3)'
     independent_confirmation: false
+  - id: C12
+    group: common
+    name: Frame delimiter
+    criterion: 'Every frame the co-processor sends starts with a `0x00` of its own (§2.2): the boot `ready` after a reset, the replies of `hello` and `get_stats`, and, where the application has a loader that serves the link, the loader''s boot `ready` after `enter_loader`, its reply to `hello`, and the application''s `ready` after `loader_exit`'
+    independent_confirmation: false
   - id: Q1
     group: ieee802154_oqpsk_250k
     name: Custom SFD (every 802.15.4 radio)

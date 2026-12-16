@@ -22,6 +22,51 @@ class DecodeEveryVector(unittest.TestCase):
         self.assertEqual(bridle.field_mismatches({"caps": {"a": True, "b": False}}, {"caps": {"a": True}}), [])
 
 
+class LinkFraming(unittest.TestCase):
+    """A frame on the link is `0x00 · COBS(message) · 0x00` (SPECIFICATION.md §2.2); an empty frame is no frame."""
+
+    def setUp(self):
+        self.decoded, self.wire = bridle.frame(bridle.MSG_TYPE["hello"], 7, b"")
+
+    def _messages(self, chunks):
+        return [bridle.deframe(chunk)[:2] for _, chunk in chunks]
+
+    def test_a_sender_puts_a_delimiter_in_front_of_the_frame(self):
+        self.assertEqual(bridle.link_bytes(self.wire), b"\x00" + self.wire)
+        self.assertEqual(self.wire[-1:], b"\x00", "frame() keeps its trailing delimiter, so no vector changes")
+
+    def test_a_noise_byte_before_a_frame_is_one_dropped_frame_and_the_frame_decodes(self):
+        chunks = bridle.StreamDeframer().feed(b"\x02" + bridle.link_bytes(self.wire))
+        self.assertEqual(len(chunks), 2)
+        with self.assertRaises(ValueError):
+            bridle.deframe(chunks[0][1])
+        self.assertEqual(bridle.deframe(chunks[1][1])[:2], (bridle.MSG_TYPE["hello"], 7))
+
+    def test_a_noise_byte_before_a_frame_without_the_delimiter_loses_the_frame(self):
+        chunks = bridle.StreamDeframer().feed(b"\x02" + self.wire)
+        self.assertEqual(len(chunks), 1)
+        with self.assertRaises(ValueError):
+            bridle.deframe(chunks[0][1])
+
+    def test_an_empty_frame_is_no_frame(self):
+        chunks = bridle.StreamDeframer().feed(b"\x00\x00\x00" + bridle.link_bytes(self.wire) + b"\x00")
+        self.assertEqual(self._messages(chunks), [(bridle.MSG_TYPE["hello"], 7)])
+
+    def test_the_delimiters_in_front_of_a_frame_are_counted_for_the_conformance_check(self):
+        deframer = bridle.StreamDeframer()
+        first = deframer.feed(bridle.link_bytes(self.wire))
+        second = deframer.feed(bridle.link_bytes(self.wire))
+        bare = deframer.feed(self.wire)
+        self.assertEqual([chunks[0][0] for chunks in (first, second, bare)], [1, 2, 1])
+
+    def test_a_frame_and_its_delimiters_may_arrive_in_pieces(self):
+        stream = bridle.link_bytes(self.wire) * 2
+        deframer = bridle.StreamDeframer()
+        got = [frame for byte in stream for frame in deframer.feed(bytes([byte]))]
+        self.assertEqual(self._messages(got), [(bridle.MSG_TYPE["hello"], 7)] * 2)
+        self.assertEqual([zeros for zeros, _ in got], [1, 2])
+
+
 class MaxPayloadBound(unittest.TestCase):
     """The radio descriptor's documented `max_payload_bytes` limit is exactly what fits: the largest `tx`
     (at_time, cca, a 32-byte strobe template) with that payload is one message, one byte more is not."""

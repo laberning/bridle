@@ -258,7 +258,8 @@ def cobs_decode(data: bytes) -> bytes:
 
 
 def frame(msg_type: int, seq: int, body: bytes) -> tuple[bytes, bytes]:
-    """Return (decoded message incl. CRC, encoded bytes on the wire incl. 0x00 delimiter)."""
+    """Return (decoded message incl. CRC, encoded bytes on the wire incl. the trailing 0x00 delimiter). The delimiter
+    that starts a frame is added by link_bytes(), where a sender writes it."""
     head = bytes([msg_type, seq]) + body
     decoded = head + struct.pack("<H", crc16_kermit(head))
     if len(decoded) > MAX_DECODED:
@@ -269,6 +270,41 @@ def frame(msg_type: int, seq: int, body: bytes) -> tuple[bytes, bytes]:
 def deframe(wire: bytes) -> tuple[int, int, bytes]:
     """Inverse of frame(); wire excludes the 0x00 delimiter. Raises ValueError on any error."""
     return parse_message(cobs_decode(wire))
+
+
+DELIMITER = b"\x00"
+
+
+def link_bytes(wire: bytes) -> bytes:
+    """What a sender puts on the link for one frame: the 0x00 that starts it (SPECIFICATION.md §2.2), then `wire` as
+    frame() returns it. A noise byte that arrives before the frame then ends at this delimiter, as one dropped frame,
+    and the frame itself is read from a boundary."""
+    return DELIMITER + wire
+
+
+class StreamDeframer:
+    """Splits a received byte stream at its 0x00 delimiters (SPECIFICATION.md §2.2). One rule for every Python reader:
+    an empty frame, two delimiters in a row, is no frame, and nothing counts it.
+
+    feed() returns each complete non-empty frame as (zeros, chunk): `chunk` the COBS bytes without delimiter, `zeros`
+    the 0x00 bytes that stood immediately before it, the previous frame's own delimiter included. The conformance
+    check of the leading delimiter reads `zeros`; every other reader ignores it. State carries over between calls,
+    so a frame or a run of delimiters may be split across reads."""
+
+    def __init__(self) -> None:
+        self.rest = b""   # the bytes of a frame whose delimiter has not arrived
+        self.zeros = 0    # 0x00 bytes seen since the last byte that was not one
+
+    def feed(self, data: bytes) -> list[tuple[int, bytes]]:
+        *chunks, self.rest = (self.rest + data).split(DELIMITER)
+        frames = []
+        for chunk in chunks:
+            if chunk:
+                frames.append((self.zeros, chunk))
+                self.zeros = 1  # the delimiter that ended it
+            else:
+                self.zeros += 1
+        return frames
 
 
 def parse_message(decoded: bytes) -> tuple[int, int, bytes]:
@@ -1291,9 +1327,7 @@ def render_spec(text: str) -> str:
 def _decode(hex_stream: str) -> None:
     names = {v: k for k, v in MSG_TYPE.items()}
     stream = bytes.fromhex(hex_stream.replace(" ", ""))
-    for chunk in stream.split(b"\x00"):
-        if not chunk:
-            continue
+    for _, chunk in StreamDeframer().feed(stream + DELIMITER):
         try:
             msg_type, seq, body = deframe(chunk)
             print(f"{names.get(msg_type, hex(msg_type)):<16} seq={seq:<3} body={body.hex()}")

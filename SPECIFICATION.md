@@ -1,7 +1,7 @@
 # Bridle protocol specification
 
 <!-- generated from bridle.ksy by bridle gen-docs: version -->
-**Protocol version 0.11 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
+**Protocol version 0.12 (development).** This page follows `main`; the text of each release is at its tag `bridle-vX.Y.Z`.
 <!-- /generated -->
 
 This protocol connects a host, typically an ESP32, to a radio co-processor over a UART
@@ -162,6 +162,13 @@ adapter.
 | Closing | No signal: the co-processor cannot tell that the host is gone | The host closing the port drops DTR and RTS together, a signal the co-processor sees. DTR low with RTS high is a host that keeps the port open but does not read; it is not a close |
 | Latency | The wire time of the bytes | Up to 1 ms per direction (USB frame timing). Nothing in this protocol depends on it: strobe timing, turnaround and scanning run on the co-processor. |
 
+**Idle level.** A UART line that nothing drives floats, and a floating input reads as random bytes. Each side's TX pin
+floats while that side resets, boots, enters the loader or leaves it (§3.3), because the pin is not yet an output. Each side
+must therefore hold its RX line at the idle level (high) while the other side's TX may float: an internal pull-up on the RX
+pin is enough, and a board must not depend on another board to provide one. A byte that still gets through is a noise
+byte before a frame, which the framing of §2.2 survives; a noise frame that passes the CRC (about one in 65 000) is
+not survivable, and only a quiet line prevents it. A USB binding has no such pin and the rule does not apply to it.
+
 **One host link at a time.** A co-processor that offers both bindings has at most one *host link*, the
 link that commands it. On the other link it answers every command with `error(link_in_use)` and sends no
 events. It may send implementation-defined text there, such as debug output; a host discards bytes it cannot
@@ -193,13 +200,33 @@ link's USB port closes or when it stays silent for 60 s.
 
 | Item | Value |
 |---|---|
-| Link frame | `COBS(message) · 0x00`: one message as it is on the wire |
+| Link frame | `0x00 · COBS(message) · 0x00`: one message as it is on the wire, a delimiter in front of it and one after it |
 | Message | `msg_type u8 · seq u8 · body · crc u16` (little-endian) |
 | CRC | CRC-16/KERMIT (poly 0x1021 reflected = 0x8408, init 0, no final XOR) over `msg_type · seq · body`. It is the same algorithm as the 802.15.4 FCS. |
-| Maximum message | 255 bytes decoded (body ≤ 251), so at most 258 bytes on the wire including COBS overhead and the delimiter. Size receive buffers for that. |
+| Maximum message | 255 bytes decoded (body ≤ 251), so at most 258 bytes between the delimiters, the closing one included. Size receive buffers for that. |
 | Byte order | Little-endian for multi-byte fields |
 | Time | `t_us`: u32 from a free-running 1 MHz co-processor clock, shared by all radios. It wraps after ~71.6 min, so use it only for differences between nearby events. |
+| Empty frame | Two delimiters in a row are no frame. A receiver drops it without a reply and counts it nowhere, not in `stats.link_err` either. |
 | Invalid link frame | A bad COBS encoding, bad CRC or bad length is dropped and counted in `stats.link_err`. No reply is sent. `link_err` also counts input the link's receiver lost (an overrun, a framing error, a break). |
+
+**The leading delimiter.** A sender must put a `0x00` in front of every frame, in either direction, as well as after
+it, so a frame's start is marked and not only its end. A receiver that is handed noise before a frame, a byte of a
+floating line or the tail of text a bootloader printed, reads the noise and the frame's leading `0x00` as one invalid
+frame, and then the frame itself from its boundary. Without the leading delimiter the noise and the frame are one
+invalid frame and the message is lost: a loader's single boot `ready` is lost that way. Two examples, noise `02`:
+
+| Stream | Frames the receiver reads |
+|---|---|
+| `02 · COBS(message) · 00` | one invalid frame (`02 · COBS(message)`); the message is lost |
+| `02 · 00 · COBS(message) · 00` | one invalid frame (`02`), then the message |
+
+A sender may send one more `0x00` after its idle gap (below): the first frame then starts `00 00`, which is one empty
+frame and the leading delimiter. That extra `0x00`, like every delimiter, lies between frames, never inside one.
+
+**The idle gap.** A sender that has a TX line holds it at the idle level for at least two character times at the
+link's rate (20 bit times on UART 8N1) after it takes the pin, and before its first byte: after a reset, after its
+loader or application has started, and after any other change of the pin's owner. The receiver's UART has then seen the idle
+level and its framing is in step before the first byte arrives. A link with no TX line, USB, has no gap.
 
 `seq`:
 
@@ -583,7 +610,8 @@ every command of this section carries the command's `seq` as `cmd_seq` (§2.2). 
 - From the application: `enter_loader` (device cap `loader_entry`), whose body is a fixed 4-byte magic like that of
   `enter_bootloader`. The application answers `ack`, then reboots into the loader, so the port keeps the request across
   the reboot. After the `ack` the host sends no command until the loader's boot `ready` arrives (§2.2), whose
-  `reset_cause` is `soft`. The stored application stays valid. A wrong magic is `error(malformed)` and nothing happens; an
+  `reset_cause` is `soft`. A host that does not see that `ready` within 2 s sends `hello`, as §8.1 says of every wait for a
+  `ready`; the loader answers it with the same `ready` (below). The stored application stays valid. A wrong magic is `error(malformed)` and nothing happens; an
   application without the cap answers `error(unsupported)` naming the bit of `loader_entry`.
 - **Over which link.** A loader may serve fewer links than its application does: a loader that has no USB stack serves
   only the UART. An application with cap `loader_entry` states in every `ready` whether its loader serves the link that
@@ -652,7 +680,7 @@ milliseconds of the command's last byte, and a host waits that long for every re
 cap and not one figure for every port, because the flash decides: a page erase takes tens of milliseconds, a chip that
 erases a larger area at once takes longer. A loader should erase page by page as the chunks arrive, so that `fw_begin`
 only has to make the stored application invalid and stays quick. The boot `ready` of a loader follows a reset or an
-`enter_loader` within 2 s, as the boot `ready` of an application does (§8.1).
+`enter_loader` within 2 s, as the boot `ready` of an application does; a host that does not see it sends `hello` as §8.1 says.
 
 **Trailing bytes.** A loader refuses trailing bytes in any message with `error(malformed)`, whatever §2.2 says of them
 for a released version, so a header of a later header version that is longer than 171 bytes is `malformed` too.
@@ -1013,8 +1041,13 @@ sequenceDiagram
 ```
 
 On USB CDC-ACM the host starts with `soft_reset` or `hello` instead of the reset pulse (§2.1).
-With no `ready` within 2 s, the host sends `hello`. If that also fails, it waits over 1 s and resets
-once more.
+
+**Every wait for a `ready` ends the same way.** The host waits for a `ready` after its own start, after a reset pulse, after
+`soft_reset`, after `enter_loader` (§8.7), after `loader_exit` and after `fw_end`. A `ready` is sent once, and a host that
+could not hear it, because its pin floated, its UART was not yet up or a noise byte spoiled the frame (§2.2), would wait for
+ever. With no `ready` within 2 s the host sends `hello`, which an application and a loader answer alike with a `ready`
+(§3.1, §3.3), and sends it again every 2 s. After a reset pulse, a host that gets no `ready` to its first `hello` waits
+over 1 s and resets once more. The `ready` that answers a `hello` has the content of a boot `ready` (below).
 
 **A host without a reset line** (UART, §2.1) has no pulse to start with, and the co-processor may have booted
 before the host did, so the unsolicited `ready` may be gone. The host sends `hello` after its own start and
@@ -1032,7 +1065,7 @@ sequenceDiagram
   H->>C: set_params(0xFF: event_mask) and the radio setup as above
 ```
 
-- With no `ready` within 2 s the host sends `hello` again; each `hello` is answered with a `ready` (§3.1).
+- Each `hello` is answered with a `ready` (§3.1).
 - A `hello` answered `error(link_in_use)` means another link holds the claim (§2.1); the host retries every 60 s, say,
   until the claim expires.
 - The `ready` that answers a `hello` has the content of a boot `ready`, with the `reset_cause` of the co-processor's
@@ -1157,6 +1190,8 @@ sequenceDiagram
   Note over C: marks the application valid and starts it
   C-->>H: ready(cmd_seq=0, proto_major=0, ...)
 ```
+
+The host's wait for the loader's `ready` after `enter_loader`, and for the application's after `loader_exit` or `fw_end`, is the wait of §8.1.
 
 A host whose co-processor is already in the loader (no valid application, or a failed update) starts at `fw_begin`. After a
 reset or a lost link in the middle of an update it reads the loader's `ready` and starts again at `fw_begin` (§3.3).
@@ -1361,7 +1396,7 @@ co-processor built from its own code.
 - a simulated co-processor that the runner drives in lockstep over the control channel of §11.1
   (`--sim`), which also puts frames on its air.
 
-Over a link alone it runs C1, C3, C5, C9, C11, F1, L1 and the scenarios of §12 that need no air and replace no
+Over a link alone it runs C1, C3, C5, C9, C11, C12, F1, L1 and the scenarios of §12 that need no air and replace no
 application, and C6
 against its own codec (`--offline` runs only that). Every other check, and every scenario with air
 traffic, is reported as skipped with the reason: they need a reference radio on the air. With
@@ -1488,6 +1523,7 @@ build.
 | C9 | Command errors | Each answered with exactly the error §2.2 names: an undefined `msg_type` at the top of the command range → `unknown_type`; an `rx_on` two bytes short → `malformed`; type `0x0B` → `unknown_type`; an `enter_bootloader` with a wrong magic → `malformed` and no reboot; `rx_on` and `get_rssi` to an unconfigured radio → `not_configured`; `get_rssi` to a configured radio that is idle → `not_receiving`; an `ack` for `idle`, `rx_on` and `rx_scan`; `unsupported` naming the missing capability's bit (reported as not run when the radio has every capability the check can ask for); on a configured radio, a `tx` one byte over `max_payload_bytes` → `payload_too_long` with nothing sent, and (radio cap `rx_scan`) an `rx_scan` with a 100 µs dwell → `out_of_range`; and (802.15.4 with caps `strobe` and `at_time`) a `set_params` during a strobe → `radio_busy`, nothing applied, and the `tx` still gets its `tx_done`, and a `tx` with `at_time` and a strobe whose first frame would lie before the command → `out_of_range` naming `t_main_start_us`; and, when the radio states `strobe_min_gap_us`, a `tx` whose strobe leaves a gap one µs below it → `out_of_range` naming `strobe`, nothing sent; and (scenario `tx_while_transmitting_is_busy`) a `tx` during a transmission → `radio_busy`, with the first `tx` still getting its `tx_done`; and a refused command changes nothing (§2.2): on a radio receiving since an `rx_on`, after the unsupported, `payload_too_long` and `out_of_range` refusals above a `get_rssi` is answered `rssi`, not `not_receiving` |
 | C10 | Single-radio activity (only with two radios and no device cap `concurrent_radios`) | Scenario `single_radio_activity`: after `rx_on` to radio 1, radio 0 reports no frame; after `rx_on` to radio 0, radio 1 reports none; the radio addressed last receives |
 | C11 | Loader entry | An `enter_loader` with a wrong magic → `malformed` and no reboot, and the next `hello` is answered with the application's `ready`; an application without device cap `loader_entry`, and one whose `ready` says `loader_link` 0, answers a correct `enter_loader` with `error(unsupported)` naming the bit of `loader_entry`, reboots nothing, and answers the next `hello` with its own `ready`. The four update messages (`fw_begin`, `fw_data`, `fw_end`, `loader_exit`) are answered `error(unknown_type)` by an application (§3.3) |
+| C12 | Frame delimiter | Every frame the co-processor sends starts with a `0x00` of its own (§2.2): the boot `ready` after a reset, the replies of `hello` and `get_stats`, and, where the application has a loader that serves the link, the loader's boot `ready` after `enter_loader`, its reply to `hello`, and the application's `ready` after `loader_exit` |
 <!-- /generated -->
 
 **Profile `ieee802154_oqpsk_250k`:**
@@ -1584,8 +1620,10 @@ simulator's time: a host step at time t is an `advance` to t, the write, and the
 | `air_log` | The frames the co-processor has transmitted since the simulator started | `tx FREQ_HZ START SYNC END SFD PSDU_HEX` per 802.15.4 frame, with the FCS in the PSDU; `txg FREQ_HZ START SYNC END BITRATE_BPS PREAMBLE_BYTES SYNC_HEX PAYLOAD_HEX` per `gfsk_raw` frame, `-` for an empty sync word or payload |
 
 Every request that runs the simulation or releases a hold (all but `now` and `air_log`) is answered
-first with the messages written meanwhile, `frame LINK T HEX` per message: `LINK` is 0 or 1, `T` the
-time it was written, `HEX` the decoded message as in §12.1's trace lines. A frame that does not
+first with the messages written meanwhile, `frame LINK T HEX LEAD` per message: `LINK` is 0 or 1, `T` the
+time it was written, `HEX` the decoded message as in §12.1's trace lines, `LEAD` the number of `0x00` bytes the
+co-processor wrote in front of the message, not counting the delimiter that closed the message before it (1 for a sender
+that follows §2.2; check C12 reads it, because the decoded message does not show the delimiters around it). A frame that does not
 match its profile's timing of §12 (802.15.4: `sync` 160 µs after the start, 32 µs per byte;
 `gfsk_raw`: 8 / `bitrate_bps` per bit) cannot be expressed: the simulator computes it from `t_us`
 and the frame's bytes.

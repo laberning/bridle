@@ -30,6 +30,7 @@ A `--bug` breaks one rule, so the tests can show the runner reports it:
 - `lax-errors`: a command with a bad body is dropped instead of answered `malformed` (check C9)
 - `ignore-magic`: `enter_bootloader` reboots whatever its magic (check C9)
 - `app-takes-update-messages`: the application answers the update messages `ack`, not `unknown_type` (check C11)
+- `no-leading-delimiter`: a frame is sent without the 0x00 in front of it (check C12)
 
 The lockstep form has one bug per air-side check, and one per rule of the loader it holds (SPECIFICATION.md §3.3):
 
@@ -184,7 +185,8 @@ class Stub:
         self.receiving = False
 
     def emit(self, msg: str, fields: dict) -> None:
-        os.write(1, bridle.frame(bridle.MSG_TYPE[msg], self.seq, bridle.encode_body(msg, fields))[1])
+        wire = bridle.frame(bridle.MSG_TYPE[msg], self.seq, bridle.encode_body(msg, fields))[1]
+        os.write(1, wire if self.bug == "no-leading-delimiter" else bridle.link_bytes(wire))
         self.seq = (self.seq + 1) % 256
         if self.bug == "extra-log" and msg != "log":
             self.emit("log", {"level": "info", "text": "stub"})
@@ -262,13 +264,9 @@ class Stub:
 
     def serve(self) -> None:
         self.boot()
-        buffer = b""
+        deframer = bridle.StreamDeframer()
         while chunk := os.read(0, 4096):
-            buffer += chunk
-            *frames, buffer = buffer.split(b"\x00")
-            for wire in frames:
-                if not wire:
-                    continue
+            for _, wire in deframer.feed(chunk):
                 try:
                     msg_type, seq, body = bridle.parse_message(bridle.cobs_decode(wire))
                 except ValueError:
@@ -788,11 +786,11 @@ class SimStub:
         self.now = 0
         self.heap: list = []
         self.order = 0
-        self.out: list[tuple[int, int, bytes]] = []   # (link, time, decoded) written since the last reply
+        self.out: list[tuple[int, int, bytes, int]] = []   # (link, time, decoded, leading delimiters) written since the last reply
         self.frames: list[dict] = []                  # everything on the air
         self.air_cuts: dict[int, int] = {}            # per frequency, when a peer ended its carrier (`air_cut`)
         self.device_frames: list[dict] = []           # what this co-processor transmitted
-        self.inbuf = [b"", b""]
+        self.deframers = [bridle.StreamDeframer(), bridle.StreamDeframer()]
         self.g = GfskUnit(self)
         self.app_valid = True        # the flash holds a valid application; survives every reboot
         self.enter_loader = False    # `enter_loader` was acked: the next boot is the loader's
@@ -901,7 +899,7 @@ class SimStub:
             return  # nobody has the port open
         decoded, _ = bridle.frame(bridle.MSG_TYPE[msg], self.seq[link], bridle.encode_body(msg, fields))
         self.seq[link] = (self.seq[link] + 1) % 256
-        self.out.append((link, self.now, decoded))
+        self.out.append((link, self.now, decoded, 0 if self.bug == "no-leading-delimiter" else 1))
 
     def reply(self, link: int, msg: str, fields: dict) -> None:
         """A reply: never dropped; queued while the host does not read."""
@@ -979,11 +977,8 @@ class SimStub:
         for link, fd in enumerate(self.link_fds):
             if fd is None or not select.select([fd], [], [], 0)[0]:
                 continue
-            self.inbuf[link] += os.read(fd, 65536)
-            *frames, self.inbuf[link] = self.inbuf[link].split(b"\x00")
-            for wire in frames:
-                if wire:
-                    self.on_frame(link, wire)
+            for _, wire in self.deframers[link].feed(os.read(fd, 65536)):
+                self.on_frame(link, wire)
 
     def on_frame(self, link: int, wire: bytes) -> None:
         try:
@@ -1596,7 +1591,7 @@ class SimStub:
     # === Control channel ===
 
     def respond(self, lines: list[str]) -> None:
-        text = "".join(f"frame {link} {t} {decoded.hex()}\n" for link, t, decoded in self.out)
+        text = "".join(f"frame {link} {t} {decoded.hex()} {lead}\n" for link, t, decoded, lead in self.out)
         self.out = []
         os.write(self.control_out, (text + "".join(line + "\n" for line in lines) + "ok\n").encode("ascii"))
 
@@ -1684,7 +1679,7 @@ if __name__ == "__main__":
             "loader-keeps-app-valid", "loader-hash-unchecked", "loader-repeat-refused", "loader-board-unchecked",
             "loader-gap-accepted", "loader-answers-application-commands", "loader-restart-ignored",
             "loader-ready-hides-app", "loader-reply-limit-unstated", "loader-reply-limit-over-cap",
-            "enter-loader-unserved-link"]
+            "enter-loader-unserved-link", "no-leading-delimiter"]
     parser.add_argument("--bug", choices=bugs)
     parser.add_argument("--control-fd-in", type=int)
     parser.add_argument("--control-fd-out", type=int)

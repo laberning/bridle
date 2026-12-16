@@ -270,7 +270,7 @@ class SimSession:
         for fd in (control_r, reply_w, link2_r):
             os.close(fd)
         self._replies = os.fdopen(self._reply_r, "r", encoding="utf-8", newline="\n")
-        self._queues: list[list[tuple[int, bytes]]] = [[] for _ in range(self.LINKS)]
+        self._queues: list[list[tuple[int, bytes, int]]] = [[] for _ in range(self.LINKS)]
         self._now_us = 0
 
     # === Control channel ===
@@ -294,8 +294,8 @@ class SimSession:
         for line in lines:
             kind, *rest = line.split()
             if kind == "frame":
-                link, t_us, hex_text = int(rest[0]), int(rest[1]), rest[2]
-                self._queues[link].append((t_us, bytes.fromhex(hex_text)))
+                link, t_us, hex_text, lead = int(rest[0]), int(rest[1]), rest[2], int(rest[3])
+                self._queues[link].append((t_us, bytes.fromhex(hex_text), lead))
             elif kind == "now":
                 self._now_us = int(rest[0])
 
@@ -318,8 +318,10 @@ class SimSession:
         """True when frames written on `link` wait to be taken."""
         return bool(self._queues[link])
 
-    def frames(self, link: int) -> list[tuple[int, bytes]]:
-        """The (µs, decoded message) frames written on `link` since the last call, oldest first."""
+    def frames(self, link: int) -> list[tuple[int, bytes, int]]:
+        """The (µs, decoded message, leading delimiters) frames written on `link` since the last call, oldest first.
+        The last is the number of 0x00 bytes the co-processor wrote in front of the message, the previous frame's own
+        delimiter not counted (SPECIFICATION.md §11.1)."""
         out, self._queues[link] = self._queues[link], []
         return out
 
